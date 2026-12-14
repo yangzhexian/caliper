@@ -1,0 +1,13 @@
+[package]
+name = "caliper-telemetry"
+description = "Hardware fingerprint collection, sensor sampling, and Argus/HWiNFO telemetry adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+caliper-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
