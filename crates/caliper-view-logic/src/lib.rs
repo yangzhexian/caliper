@@ -334,6 +334,12 @@ pub fn render_comparison_text(report: &ComparisonReport) -> String {
             ));
         }
     }
+    if !report.warnings.is_empty() {
+        out.push_str("\nComparison Warnings:\n");
+        for warn in &report.warnings {
+            out.push_str(&format!("  ! {warn}\n"));
+        }
+    }
     out
 }
 
@@ -383,6 +389,8 @@ pub fn sample_tuning_batches() -> Vec<BenchmarkBatch> {
                 verification: VerificationStatus::Passed {
                     checksum: "verified".into(),
                 },
+                started_at_utc: None,
+                ended_at_utc: None,
                 telemetry: Some(TelemetrySummary {
                     avg_cpu_temp_c: Some(temp - 4.0),
                     peak_cpu_temp_c: Some(temp),
@@ -583,6 +591,8 @@ mod tests {
                 verification: VerificationStatus::Passed {
                     checksum: "ok".into(),
                 },
+                started_at_utc: None,
+                ended_at_utc: None,
                 telemetry: None,
                 series_points: points,
                 attributes: BTreeMap::new(),
@@ -657,6 +667,8 @@ mod tests {
                 verification: VerificationStatus::Passed {
                     checksum: "tiers=8, closed=8/8, hash=0123456789abcdef".into(),
                 },
+                started_at_utc: None,
+                ended_at_utc: None,
                 telemetry: None,
                 series_points: points,
                 attributes: BTreeMap::new(),
@@ -751,6 +763,8 @@ mod tests {
                 verification: VerificationStatus::Passed {
                     checksum: format!("tti={tti:+.2}%, windows=3"),
                 },
+                started_at_utc: None,
+                ended_at_utc: None,
                 telemetry: None,
                 series_points: points,
                 attributes: BTreeMap::new(),
@@ -807,6 +821,8 @@ mod tests {
                 verification: VerificationStatus::Passed {
                     checksum: "ok".into(),
                 },
+                started_at_utc: None,
+                ended_at_utc: None,
                 telemetry: None,
                 series_points: Vec::new(),
                 attributes: BTreeMap::new(),

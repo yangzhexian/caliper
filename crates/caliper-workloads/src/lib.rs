@@ -15,8 +15,9 @@ pub mod storage_io;
 
 use caliper_core::{
     BenchmarkBatch, HardwareFingerprint, MetricUnit, SCHEMA_VERSION, ScenarioId, ScoreDirection,
-    SeriesPoint, Subsystem, VerificationStatus, WorkloadResult, compute_sample_stats,
-    find_scenario, normalized_score, weighted_geometric_mean,
+    SeriesPoint, Subsystem, TelemetryProvider, TelemetrySample, VerificationStatus, WorkloadResult,
+    WorkloadTelemetryCapture, compute_sample_stats, find_scenario, normalized_score,
+    weighted_geometric_mean,
 };
 use std::collections::BTreeMap;
 use std::hint::black_box;
@@ -153,10 +154,30 @@ pub fn find_workload(id: &str) -> Option<Box<dyn Workload>> {
     builtin_workloads().into_iter().find(|w| w.id() == id)
 }
 
+/// Output of a benchmark batch execution including captured live telemetry samples.
+#[derive(Debug, Clone)]
+pub struct BatchRunOutput {
+    pub batch: BenchmarkBatch,
+    pub telemetry_samples: Vec<TelemetrySample>,
+}
+
 /// Executes a single workload using Warm-up -> formal execution -> stats & verification.
 /// Sustained workloads run one short `run_warmup` followed by a single fixed-duration
 /// `run_iteration`, using the returned window `series_points` as `samples`.
 pub fn execute_workload(workload: &dyn Workload, config: &RunConfig) -> WorkloadResult {
+    execute_workload_with_telemetry(workload, config, None).0
+}
+
+/// Executes a single workload with an optional `TelemetryProvider`.
+///
+/// The telemetry sampling window starts immediately after `run_warmup` completes
+/// and stops right after the final formal iteration, attaching `started_at_utc`,
+/// `ended_at_utc`, and `telemetry` to the resulting `WorkloadResult`.
+pub fn execute_workload_with_telemetry(
+    workload: &dyn Workload,
+    config: &RunConfig,
+    telemetry: Option<&dyn TelemetryProvider>,
+) -> (WorkloadResult, WorkloadTelemetryCapture) {
     let sustained = workload.is_sustained();
     let iters = if sustained {
         1
@@ -167,6 +188,9 @@ pub fn execute_workload(workload: &dyn Workload, config: &RunConfig) -> Workload
 
     // Warm-up phase (discarded from score to prime caches and boost state).
     workload.run_warmup(config);
+
+    let active_window = telemetry.and_then(|provider| provider.start_window(workload.id()));
+    let started_at_utc = Some(utc_now_rfc3339());
 
     let mut samples = Vec::with_capacity(iters);
     let mut verification = VerificationStatus::NotApplicable;
@@ -197,6 +221,9 @@ pub fn execute_workload(workload: &dyn Workload, config: &RunConfig) -> Workload
         );
     }
 
+    let ended_at_utc = Some(utc_now_rfc3339());
+    let capture = active_window.map(|w| w.stop()).unwrap_or_default();
+
     let extra_metrics = aggregate_extra_metrics(extra_metric_samples);
     let series_points = aggregate_series_points(series_buckets);
     let summary = compute_sample_stats(&samples);
@@ -206,7 +233,7 @@ pub fn execute_workload(workload: &dyn Workload, config: &RunConfig) -> Workload
         workload.direction(),
     );
 
-    WorkloadResult {
+    let result = WorkloadResult {
         workload_id: workload.id().to_string(),
         display_name: workload.display_name().to_string(),
         subsystem: workload.subsystem(),
@@ -217,11 +244,21 @@ pub fn execute_workload(workload: &dyn Workload, config: &RunConfig) -> Workload
         normalized_score: score,
         duration_ms: started.elapsed().as_millis() as u64,
         verification,
-        telemetry: None,
+        started_at_utc,
+        ended_at_utc,
+        telemetry: capture.summary.clone(),
         series_points,
         attributes,
         extra_metrics,
-    }
+    };
+
+    (result, capture)
+}
+
+fn utc_now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
 }
 
 fn update_verification(
@@ -319,6 +356,30 @@ pub fn run_scenario(
     config: &RunConfig,
     on_progress: impl FnMut(&str, usize, usize),
 ) -> BenchmarkBatch {
+    run_scenario_with_telemetry(
+        scenario_id,
+        label,
+        tags,
+        notes,
+        hardware,
+        config,
+        on_progress,
+        None,
+    )
+    .batch
+}
+
+/// Runs all workloads configured for a scenario with optional live telemetry capture.
+pub fn run_scenario_with_telemetry(
+    scenario_id: ScenarioId,
+    label: impl Into<String>,
+    tags: Vec<String>,
+    notes: impl Into<String>,
+    hardware: HardwareFingerprint,
+    config: &RunConfig,
+    on_progress: impl FnMut(&str, usize, usize),
+    telemetry: Option<&dyn TelemetryProvider>,
+) -> BatchRunOutput {
     let profile = find_scenario(scenario_id)
         .unwrap_or_else(|| find_scenario(ScenarioId::OverclockTuning).expect("builtin scenario"));
     let plan: Vec<(String, f64)> = profile
@@ -335,6 +396,7 @@ pub fn run_scenario(
         hardware,
         config,
         on_progress,
+        telemetry,
     )
 }
 
@@ -348,6 +410,30 @@ pub fn run_workloads(
     config: &RunConfig,
     on_progress: impl FnMut(&str, usize, usize),
 ) -> BenchmarkBatch {
+    run_workloads_with_telemetry(
+        workload_ids,
+        label,
+        tags,
+        notes,
+        hardware,
+        config,
+        on_progress,
+        None,
+    )
+    .batch
+}
+
+/// Runs an explicit list of workload IDs with optional live telemetry capture.
+pub fn run_workloads_with_telemetry(
+    workload_ids: &[String],
+    label: impl Into<String>,
+    tags: Vec<String>,
+    notes: impl Into<String>,
+    hardware: HardwareFingerprint,
+    config: &RunConfig,
+    on_progress: impl FnMut(&str, usize, usize),
+    telemetry: Option<&dyn TelemetryProvider>,
+) -> BatchRunOutput {
     let weight = if workload_ids.is_empty() {
         1.0
     } else {
@@ -363,6 +449,7 @@ pub fn run_workloads(
         hardware,
         config,
         on_progress,
+        telemetry,
     )
 }
 
@@ -376,16 +463,25 @@ fn run_workload_plan(
     hardware: HardwareFingerprint,
     config: &RunConfig,
     mut on_progress: impl FnMut(&str, usize, usize),
-) -> BenchmarkBatch {
+    telemetry: Option<&dyn TelemetryProvider>,
+) -> BatchRunOutput {
     let total = plan.len();
     let mut results = Vec::with_capacity(total);
     let mut weighted_scores = Vec::with_capacity(total);
     let mut warnings = Vec::new();
+    let mut telemetry_samples = Vec::new();
+
+    if let Some(provider) = telemetry {
+        warnings.extend(provider.preflight_check());
+    }
 
     for (idx, (workload_id, weight)) in plan.iter().enumerate() {
         on_progress(workload_id, idx + 1, total);
         if let Some(workload) = find_workload(workload_id) {
-            let res = execute_workload(workload.as_ref(), config);
+            let (res, capture) =
+                execute_workload_with_telemetry(workload.as_ref(), config, telemetry);
+            warnings.extend(capture.warnings);
+            telemetry_samples.extend(capture.samples);
             collect_result_warnings(&res, &mut warnings);
             weighted_scores.push((res.normalized_score, *weight));
             results.push(res);
@@ -398,7 +494,7 @@ fn run_workload_plan(
         }
     }
 
-    build_batch(
+    let batch = build_batch(
         scenario_id,
         label.into(),
         tags,
@@ -407,7 +503,12 @@ fn run_workload_plan(
         results,
         weighted_geometric_mean(&weighted_scores),
         warnings,
-    )
+    );
+
+    BatchRunOutput {
+        batch,
+        telemetry_samples,
+    }
 }
 
 fn collect_result_warnings(res: &WorkloadResult, warnings: &mut Vec<String>) {
@@ -446,6 +547,17 @@ fn collect_result_warnings(res: &WorkloadResult, warnings: &mut Vec<String>) {
         warnings.push(format!(
             "Thermal throttling detected on {} (Thermal Throttle Index = {:.2}% >= 5.0%) — check cooling, fan curve, or power limits.",
             res.workload_id, tti
+        ));
+    }
+    if let Some(tel) = &res.telemetry
+        && tel.clock_stretching_detected == Some(true)
+    {
+        let ratio_pct = tel.clock_stretch_ratio.unwrap_or(0.0) * 100.0;
+        let rep = tel.avg_cpu_clock_mhz.unwrap_or(0.0);
+        let eff = tel.avg_effective_clock_mhz.unwrap_or(0.0);
+        warnings.push(format!(
+            "Clock stretching detected on {} (effective {:.0} MHz vs reported {:.0} MHz, ratio {:.1}% < 94.0%) — check PBO Curve Optimizer undervolt or Vcore.",
+            res.workload_id, eff, rep, ratio_pct
         ));
     }
 }
@@ -990,6 +1102,135 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("GPU core/VRAM overclock")),
             "expected GPU verification failure hint, got {fail_warnings:?}"
+        );
+    }
+
+    #[test]
+    fn telemetry_provider_hook_attaches_summary_timestamps_and_warnings() {
+        use caliper_core::{ActiveTelemetryWindow, summarize_telemetry_samples};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockTelemetryProvider {
+            preflight_util: f64,
+            reported_mhz: f64,
+            effective_mhz: f64,
+            windows_started: AtomicUsize,
+        }
+
+        struct MockWindow {
+            workload_id: String,
+            reported_mhz: f64,
+            effective_mhz: f64,
+        }
+
+        impl ActiveTelemetryWindow for MockWindow {
+            fn stop(self: Box<Self>) -> WorkloadTelemetryCapture {
+                let samples = vec![
+                    TelemetrySample {
+                        timestamp_utc: "2026-12-14T08:00:00.500Z".into(),
+                        elapsed_ms: 500,
+                        workload_id: Some(self.workload_id.clone()),
+                        cpu_util_pct: Some(98.0),
+                        cpu_clock_mhz: Some(self.reported_mhz),
+                        cpu_effective_clock_mhz: Some(self.effective_mhz),
+                        mem_used_gib: Some(15.5),
+                        ..Default::default()
+                    },
+                    TelemetrySample {
+                        timestamp_utc: "2026-12-14T08:00:01.000Z".into(),
+                        elapsed_ms: 1000,
+                        workload_id: Some(self.workload_id),
+                        cpu_util_pct: Some(99.0),
+                        cpu_clock_mhz: Some(self.reported_mhz),
+                        cpu_effective_clock_mhz: Some(self.effective_mhz),
+                        mem_used_gib: Some(15.6),
+                        ..Default::default()
+                    },
+                ];
+                let summary = summarize_telemetry_samples(&samples, "mock_telemetry");
+                WorkloadTelemetryCapture {
+                    summary,
+                    samples,
+                    warnings: Vec::new(),
+                }
+            }
+        }
+
+        impl TelemetryProvider for MockTelemetryProvider {
+            fn preflight_check(&self) -> Vec<String> {
+                if self.preflight_util > caliper_core::PREFLIGHT_IDLE_CPU_WARN_PCT {
+                    vec![format!(
+                        "Pre-flight idle CPU utilization is {:.1}% (> 10%)",
+                        self.preflight_util
+                    )]
+                } else {
+                    Vec::new()
+                }
+            }
+
+            fn start_window(&self, workload_id: &str) -> Option<Box<dyn ActiveTelemetryWindow>> {
+                self.windows_started.fetch_add(1, Ordering::Relaxed);
+                Some(Box::new(MockWindow {
+                    workload_id: workload_id.to_string(),
+                    reported_mhz: self.reported_mhz,
+                    effective_mhz: self.effective_mhz,
+                }))
+            }
+        }
+
+        let provider = MockTelemetryProvider {
+            preflight_util: 18.5,
+            reported_mhz: 5200.0,
+            effective_mhz: 4650.0, // ratio ~0.894 < 0.94 -> triggers clock stretching
+            windows_started: AtomicUsize::new(0),
+        };
+        let cfg = RunConfig {
+            iterations: 1,
+            quick: true,
+            cooldown_ms: 0,
+            threads_override: Some(2),
+            ..RunConfig::default()
+        };
+
+        // Direct workload execution attaches timestamps, summary, and samples.
+        let (single_res, single_cap) =
+            execute_workload_with_telemetry(&FailingMockWorkload, &cfg, Some(&provider));
+        assert!(single_res.started_at_utc.is_some());
+        assert!(single_res.ended_at_utc.is_some());
+        assert_eq!(single_cap.samples.len(), 2);
+        let tel = single_res.telemetry.as_ref().expect("telemetry attached");
+        assert_eq!(tel.clock_stretching_detected, Some(true));
+        assert_eq!(tel.source.as_deref(), Some("mock_telemetry"));
+
+        // Full batch plan emits both Pre-Flight (> 10%) warning and Clock Stretching warning.
+        let out = run_workloads_with_telemetry(
+            &["cpu.scalar_boost.v1".into()],
+            "mock-tel-batch",
+            vec![],
+            "",
+            HardwareFingerprint::default(),
+            &cfg,
+            |_, _, _| {},
+            Some(&provider),
+        );
+        assert_eq!(out.batch.results.len(), 1);
+        assert_eq!(out.telemetry_samples.len(), 2);
+        assert!(provider.windows_started.load(Ordering::Relaxed) >= 2);
+        assert!(
+            out.batch
+                .warnings
+                .iter()
+                .any(|w| w.contains("Pre-flight idle CPU") && w.contains("18.5%")),
+            "expected preflight >10% warning, got {:?}",
+            out.batch.warnings
+        );
+        assert!(
+            out.batch
+                .warnings
+                .iter()
+                .any(|w| w.contains("Clock stretching detected")),
+            "expected clock stretching warning, got {:?}",
+            out.batch.warnings
         );
     }
 }

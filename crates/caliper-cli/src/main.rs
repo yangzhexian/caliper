@@ -1,11 +1,14 @@
 use caliper_core::{
-    BatchStore, ScenarioId, Subsystem, VerificationStatus, WorkloadResult, builtin_scenarios,
-    compare_batches, default_data_dir, find_scenario,
+    BatchStore, ScenarioId, Subsystem, TelemetryProvider, TelemetrySummary, VerificationStatus,
+    WorkloadResult, builtin_scenarios, compare_batches, default_data_dir, find_scenario,
 };
-use caliper_telemetry::collect_hardware_fingerprint;
+use caliper_telemetry::{
+    CpuTelemetryProvider, collect_hardware_fingerprint, probe_live_cpu_telemetry,
+};
 use caliper_view_logic::render_comparison_text;
 use caliper_workloads::{
-    RunConfig, active_workloads_for_subsystems, find_workload, run_scenario, run_workloads,
+    RunConfig, active_workloads_for_subsystems, find_workload, run_scenario_with_telemetry,
+    run_workloads_with_telemetry,
 };
 use std::env;
 use std::path::PathBuf;
@@ -21,6 +24,7 @@ fn main() -> ExitCode {
     let result = match args[0].as_str() {
         "scenarios" => cmd_scenarios(),
         "inspect" => cmd_inspect(),
+        "telemetry" => cmd_telemetry(),
         "run" => cmd_run(&args[1..]),
         "list" => cmd_list(&args[1..]),
         "compare" => cmd_compare(&args[1..]),
@@ -43,7 +47,8 @@ fn print_usage() {
          USAGE:\n\
          \x20 caliper-cli scenarios\n\
          \x20 caliper-cli inspect\n\
-         \x20 caliper-cli run [--scenario <id> | --workload <id1,id2>] [--subsystem <list>] [--storage-dir <dir>] [--gpu <name>] --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--threads N] [--soak-secs N] [--quick] [--data-dir <dir>]\n\
+         \x20 caliper-cli telemetry\n\
+         \x20 caliper-cli run [--scenario <id> | --workload <id1,id2>] [--subsystem <list>] [--storage-dir <dir>] [--gpu <name>] --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--threads N] [--soak-secs N] [--quick] [--no-telemetry] [--data-dir <dir>]\n\
          \x20 caliper-cli list [--data-dir <dir>]\n\
          \x20 caliper-cli compare [--baseline <id>] [--all | <id1> <id2> ...] [--data-dir <dir>]\n\
          \n\
@@ -108,6 +113,101 @@ fn cmd_inspect() -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_telemetry() -> Result<(), String> {
+    println!("Sampling live CPU telemetry (~1.0s)...");
+    let (samples, summary) = probe_live_cpu_telemetry(1000, 500);
+    let Some(summary) = summary else {
+        println!("Live telemetry unavailable on this platform/environment.");
+        return Ok(());
+    };
+
+    let source = summary.source.as_deref().unwrap_or("unknown");
+    let count = summary.sample_count.unwrap_or(samples.len() as u32);
+    println!("Live Telemetry Probe (source={source}, samples={count}):");
+    println!(
+        "  CPU Util   : {}",
+        summary
+            .avg_cpu_util_pct
+            .map_or_else(|| "n/a".into(), |v| format!("{v:.1}%"))
+    );
+    println!(
+        "  CPU Clock  : {}",
+        summary
+            .avg_cpu_clock_mhz
+            .map_or_else(|| "n/a".into(), |v| format!("{v:.0} MHz"))
+    );
+    println!(
+        "  Eff. Clock : {}",
+        summary.avg_effective_clock_mhz.map_or_else(
+            || "n/a (not exposed by PDH)".into(),
+            |v| format!("{v:.0} MHz")
+        )
+    );
+    println!(
+        "  Memory Used: {}",
+        summary
+            .avg_mem_used_gib
+            .map_or_else(|| "n/a".into(), |v| format!("{v:.2} GiB"))
+    );
+    println!(
+        "  CPU Power  : {}",
+        summary.avg_cpu_power_w.map_or_else(
+            || "n/a (sensor unavailable)".into(),
+            |v| format!("{v:.1} W")
+        )
+    );
+    println!(
+        "  CPU Temp   : {}",
+        summary
+            .peak_cpu_temp_c
+            .or(summary.avg_cpu_temp_c)
+            .map_or_else(
+                || "n/a (sensor unavailable)".into(),
+                |v| format!("{v:.1} C")
+            )
+    );
+
+    if let Some(last) = samples.last() {
+        if !last.per_core_util_pct.is_empty() {
+            let min_u = last
+                .per_core_util_pct
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            let max_u = last
+                .per_core_util_pct
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            println!(
+                "  Per-Core U : {} logical cores (min {:.1}% .. max {:.1}%)",
+                last.per_core_util_pct.len(),
+                min_u,
+                max_u
+            );
+        }
+        if !last.per_core_clock_mhz.is_empty() {
+            let min_c = last
+                .per_core_clock_mhz
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            let max_c = last
+                .per_core_clock_mhz
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            println!(
+                "  Per-Core F : {} logical cores (min {:.0} .. max {:.0} MHz)",
+                last.per_core_clock_mhz.len(),
+                min_c,
+                max_c
+            );
+        }
+    }
+    Ok(())
+}
+
 struct RunOptions {
     scenario: Option<ScenarioId>,
     workloads: Vec<String>,
@@ -121,6 +221,7 @@ struct RunOptions {
     threads: Option<usize>,
     soak_secs: Option<u64>,
     quick: bool,
+    no_telemetry: bool,
     data_dir: Option<PathBuf>,
 }
 
@@ -161,6 +262,7 @@ fn parse_run_options(args: &[String]) -> Result<RunOptions, String> {
         threads: None,
         soak_secs: None,
         quick: false,
+        no_telemetry: false,
         data_dir: None,
     };
 
@@ -252,6 +354,7 @@ fn parse_run_options(args: &[String]) -> Result<RunOptions, String> {
                 opts.soak_secs = Some(parsed);
             }
             "--quick" => opts.quick = true,
+            "--no-telemetry" => opts.no_telemetry = true,
             "--data-dir" => {
                 i += 1;
                 opts.data_dir = Some(PathBuf::from(
@@ -372,16 +475,22 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         gpu_adapter_filter: opts.gpu,
     };
 
-    let batch = match target {
+    let telemetry_provider = (!opts.no_telemetry).then(CpuTelemetryProvider::new);
+    let telemetry_ref = telemetry_provider
+        .as_ref()
+        .map(|p| p as &dyn TelemetryProvider);
+
+    let output = match target {
         RunTarget::Scenario(scenario_id) => {
             println!(
-                "Running scenario '{}' (label='{}', iterations={}, quick={})...",
+                "Running scenario '{}' (label='{}', iterations={}, quick={}, telemetry={})...",
                 scenario_id.as_str(),
                 opts.label,
                 cfg.iterations,
-                cfg.quick
+                cfg.quick,
+                !opts.no_telemetry
             );
-            run_scenario(
+            run_scenario_with_telemetry(
                 scenario_id,
                 opts.label,
                 opts.tags,
@@ -391,17 +500,19 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 |wid, step, total| {
                     println!("  [{step}/{total}] Executing {wid}...");
                 },
+                telemetry_ref,
             )
         }
         RunTarget::Workloads(workloads) => {
             println!(
-                "Running workloads [{}] (label='{}', iterations={}, quick={})...",
+                "Running workloads [{}] (label='{}', iterations={}, quick={}, telemetry={})...",
                 workloads.join(", "),
                 opts.label,
                 cfg.iterations,
-                cfg.quick
+                cfg.quick,
+                !opts.no_telemetry
             );
-            run_workloads(
+            run_workloads_with_telemetry(
                 &workloads,
                 opts.label,
                 opts.tags,
@@ -411,15 +522,27 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 |wid, step, total| {
                     println!("  [{step}/{total}] Executing {wid}...");
                 },
+                telemetry_ref,
             )
         }
     };
 
+    let batch = output.batch;
     let store = BatchStore::open(opts.data_dir.unwrap_or_else(default_data_dir))
         .map_err(|e| e.to_string())?;
     let path = store.save(&batch).map_err(|e| e.to_string())?;
 
     println!("\nBatch Saved: {} -> {}", batch.id, path.display());
+    if !output.telemetry_samples.is_empty() {
+        let tel_path = store
+            .save_telemetry_stream(&batch.id, &output.telemetry_samples)
+            .map_err(|e| e.to_string())?;
+        println!(
+            "Telemetry Saved: {} samples -> {}",
+            output.telemetry_samples.len(),
+            tel_path.display()
+        );
+    }
     if let Some(comp) = batch.composite_score {
         println!("Composite Score: {comp:.1} pts");
     }
@@ -471,9 +594,44 @@ fn print_workload_result_line(res: &WorkloadResult) {
         res.duration_ms,
         attr_parts,
     );
+    if let Some(tel_line) = res.telemetry.as_ref().and_then(format_telemetry_summary) {
+        println!("      Telemetry: {tel_line}");
+    }
     if let Some(series_line) = format_series_summary(res) {
         println!("      {series_line}");
     }
+}
+
+fn format_telemetry_summary(tel: &TelemetrySummary) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(clk) = tel.avg_cpu_clock_mhz {
+        parts.push(format!("cpu_clk={clk:.0}MHz"));
+    }
+    if let Some(eff) = tel.avg_effective_clock_mhz {
+        parts.push(format!("eff_clk={eff:.0}MHz"));
+    }
+    if let Some(util) = tel.avg_cpu_util_pct {
+        parts.push(format!("cpu_util={util:.1}%"));
+    }
+    if let Some(mem) = tel.avg_mem_used_gib {
+        parts.push(format!("mem_gib={mem:.1}"));
+    }
+    if let Some(pwr) = tel.avg_cpu_power_w {
+        parts.push(format!("cpu_pwr={pwr:.1}W"));
+    }
+    if let Some(temp) = tel.peak_cpu_temp_c.or(tel.avg_cpu_temp_c) {
+        parts.push(format!("cpu_temp={temp:.1}C"));
+    }
+    if tel.clock_stretching_detected == Some(true) {
+        parts.push("CLOCK_STRETCHING".into());
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if let Some(n) = tel.sample_count {
+        parts.push(format!("n={n}"));
+    }
+    Some(parts.join(", "))
 }
 
 fn format_extra_metric(key: &str, value: f64) -> String {
@@ -749,5 +907,31 @@ mod tests {
         assert!(parse_run_options(&["--gpu".into(), "".into()]).is_err());
         assert!(parse_run_options(&["--gpu".into(), "   ".into()]).is_err());
         assert!(parse_run_options(&["--gpu".into()]).is_err());
+    }
+
+    #[test]
+    fn parses_no_telemetry_option_and_formats_telemetry_summary() {
+        let default_opts = parse_run_options(&[]).expect("default opts");
+        assert!(!default_opts.no_telemetry);
+
+        let disabled_opts = parse_run_options(&["--no-telemetry".into()]).expect("no-telemetry");
+        assert!(disabled_opts.no_telemetry);
+
+        let summary = TelemetrySummary {
+            avg_cpu_clock_mhz: Some(5025.0),
+            avg_cpu_util_pct: Some(98.4),
+            avg_mem_used_gib: Some(16.2),
+            avg_cpu_power_w: Some(175.0),
+            peak_cpu_temp_c: Some(81.5),
+            sample_count: Some(6),
+            ..Default::default()
+        };
+        let formatted = format_telemetry_summary(&summary).expect("formatted telemetry");
+        assert!(formatted.contains("cpu_clk=5025MHz"));
+        assert!(formatted.contains("cpu_util=98.4%"));
+        assert!(formatted.contains("mem_gib=16.2"));
+        assert!(formatted.contains("cpu_pwr=175.0W"));
+        assert!(formatted.contains("cpu_temp=81.5C"));
+        assert!(formatted.contains("n=6"));
     }
 }

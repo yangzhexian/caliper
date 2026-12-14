@@ -182,6 +182,66 @@ pub struct TelemetrySummary {
     pub avg_effective_clock_mhz: Option<f64>,
     pub avg_gpu_temp_c: Option<f64>,
     pub avg_gpu_power_w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_cpu_util_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_mem_used_gib: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_stretch_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_stretching_detected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_gpu_temp_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_gpu_power_w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_gpu_clock_mhz: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_gpu_mem_used_mib: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_gpu_fan_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ccd_temp_delta_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// Single time-series telemetry sample serialized as one line in `<batch_id>.tel.jsonl`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelemetrySample {
+    pub timestamp_utc: String,
+    pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_util_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_clock_mhz: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_effective_clock_mhz: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_temp_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_power_w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_used_gib: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_temp_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_power_w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_clock_mhz: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_mem_used_mib: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_fan_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_core_util_pct: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_core_clock_mhz: Vec<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -203,6 +263,10 @@ pub struct WorkloadResult {
     pub normalized_score: f64,
     pub duration_ms: u64,
     pub verification: VerificationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_utc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_utc: Option<String>,
     #[serde(default)]
     pub telemetry: Option<TelemetrySummary>,
     #[serde(default)]
@@ -270,8 +334,37 @@ mod tests {
         }"#;
 
         let res: WorkloadResult = serde_json::from_str(legacy_json).expect("legacy v1 json");
+        assert!(res.started_at_utc.is_none());
+        assert!(res.ended_at_utc.is_none());
         assert!(res.attributes.is_empty());
         assert!(res.extra_metrics.is_empty());
+    }
+
+    #[test]
+    fn deserializes_legacy_v1_telemetry_summary_losslessly() {
+        let legacy_tel = r#"{
+            "avg_cpu_temp_c": 75.5,
+            "peak_cpu_temp_c": 82.0,
+            "avg_cpu_power_w": 172.0,
+            "peak_cpu_power_w": 188.0,
+            "avg_cpu_clock_mhz": 5125.0,
+            "avg_effective_clock_mhz": 5050.0,
+            "avg_gpu_temp_c": null,
+            "avg_gpu_power_w": null
+        }"#;
+
+        let tel: TelemetrySummary = serde_json::from_str(legacy_tel).expect("legacy v1 telemetry");
+        assert_eq!(tel.avg_cpu_temp_c, Some(75.5));
+        assert_eq!(tel.peak_cpu_temp_c, Some(82.0));
+        assert_eq!(tel.avg_cpu_clock_mhz, Some(5125.0));
+        assert_eq!(tel.avg_effective_clock_mhz, Some(5050.0));
+        assert!(tel.avg_cpu_util_pct.is_none());
+        assert!(tel.avg_mem_used_gib.is_none());
+        assert!(tel.clock_stretch_ratio.is_none());
+        assert!(tel.clock_stretching_detected.is_none());
+        assert!(tel.peak_gpu_temp_c.is_none());
+        assert!(tel.sample_count.is_none());
+        assert!(tel.source.is_none());
     }
 
     #[test]

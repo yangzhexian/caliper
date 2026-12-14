@@ -1,3 +1,12 @@
+pub mod pdh_cpu;
+pub mod sampler;
+
+pub use pdh_cpu::{CpuSensorSnapshot, PdhCpuCollector};
+pub use sampler::{
+    CpuTelemetryProvider, DEFAULT_PREFLIGHT_DURATION_MS, DEFAULT_SAMPLE_INTERVAL_MS,
+    PDH_TELEMETRY_SOURCE, probe_live_cpu_telemetry, sample_idle_cpu_util_pct,
+};
+
 use caliper_core::HardwareFingerprint;
 use serde::Deserialize;
 use std::process::Command;

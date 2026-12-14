@@ -25,6 +25,8 @@ pub struct BatchDelta {
     pub significance: Significance,
     pub perf_per_watt: Option<f64>,
     pub peak_cpu_temp_c: Option<f64>,
+    #[serde(default)]
+    pub clock_stretching_suspect: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,6 +58,8 @@ pub struct ComparisonReport {
     pub rows: Vec<WorkloadComparisonRow>,
     pub composite_deltas: Vec<(String, String, Option<f64>, Option<f64>)>,
     pub hardware_diffs: Vec<HardwareDiffItem>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Computes positive-is-better percentage delta relative to `baseline`.
@@ -111,6 +115,7 @@ pub fn compare_batches(batches: &[BenchmarkBatch], baseline_id: &str) -> Option<
         .unwrap_or(0);
 
     let mut rows = Vec::new();
+    let mut warnings = Vec::new();
     for wid in &workload_order {
         let Some(&(display_name, subsystem, unit, direction)) = workload_meta.get(wid) else {
             continue;
@@ -142,6 +147,27 @@ pub fn compare_batches(batches: &[BenchmarkBatch], baseline_id: &str) -> Option<
                 } else {
                     Significance::WithinNoise
                 };
+                let stretch_warning = if idx != base_idx {
+                    detect_cross_batch_clock_stretching(
+                        subsystem,
+                        wid,
+                        &batch.label,
+                        base_res,
+                        res,
+                        delta_percent,
+                    )
+                } else {
+                    None
+                };
+                let clock_stretching_suspect = stretch_warning.is_some()
+                    || res
+                        .telemetry
+                        .as_ref()
+                        .and_then(|t| t.clock_stretching_detected)
+                        == Some(true);
+                if let Some(msg) = stretch_warning {
+                    warnings.push(msg);
+                }
                 entries.push(BatchDelta {
                     batch_id: batch.id.clone(),
                     batch_label: batch.label.clone(),
@@ -152,6 +178,7 @@ pub fn compare_batches(batches: &[BenchmarkBatch], baseline_id: &str) -> Option<
                     significance,
                     perf_per_watt: res.perf_per_watt(),
                     peak_cpu_temp_c: res.telemetry.as_ref().and_then(|t| t.peak_cpu_temp_c),
+                    clock_stretching_suspect,
                 });
             }
         }
@@ -202,7 +229,35 @@ pub fn compare_batches(batches: &[BenchmarkBatch], baseline_id: &str) -> Option<
         rows,
         composite_deltas,
         hardware_diffs,
+        warnings,
     })
+}
+
+/// Cross-batch clock stretching heuristic:
+/// flags a CPU workload whose reported clock stayed flat or rose (`>= 99.5%` of baseline)
+/// while real throughput regressed by more than `2.0%`.
+fn detect_cross_batch_clock_stretching(
+    subsystem: Subsystem,
+    workload_id: &str,
+    target_label: &str,
+    base_res: &WorkloadResult,
+    target_res: &WorkloadResult,
+    delta_percent: f64,
+) -> Option<String> {
+    if subsystem != Subsystem::Cpu || delta_percent >= -2.0 {
+        return None;
+    }
+    let base_clk = base_res.telemetry.as_ref()?.avg_cpu_clock_mhz?;
+    let target_clk = target_res.telemetry.as_ref()?.avg_cpu_clock_mhz?;
+    if !base_clk.is_finite() || base_clk <= 100.0 || !target_clk.is_finite() {
+        return None;
+    }
+    if target_clk >= base_clk * 0.995 {
+        return Some(format!(
+            "Possible clock stretching in [{target_label}] on {workload_id}: reported clock {base_clk:.0} -> {target_clk:.0} MHz while throughput regressed {delta_percent:+.2}%."
+        ));
+    }
+    None
 }
 
 /// Identifies hardware/configuration changes between baseline and target batches.
@@ -289,6 +344,8 @@ mod tests {
                     verification: VerificationStatus::Passed {
                         checksum: "ok".into(),
                     },
+                    started_at_utc: None,
+                    ended_at_utc: None,
                     telemetry: None,
                     series_points: vec![],
                     attributes: BTreeMap::new(),
@@ -305,6 +362,8 @@ mod tests {
                     normalized_score: 70_000.0 / lat_ns,
                     duration_ms: 800,
                     verification: VerificationStatus::NotApplicable,
+                    started_at_utc: None,
+                    ended_at_utc: None,
                     telemetry: None,
                     series_points: vec![],
                     attributes: BTreeMap::new(),
@@ -338,5 +397,38 @@ mod tests {
         // RAM speed difference detected
         assert_eq!(report.hardware_diffs.len(), 1);
         assert_eq!(report.hardware_diffs[0].field, "RAM Speed (MT/s)");
+        assert!(report.warnings.is_empty());
+    }
+
+    #[test]
+    fn flags_cross_batch_clock_stretching_when_clock_holds_but_throughput_regresses() {
+        use crate::model::TelemetrySummary;
+
+        let mut base = sample_batch("b1", "Stock", 6000, 100.0, 65.0);
+        base.results[0].telemetry = Some(TelemetrySummary {
+            avg_cpu_clock_mhz: Some(5000.0),
+            ..Default::default()
+        });
+
+        let mut stretched = sample_batch("b2", "Aggressive CO -35", 6000, 96.0, 65.0);
+        stretched.results[0].telemetry = Some(TelemetrySummary {
+            avg_cpu_clock_mhz: Some(5050.0),
+            ..Default::default()
+        });
+
+        let mut throttled = sample_batch("b3", "Eco 65W", 6000, 90.0, 65.0);
+        throttled.results[0].telemetry = Some(TelemetrySummary {
+            avg_cpu_clock_mhz: Some(4400.0),
+            ..Default::default()
+        });
+
+        let report = compare_batches(&[base, stretched, throttled], "b1").unwrap();
+        let cpu_row = &report.rows[0];
+        assert!(!cpu_row.entries[0].clock_stretching_suspect);
+        assert!(cpu_row.entries[1].clock_stretching_suspect);
+        assert!(!cpu_row.entries[2].clock_stretching_suspect);
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("clock stretching"));
+        assert!(report.warnings[0].contains("Aggressive CO -35"));
     }
 }
