@@ -781,4 +781,81 @@ mod tests {
         assert!((chart.series[0].extra_metrics["thermal_throttle_index_pct"] - 8.0).abs() < 1e-9);
         assert!((chart.series[1].extra_metrics["thermal_throttle_index_pct"] - 1.0).abs() < 1e-9);
     }
+
+    #[test]
+    fn builds_four_subsystem_normalized_radar_chart_across_batches() {
+        let mut batches = sample_tuning_batches();
+        let mk_res = |wid: &str,
+                      name: &str,
+                      sub: Subsystem,
+                      unit: MetricUnit,
+                      val: f64,
+                      ref_v: f64|
+         -> WorkloadResult {
+            let samples = vec![val * 0.995, val, val * 1.005];
+            let summary = compute_sample_stats(&samples);
+            WorkloadResult {
+                workload_id: wid.into(),
+                display_name: name.into(),
+                subsystem: sub,
+                unit,
+                direction: ScoreDirection::HigherIsBetter,
+                samples,
+                summary,
+                normalized_score: normalized_score(val, ref_v, ScoreDirection::HigherIsBetter),
+                duration_ms: 800,
+                verification: VerificationStatus::Passed {
+                    checksum: "ok".into(),
+                },
+                telemetry: None,
+                series_points: Vec::new(),
+                attributes: BTreeMap::new(),
+                extra_metrics: BTreeMap::new(),
+            }
+        };
+
+        let gpu_toks = [110.0_f64, 121.0, 132.0];
+        let ssd_iops = [180_000.0_f64, 210_000.0, 200_000.0];
+        for (idx, batch) in batches.iter_mut().enumerate() {
+            batch.results.push(mk_res(
+                "llm.decode_q4_gpu.v1",
+                "LLM Decode 8B Q4_0 GEMV (GPU VRAM)",
+                Subsystem::Gpu,
+                MetricUnit::TokensPerSec,
+                gpu_toks[idx],
+                100.0,
+            ));
+            batch.results.push(mk_res(
+                "storage.rnd4k_q32t16.v1",
+                "Storage Random 4K Q32T16",
+                Subsystem::Storage,
+                MetricUnit::Iops,
+                ssd_iops[idx],
+                150_000.0,
+            ));
+        }
+
+        let report = compare_batches(&batches, "sample-01").expect("4-subsystem comparison");
+        let radar = build_subsystem_radar(&report);
+        assert_eq!(radar.batch_labels.len(), 3);
+        assert_eq!(radar.axes.len(), 4);
+
+        let axis_labels: Vec<&str> = radar.axes.iter().map(|a| a.axis_label.as_str()).collect();
+        assert_eq!(axis_labels, vec!["CPU", "GPU", "Memory", "Storage"]);
+
+        for axis in &radar.axes {
+            assert_eq!(axis.batch_values.len(), 3);
+            let max_val = axis
+                .batch_values
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert!(
+                (max_val - 100.0).abs() < 1e-6,
+                "axis {} max value was {max_val}, expected 100.0",
+                axis.axis_label
+            );
+            assert!(axis.batch_values.iter().all(|v| *v > 0.0 && *v <= 100.0001));
+        }
+    }
 }

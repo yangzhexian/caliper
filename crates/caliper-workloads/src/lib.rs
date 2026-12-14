@@ -6,6 +6,7 @@ pub mod cpu_scaling;
 pub mod gpu;
 pub mod gpu_context;
 pub mod gpu_shaders;
+pub mod llm_decode;
 pub mod memory;
 pub mod memory_ladder;
 pub mod simd;
@@ -123,11 +124,13 @@ pub fn builtin_workloads() -> Vec<Box<dyn Workload>> {
         Box::new(memory::StreamTriadWorkload),
         Box::new(memory::PointerChaseLatencyWorkload),
         Box::new(memory_ladder::CacheLatencyLadderWorkload),
+        Box::new(llm_decode::LlmDecodeQ4CpuWorkload),
         Box::new(gpu::GpuFp32ComputeWorkload),
         Box::new(gpu::GpuFp16GemmWorkload),
         Box::new(gpu::GpuVramBandwidthWorkload),
         Box::new(gpu::GpuPcieTransferWorkload),
         Box::new(gpu::GpuFramePacingSimWorkload),
+        Box::new(llm_decode::LlmDecodeQ4GpuWorkload),
         Box::new(storage::Seq1mQ8T1Workload),
         Box::new(storage::Seq1mQ1T1Workload),
         Box::new(storage::Rnd4kQ32T16Workload),
@@ -624,17 +627,19 @@ mod tests {
         assert!(find_workload("cpu.thermal_soak.v1").is_some());
         assert!(find_workload("mem.pointer_chase_latency.v1").is_some());
         assert!(find_workload("mem.cache_latency_ladder.v1").is_some());
+        assert!(find_workload("llm.decode_q4_cpu.v1").is_some());
         assert!(find_workload("gpu.fp32_compute.v1").is_some());
         assert!(find_workload("gpu.fp16_gemm.v1").is_some());
         assert!(find_workload("gpu.vram_bandwidth.v1").is_some());
         assert!(find_workload("gpu.pcie_transfer.v1").is_some());
         assert!(find_workload("gpu.frame_pacing_sim.v1").is_some());
+        assert!(find_workload("llm.decode_q4_gpu.v1").is_some());
         assert!(find_workload("storage.seq1m_q8t1.v1").is_some());
         assert!(find_workload("storage.seq1m_q1t1.v1").is_some());
         assert!(find_workload("storage.rnd4k_q32t16.v1").is_some());
         assert!(find_workload("storage.rnd4k_q1t1.v1").is_some());
         assert!(find_workload("storage.mixed_70r30w_4k.v1").is_some());
-        assert_eq!(builtin_workloads().len(), 20);
+        assert_eq!(builtin_workloads().len(), 22);
 
         let gpu_ids = active_workloads_for_subsystems(&[Subsystem::Gpu]);
         assert_eq!(
@@ -645,6 +650,7 @@ mod tests {
                 "gpu.vram_bandwidth.v1",
                 "gpu.pcie_transfer.v1",
                 "gpu.frame_pacing_sim.v1",
+                "llm.decode_q4_gpu.v1",
             ]
         );
 
@@ -674,6 +680,7 @@ mod tests {
                 .iter()
                 .any(|id| id == "mem.cache_latency_ladder.v1")
         );
+        assert!(cpu_mem_ids.iter().any(|id| id == "llm.decode_q4_cpu.v1"));
     }
 
     #[test]

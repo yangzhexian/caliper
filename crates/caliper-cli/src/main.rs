@@ -742,6 +742,7 @@ mod tests {
                 "gpu.vram_bandwidth.v1".into(),
                 "gpu.pcie_transfer.v1".into(),
                 "gpu.frame_pacing_sim.v1".into(),
+                "llm.decode_q4_gpu.v1".into(),
             ])
         );
 
