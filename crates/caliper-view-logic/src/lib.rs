@@ -697,4 +697,88 @@ mod tests {
         assert!((chart.series[1].extra_metrics["dram_256mib_ns"] - 65.8).abs() < 1e-9);
         assert!(chart.series[1].extra_metrics["dram_to_l1_ratio"] > 80.0);
     }
+
+    #[test]
+    fn builds_multi_batch_thermal_soak_line_chart() {
+        let mut batches = sample_tuning_batches();
+        assert!(build_series_line_chart(&batches, "cpu.thermal_soak.v1").is_none());
+
+        let mk_soak = |windows: [f64; 3]| -> WorkloadResult {
+            let points = vec![
+                SeriesPoint {
+                    x_label: "1m".into(),
+                    x_value: 60.0,
+                    y_value: windows[0],
+                },
+                SeriesPoint {
+                    x_label: "2m".into(),
+                    x_value: 120.0,
+                    y_value: windows[1],
+                },
+                SeriesPoint {
+                    x_label: "3m".into(),
+                    x_value: 180.0,
+                    y_value: windows[2],
+                },
+            ];
+            let tti = ((windows[0] - windows[2]) / windows[0]) * 100.0;
+            let mut extra = BTreeMap::new();
+            extra.insert("thermal_throttle_index_pct".into(), tti);
+            extra.insert("first_window_mb_s".into(), windows[0]);
+            extra.insert("last_window_mb_s".into(), windows[2]);
+            extra.insert(
+                "min_window_mb_s".into(),
+                windows.iter().copied().fold(f64::INFINITY, f64::min),
+            );
+            extra.insert("soak_duration_secs".into(), 180.0);
+
+            let samples = windows.to_vec();
+            let summary = compute_sample_stats(&samples);
+            WorkloadResult {
+                workload_id: "cpu.thermal_soak.v1".into(),
+                display_name: "CPU Sustained Thermal Soak (Compression + Hash)".into(),
+                subsystem: Subsystem::Cpu,
+                unit: MetricUnit::MbPerSec,
+                direction: ScoreDirection::HigherIsBetter,
+                samples,
+                summary: summary.clone(),
+                normalized_score: normalized_score(
+                    summary.primary(),
+                    4000.0,
+                    ScoreDirection::HigherIsBetter,
+                ),
+                duration_ms: 181_500,
+                verification: VerificationStatus::Passed {
+                    checksum: format!("tti={tti:+.2}%, windows=3"),
+                },
+                telemetry: None,
+                series_points: points,
+                attributes: BTreeMap::new(),
+                extra_metrics: extra,
+            }
+        };
+
+        // Stock cooler shows 8% thermal decay; upgraded PTM7950 + CO -15 stays within 1%.
+        batches[0].results.push(mk_soak([6000.0, 5760.0, 5520.0]));
+        batches[2].results.push(mk_soak([6200.0, 6170.0, 6138.0]));
+
+        let chart = build_series_line_chart(&batches, "cpu.thermal_soak.v1")
+            .expect("thermal soak chart present");
+        assert_eq!(chart.workload_id, "cpu.thermal_soak.v1");
+        assert_eq!(chart.subsystem, Subsystem::Cpu);
+        assert_eq!(chart.unit_symbol, "MB/s");
+        assert_eq!(chart.direction, ScoreDirection::HigherIsBetter);
+        assert_eq!(chart.x_labels, vec!["1m", "2m", "3m"]);
+        assert!((chart.x_min - 60.0).abs() < 1e-9);
+        assert!((chart.x_max - 180.0).abs() < 1e-9);
+        assert!((chart.y_min - 5520.0).abs() < 1e-9);
+        assert!((chart.y_max - 6200.0).abs() < 1e-9);
+        assert_eq!(chart.series.len(), 2);
+        assert_eq!(chart.series[0].batch_id, "sample-01");
+        assert_eq!(chart.series[0].color_hex, BATCH_PALETTE_HEX[0]);
+        assert_eq!(chart.series[1].batch_id, "sample-03");
+        assert_eq!(chart.series[1].color_hex, BATCH_PALETTE_HEX[2]);
+        assert!((chart.series[0].extra_metrics["thermal_throttle_index_pct"] - 8.0).abs() < 1e-9);
+        assert!((chart.series[1].extra_metrics["thermal_throttle_index_pct"] - 1.0).abs() < 1e-9);
+    }
 }

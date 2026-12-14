@@ -41,7 +41,7 @@ fn print_usage() {
          USAGE:\n\
          \x20 caliper-cli scenarios\n\
          \x20 caliper-cli inspect\n\
-         \x20 caliper-cli run [--scenario <id> | --workload <id1,id2>] --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--threads N] [--quick] [--data-dir <dir>]\n\
+         \x20 caliper-cli run [--scenario <id> | --workload <id1,id2>] --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--threads N] [--soak-secs N] [--quick] [--data-dir <dir>]\n\
          \x20 caliper-cli list [--data-dir <dir>]\n\
          \x20 caliper-cli compare [--baseline <id>] [--all | <id1> <id2> ...] [--data-dir <dir>]\n\
          \n\
@@ -111,6 +111,7 @@ struct RunOptions {
     notes: String,
     iterations: usize,
     threads: Option<usize>,
+    soak_secs: Option<u64>,
     quick: bool,
     data_dir: Option<PathBuf>,
 }
@@ -124,6 +125,7 @@ fn parse_run_options(args: &[String]) -> Result<RunOptions, String> {
         notes: String::new(),
         iterations: 3,
         threads: None,
+        soak_secs: None,
         quick: false,
         data_dir: None,
     };
@@ -182,6 +184,17 @@ fn parse_run_options(args: &[String]) -> Result<RunOptions, String> {
                 }
                 opts.threads = Some(parsed);
             }
+            "--soak-secs" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --soak-secs")?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --soak-secs '{raw}'"))?;
+                if parsed == 0 {
+                    return Err("--soak-secs must be >= 1".into());
+                }
+                opts.soak_secs = Some(parsed);
+            }
             "--quick" => opts.quick = true,
             "--data-dir" => {
                 i += 1;
@@ -211,6 +224,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         quick: opts.quick,
         cooldown_ms: if opts.quick { 0 } else { 500 },
         threads_override: opts.threads,
+        soak_duration_secs: opts.soak_secs,
     };
 
     let batch = if opts.workloads.is_empty() {
@@ -454,6 +468,26 @@ mod tests {
 
         let bad_nan: Vec<String> = vec!["--threads".into(), "abc".into()];
         assert!(parse_run_options(&bad_nan).is_err());
+    }
+
+    #[test]
+    fn parses_soak_secs_option_and_rejects_invalid_values() {
+        let args: Vec<String> = vec![
+            "--workload".into(),
+            "cpu.thermal_soak.v1".into(),
+            "--soak-secs".into(),
+            "180".into(),
+            "--label".into(),
+            "soak-3m".into(),
+        ];
+        let opts = parse_run_options(&args).expect("valid soak options");
+        assert_eq!(opts.soak_secs, Some(180));
+        assert_eq!(opts.workloads, vec!["cpu.thermal_soak.v1"]);
+
+        assert!(parse_run_options(&["--soak-secs".into(), "0".into()]).is_err());
+        assert!(parse_run_options(&["--soak-secs".into(), "-5".into()]).is_err());
+        assert!(parse_run_options(&["--soak-secs".into(), "abc".into()]).is_err());
+        assert!(parse_run_options(&["--soak-secs".into()]).is_err());
     }
 
     #[test]

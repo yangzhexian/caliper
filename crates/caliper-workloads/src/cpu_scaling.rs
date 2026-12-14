@@ -720,6 +720,7 @@ mod tests {
             quick: true,
             cooldown_ms: 0,
             threads_override: Some(6),
+            ..RunConfig::default()
         };
         let res = crate::execute_workload(&CpuThreadScalingWorkload, &cfg);
         assert!(matches!(

@@ -1,3 +1,4 @@
+pub mod compression;
 pub mod cpu;
 pub mod cpu_fft;
 pub mod cpu_gemm;
@@ -24,6 +25,7 @@ pub struct RunConfig {
     pub quick: bool,
     pub cooldown_ms: u64,
     pub threads_override: Option<usize>,
+    pub soak_duration_secs: Option<u64>,
 }
 
 impl Default for RunConfig {
@@ -33,6 +35,7 @@ impl Default for RunConfig {
             quick: false,
             cooldown_ms: 300,
             threads_override: None,
+            soak_duration_secs: None,
         }
     }
 }
@@ -71,6 +74,16 @@ pub trait Workload: Send + Sync {
     fn direction(&self) -> ScoreDirection;
     /// Reference value corresponding to a normalized score of 1000.0.
     fn reference_value(&self) -> f64;
+    /// Returns `true` for fixed-duration sustained workloads (e.g. thermal soak) that run
+    /// one short warm-up plus a single full-duration pass rather than `1 + iterations` passes.
+    fn is_sustained(&self) -> bool {
+        false
+    }
+    /// Warm-up phase executed before formal measurement and discarded from scoring.
+    fn run_warmup(&self, config: &RunConfig) {
+        let warmup = self.run_iteration(config);
+        black_box(warmup.value);
+    }
     fn run_iteration(&self, config: &RunConfig) -> IterationMeasurement;
 }
 
@@ -81,6 +94,8 @@ pub fn builtin_workloads() -> Vec<Box<dyn Workload>> {
         Box::new(cpu_gemm::Fp64GemmSimdWorkload),
         Box::new(cpu_fft::Fp64FftMtWorkload),
         Box::new(cpu_scaling::CpuThreadScalingWorkload),
+        Box::new(compression::CompressionMixWorkload),
+        Box::new(compression::ThermalSoakWorkload),
         Box::new(memory::StreamTriadWorkload),
         Box::new(memory::PointerChaseLatencyWorkload),
         Box::new(memory_ladder::CacheLatencyLadderWorkload),
@@ -91,14 +106,20 @@ pub fn find_workload(id: &str) -> Option<Box<dyn Workload>> {
     builtin_workloads().into_iter().find(|w| w.id() == id)
 }
 
-/// Executes a single workload using Warm-up -> N iterations -> stats & verification.
+/// Executes a single workload using Warm-up -> formal execution -> stats & verification.
+/// Sustained workloads run one short `run_warmup` followed by a single fixed-duration
+/// `run_iteration`, using the returned window `series_points` as `samples`.
 pub fn execute_workload(workload: &dyn Workload, config: &RunConfig) -> WorkloadResult {
-    let iters = config.iterations.max(1);
+    let sustained = workload.is_sustained();
+    let iters = if sustained {
+        1
+    } else {
+        config.iterations.max(1)
+    };
     let started = Instant::now();
 
-    // Warm-up iteration (discarded from score to prime caches and boost state).
-    let warmup = workload.run_iteration(config);
-    black_box(warmup.value);
+    // Warm-up phase (discarded from score to prime caches and boost state).
+    workload.run_warmup(config);
 
     let mut samples = Vec::with_capacity(iters);
     let mut verification = VerificationStatus::NotApplicable;
@@ -108,7 +129,11 @@ pub fn execute_workload(workload: &dyn Workload, config: &RunConfig) -> Workload
 
     for _ in 0..iters {
         let m = workload.run_iteration(config);
-        samples.push(m.value);
+        if sustained && !m.series_points.is_empty() {
+            samples.extend(m.series_points.iter().map(|pt| pt.y_value));
+        } else {
+            samples.push(m.value);
+        }
         update_verification(
             &mut verification,
             m.checksum,
@@ -351,6 +376,15 @@ fn collect_result_warnings(res: &WorkloadResult, warnings: &mut Vec<String>) {
             res.workload_id, res.summary.cv_percent
         ));
     }
+    if let Some(&tti) = res.extra_metrics.get("thermal_throttle_index_pct")
+        && tti.is_finite()
+        && tti >= 5.0
+    {
+        warnings.push(format!(
+            "Thermal throttling detected on {} (Thermal Throttle Index = {:.2}% >= 5.0%) — check cooling, fan curve, or power limits.",
+            res.workload_id, tti
+        ));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -448,6 +482,7 @@ mod tests {
             quick: true,
             cooldown_ms: 0,
             threads_override: Some(2),
+            ..RunConfig::default()
         };
         let batch = run_scenario(
             ScenarioId::OverclockTuning,
@@ -508,8 +543,11 @@ mod tests {
         assert!(find_workload("cpu.fp64_gemm_mt.v2").is_some());
         assert!(find_workload("cpu.fft_fp64_mt.v1").is_some());
         assert!(find_workload("cpu.thread_scaling.v1").is_some());
+        assert!(find_workload("cpu.compression_mix.v1").is_some());
+        assert!(find_workload("cpu.thermal_soak.v1").is_some());
         assert!(find_workload("mem.pointer_chase_latency.v1").is_some());
         assert!(find_workload("mem.cache_latency_ladder.v1").is_some());
+        assert_eq!(builtin_workloads().len(), 10);
     }
 
     #[test]
@@ -593,6 +631,7 @@ mod tests {
             quick: true,
             cooldown_ms: 0,
             threads_override: Some(4),
+            ..RunConfig::default()
         };
         let res = execute_workload(&mock, &cfg);
 
@@ -621,6 +660,7 @@ mod tests {
             quick: true,
             cooldown_ms: 0,
             threads_override: Some(1),
+            ..RunConfig::default()
         };
         let res = execute_workload(&FailingMockWorkload, &cfg);
         assert!(matches!(
@@ -628,5 +668,127 @@ mod tests {
             VerificationStatus::Failed { .. }
         ));
         assert_eq!(res.extra_metrics.get("residual_rel_err"), Some(&1e-6));
+    }
+
+    #[test]
+    fn sustained_workload_runs_once_and_populates_samples_from_series_windows() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SustainedMock {
+            warmup_calls: AtomicUsize,
+            iter_calls: AtomicUsize,
+            emit_series: bool,
+            tti_pct: f64,
+        }
+
+        impl Workload for SustainedMock {
+            fn id(&self) -> &'static str {
+                "test.sustained_mock.v1"
+            }
+            fn display_name(&self) -> &'static str {
+                "Sustained Mock"
+            }
+            fn subsystem(&self) -> Subsystem {
+                Subsystem::Cpu
+            }
+            fn unit(&self) -> MetricUnit {
+                MetricUnit::MbPerSec
+            }
+            fn direction(&self) -> ScoreDirection {
+                ScoreDirection::HigherIsBetter
+            }
+            fn reference_value(&self) -> f64 {
+                4000.0
+            }
+            fn is_sustained(&self) -> bool {
+                true
+            }
+            fn run_warmup(&self, _config: &RunConfig) {
+                self.warmup_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            fn run_iteration(&self, _config: &RunConfig) -> IterationMeasurement {
+                self.iter_calls.fetch_add(1, Ordering::Relaxed);
+                let mut extra = BTreeMap::new();
+                extra.insert("thermal_throttle_index_pct".into(), self.tti_pct);
+                let series_points = if self.emit_series {
+                    vec![
+                        SeriesPoint {
+                            x_label: "1m".into(),
+                            x_value: 60.0,
+                            y_value: 5000.0,
+                        },
+                        SeriesPoint {
+                            x_label: "2m".into(),
+                            x_value: 120.0,
+                            y_value: 4800.0,
+                        },
+                        SeriesPoint {
+                            x_label: "3m".into(),
+                            x_value: 180.0,
+                            y_value: 4600.0,
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                };
+                IterationMeasurement {
+                    value: 4800.0,
+                    checksum: Some("ok".into()),
+                    verification_ok: true,
+                    expected_checksum: Some("ok".into()),
+                    series_points,
+                    extra_metrics: extra,
+                    ..IterationMeasurement::new(4800.0)
+                }
+            }
+        }
+
+        let mock = SustainedMock {
+            warmup_calls: AtomicUsize::new(0),
+            iter_calls: AtomicUsize::new(0),
+            emit_series: true,
+            tti_pct: 8.0,
+        };
+        let cfg = RunConfig {
+            iterations: 5,
+            quick: true,
+            cooldown_ms: 0,
+            ..RunConfig::default()
+        };
+        let res = execute_workload(&mock, &cfg);
+        assert_eq!(mock.warmup_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(mock.iter_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(res.samples, vec![5000.0, 4800.0, 4600.0]);
+        assert_eq!(res.summary.count, 3);
+        assert!((res.summary.median - 4800.0).abs() < 1e-9);
+        assert!(res.summary.cv_percent > 0.0);
+
+        let mut warnings = Vec::new();
+        collect_result_warnings(&res, &mut warnings);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("Thermal throttling detected")),
+            "expected thermal throttling warning for TTI=8.0%, got {warnings:?}"
+        );
+
+        // Fallback when sustained workload returns empty series_points + no warning when TTI < 5%.
+        let fallback_mock = SustainedMock {
+            warmup_calls: AtomicUsize::new(0),
+            iter_calls: AtomicUsize::new(0),
+            emit_series: false,
+            tti_pct: 2.5,
+        };
+        let res2 = execute_workload(&fallback_mock, &cfg);
+        assert_eq!(fallback_mock.iter_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(res2.samples, vec![4800.0]);
+        let mut warnings2 = Vec::new();
+        collect_result_warnings(&res2, &mut warnings2);
+        assert!(
+            !warnings2
+                .iter()
+                .any(|w| w.contains("Thermal throttling detected")),
+            "unexpected thermal warning for TTI=2.5%: {warnings2:?}"
+        );
     }
 }

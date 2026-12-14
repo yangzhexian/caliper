@@ -547,6 +547,7 @@ mod tests {
                 quick: true,
                 cooldown_ms: 0,
                 threads_override: Some(1),
+                ..RunConfig::default()
             },
         );
         assert!(matches!(
@@ -574,6 +575,7 @@ mod tests {
             quick: true,
             cooldown_ms: 0,
             threads_override: Some(1),
+            ..RunConfig::default()
         };
         let res = crate::execute_workload(&CacheLatencyLadderWorkload, &cfg);
         assert!(
