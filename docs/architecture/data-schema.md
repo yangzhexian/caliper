@@ -90,9 +90,9 @@ dev.caliper.bench/
 | `avg_gpu_clock_mhz` | `Option<f64>` | GPU 平均核心频率（MHz） |
 | `peak_gpu_mem_used_mib` | `Option<f64>` | GPU 峰值显存占用（MiB） |
 | `avg_gpu_fan_pct` | `Option<f64>` | GPU 平均风扇转速占比（%） |
-| `ccd_temp_delta_c` | `Option<f64>` | 双 CCD 温差（°C，由 WP-303 外部传感器日志填充） |
+| `ccd_temp_delta_c` | `Option<f64>` | 双 CCD 温差均值（`\|CCD1 - CCD2\|`，°C，由 WP-303 外部传感器日志聚合填充） |
 | `sample_count` | `Option<u32>` | 参与聚合的遥测采样点数量 |
-| `source` | `Option<String>` | 遥测数据源标识：原生实时组合值包括 `"windows_pdh_nvml"`（PDH CPU + NVIDIA NVML）、`"windows_pdh_adl"`（PDH CPU + AMD ADL/DXGI）、`"windows_pdh_gpu"`（PDH CPU + Windows DXGI/PDH 跨厂商兜底）、`"windows_pdh_cpu"`（仅 CPU PDH）、`"nvml"` / `"adl"` / `"windows_gpu"`（仅 GPU 实时）；外部日志导入值包括 `"argus_hist"`、`"hwinfo_csv"` |
+| `source` | `Option<String>` | 遥测数据源标识：原生实时组合值包括 `"windows_pdh_nvml"`（PDH CPU + NVIDIA NVML）、`"windows_pdh_adl"`（PDH CPU + AMD ADL/DXGI）、`"windows_pdh_gpu"`（PDH CPU + Windows DXGI/PDH 跨厂商兜底）、`"windows_pdh_cpu"`（仅 CPU PDH）、`"nvml"` / `"adl"` / `"windows_gpu"`（仅 GPU 实时）；外部日志导入值包括 `"argus_hist"`、`"hwinfo_csv"`；与实时遥测按时间窗合并后以 `+` 拼接去重（如 `"windows_pdh_nvml+argus_hist"`、`"windows_pdh_nvml+hwinfo_csv"`） |
 
 ### 2.5 `TelemetrySample`（`<batch_id>.tel.jsonl` 时序流单行格式）
 
@@ -107,11 +107,26 @@ dev.caliper.bench/
 | `cpu_clock_mhz` | `Option<f64>` | 系统平均 CPU 表显频率（MHz） |
 | `cpu_effective_clock_mhz` | `Option<f64>` | CPU 有效频率（MHz，若传感器支持） |
 | `cpu_temp_c` | `Option<f64>` | CPU 温度（°C，缺失时省略） |
+| `ccd_temp_delta_c` | `Option<f64>` | 双 CCD 瞬时温差 `\|CCD1 - CCD2\|`（°C，缺失时省略；旧 `.tel.jsonl` 缺省向后兼容） |
 | `cpu_power_w` | `Option<f64>` | CPU 功耗（W，缺失时省略） |
 | `mem_used_gib` | `Option<f64>` | 实时已用物理内存（GiB） |
 | `gpu_temp_c` / `gpu_power_w` / `gpu_clock_mhz` / `gpu_mem_used_mib` / `gpu_fan_pct` | `Option<f64>` | GPU 实时传感字段（缺失时省略） |
 | `per_core_util_pct` | `Vec<f64>` | 按 `(processor_group, logical_index)` 排序的逐逻辑核利用率（空时省略） |
 | `per_core_clock_mhz` | `Vec<f64>` | 按 `(processor_group, logical_index)` 排序的逐逻辑核频率 MHz（空时省略） |
+
+### 2.6 `BatchDelta`（多批次对比行遥测与能效增量字段）
+
+`compare_batches` 生成的 `ComparisonReport` 对比行条目（所有新增字段均标记 `#[serde(default)]`）：
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `perf_per_watt` | `Option<f64>` | 该项归一化能效比（`normalized_score / avg_power_w`，pts/W） |
+| `perf_per_watt_delta_percent` | `Option<f64>` | 相对基线批次的 Perf/Watt 变化率（%，正值表示能效提升；基线为 `0.0`） |
+| `avg_power_w` | `Option<f64>` | 按子系统优先选取的平均功耗（GPU 项优先 `avg_gpu_power_w`，其余取 `avg_cpu_power_w`，W） |
+| `peak_temp_c` | `Option<f64>` | 按子系统优先选取的峰值温度（GPU 项优先 `peak_gpu_temp_c`，其余取 `peak_cpu_temp_c`，°C） |
+| `peak_temp_delta_c` | `Option<f64>` | 相对基线批次的峰值温差（`target_peak_temp_c - baseline_peak_temp_c`，°C，负值表示降温） |
+| `ccd_temp_delta_c` | `Option<f64>` | 来自 `TelemetrySummary.ccd_temp_delta_c` 的双 CCD 温差（°C） |
+| `clock_stretching_suspect` | `bool` | 本批次内有效/表显频率比异常或跨批次同频掉分触发的时钟拉伸标记 |
 
 ---
 
