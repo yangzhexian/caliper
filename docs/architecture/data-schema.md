@@ -65,9 +65,9 @@ dev.caliper.bench/
 | `duration_ms` | `u64` | 该单项总耗时（毫秒） |
 | `verification` | `VerificationStatus` | `Passed { checksum }` / `Failed { expected, actual }` / `NotApplicable` |
 | `telemetry` | `Option<TelemetrySummary>` | 该单项执行窗口内的 `avg/peak_cpu_temp_c`、`avg/peak_cpu_power_w`、`avg_cpu_clock_mhz`、`avg_effective_clock_mhz`、`avg_gpu_temp_c`、`avg_gpu_power_w` |
-| `series_points` | `Vec<SeriesPoint>` | 可选内部曲线点（例如线程扩展曲线 `(threads, gflops)`、缓存延迟阶梯 `(working_set_kb, ns)`） |
+| `series_points` | `Vec<SeriesPoint>` | 可选内部曲线点（例如线程扩展曲线 `(threads, gflops)`、缓存延迟阶梯 `(working_set_kb, ns)`）；多轮迭代按 `(x_label, x_value)` 保序对齐并以 `SampleStats::primary()` 聚合 |
 | `attributes` | `BTreeMap<String, String>` | 可选结构化属性标签（默认空、缺省向后兼容），如 `simd_isa`（`"avx512f"` / `"avx2_fma"` / `"scalar"`） |
-| `extra_metrics` | `BTreeMap<String, f64>` | 可选附加数值指标（默认空、缺省向后兼容），如 `residual_rel_err`、`ifft_max_rel_err`、`parseval_rel_err` |
+| `extra_metrics` | `BTreeMap<String, f64>` | 可选附加数值指标（默认空、缺省向后兼容）：`*_err` 类（如 `residual_rel_err`、`ifft_max_rel_err`、`parseval_rel_err`）跨轮取最坏最大值；其余指标（如 `single_thread_gflops`、`max_thread_gflops`、`mp_ratio`、`linear_scaling_efficiency_pct`、`cross_ccd_8t_to_16t_pct`、`smt_16t_to_max_pct`）按各轮值经 `SampleStats::primary()` 聚合 |
 
 ---
 
