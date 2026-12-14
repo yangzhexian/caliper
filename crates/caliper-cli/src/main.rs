@@ -3,7 +3,7 @@ use caliper_core::{
     WorkloadResult, builtin_scenarios, compare_batches, default_data_dir, find_scenario,
 };
 use caliper_telemetry::{
-    CpuTelemetryProvider, collect_hardware_fingerprint, probe_live_cpu_telemetry,
+    LiveTelemetryProvider, collect_hardware_fingerprint, probe_live_telemetry,
 };
 use caliper_view_logic::render_comparison_text;
 use caliper_workloads::{
@@ -24,7 +24,7 @@ fn main() -> ExitCode {
     let result = match args[0].as_str() {
         "scenarios" => cmd_scenarios(),
         "inspect" => cmd_inspect(),
-        "telemetry" => cmd_telemetry(),
+        "telemetry" => cmd_telemetry(&args[1..]),
         "run" => cmd_run(&args[1..]),
         "list" => cmd_list(&args[1..]),
         "compare" => cmd_compare(&args[1..]),
@@ -47,7 +47,7 @@ fn print_usage() {
          USAGE:\n\
          \x20 caliper-cli scenarios\n\
          \x20 caliper-cli inspect\n\
-         \x20 caliper-cli telemetry\n\
+         \x20 caliper-cli telemetry [--gpu <name>]\n\
          \x20 caliper-cli run [--scenario <id> | --workload <id1,id2>] [--subsystem <list>] [--storage-dir <dir>] [--gpu <name>] --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--threads N] [--soak-secs N] [--quick] [--no-telemetry] [--data-dir <dir>]\n\
          \x20 caliper-cli list [--data-dir <dir>]\n\
          \x20 caliper-cli compare [--baseline <id>] [--all | <id1> <id2> ...] [--data-dir <dir>]\n\
@@ -113,17 +113,52 @@ fn cmd_inspect() -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_telemetry() -> Result<(), String> {
-    println!("Sampling live CPU telemetry (~1.0s)...");
-    let (samples, summary) = probe_live_cpu_telemetry(1000, 500);
-    let Some(summary) = summary else {
+fn parse_telemetry_options(args: &[String]) -> Result<Option<String>, String> {
+    let mut gpu: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--gpu" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --gpu")?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err("empty value for --gpu".into());
+                }
+                gpu = Some(trimmed.to_string());
+            }
+            other => return Err(format!("unknown option '{other}' for telemetry")),
+        }
+        i += 1;
+    }
+    Ok(gpu)
+}
+
+fn cmd_telemetry(args: &[String]) -> Result<(), String> {
+    let gpu_filter = parse_telemetry_options(args)?;
+    match &gpu_filter {
+        Some(filter) => println!("Sampling live CPU + GPU telemetry (~1.0s, gpu='{filter}')..."),
+        None => println!("Sampling live CPU + GPU telemetry (~1.0s)..."),
+    }
+
+    let probe = probe_live_telemetry(1000, 500, gpu_filter.as_deref());
+    let Some(ref summary) = probe.summary else {
         println!("Live telemetry unavailable on this platform/environment.");
         return Ok(());
     };
 
     let source = summary.source.as_deref().unwrap_or("unknown");
-    let count = summary.sample_count.unwrap_or(samples.len() as u32);
+    let count = summary.sample_count.unwrap_or(probe.samples.len() as u32);
     println!("Live Telemetry Probe (source={source}, samples={count}):");
+    print_cpu_probe_lines(summary, probe.samples.last());
+    print_gpu_probe_lines(summary, &probe);
+    Ok(())
+}
+
+fn print_cpu_probe_lines(
+    summary: &TelemetrySummary,
+    last_sample: Option<&caliper_core::TelemetrySample>,
+) {
     println!(
         "  CPU Util   : {}",
         summary
@@ -167,7 +202,7 @@ fn cmd_telemetry() -> Result<(), String> {
             )
     );
 
-    if let Some(last) = samples.last() {
+    if let Some(last) = last_sample {
         if !last.per_core_util_pct.is_empty() {
             let min_u = last
                 .per_core_util_pct
@@ -205,7 +240,59 @@ fn cmd_telemetry() -> Result<(), String> {
             );
         }
     }
-    Ok(())
+}
+
+fn print_gpu_probe_lines(
+    summary: &TelemetrySummary,
+    probe: &caliper_telemetry::LiveTelemetryProbe,
+) {
+    println!(
+        "  GPU Adapter: {}",
+        probe.gpu_adapter.as_deref().unwrap_or("unavailable")
+    );
+    println!(
+        "  GPU Backend: {}",
+        probe.gpu_backend.as_deref().unwrap_or("none")
+    );
+    println!(
+        "  GPU Temp   : {}",
+        summary.avg_gpu_temp_c.map_or_else(
+            || "n/a (sensor unavailable)".into(),
+            |v| format!("{v:.1} C")
+        )
+    );
+    println!(
+        "  GPU Power  : {}",
+        summary.avg_gpu_power_w.map_or_else(
+            || "n/a (sensor unavailable)".into(),
+            |v| format!("{v:.1} W")
+        )
+    );
+    println!(
+        "  GPU Clock  : {}",
+        summary.avg_gpu_clock_mhz.map_or_else(
+            || "n/a (sensor unavailable)".into(),
+            |v| format!("{v:.0} MHz")
+        )
+    );
+    println!(
+        "  GPU VRAM   : {}",
+        summary
+            .peak_gpu_mem_used_mib
+            .map_or_else(|| "n/a".into(), |v| format!("{v:.1} MiB"))
+    );
+    println!(
+        "  GPU Fan    : {}",
+        summary
+            .avg_gpu_fan_pct
+            .map_or_else(|| "n/a (sensor unavailable)".into(), |v| format!("{v:.0}%"))
+    );
+    println!(
+        "  GPU Util   : {}",
+        probe
+            .avg_gpu_util_pct
+            .map_or_else(|| "n/a".into(), |v| format!("{v:.1}%"))
+    );
 }
 
 struct RunOptions {
@@ -461,6 +548,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     println!("Collecting hardware fingerprint...");
     let hardware = collect_hardware_fingerprint();
+    let telemetry_provider = (!opts.no_telemetry)
+        .then(|| LiveTelemetryProvider::new().with_gpu_filter(opts.gpu.clone()));
+    let telemetry_ref = telemetry_provider
+        .as_ref()
+        .map(|p| p as &dyn TelemetryProvider);
+
     let cfg = RunConfig {
         iterations: if opts.quick {
             opts.iterations.clamp(1, 2)
@@ -474,11 +567,6 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         storage_dir: opts.storage_dir,
         gpu_adapter_filter: opts.gpu,
     };
-
-    let telemetry_provider = (!opts.no_telemetry).then(CpuTelemetryProvider::new);
-    let telemetry_ref = telemetry_provider
-        .as_ref()
-        .map(|p| p as &dyn TelemetryProvider);
 
     let output = match target {
         RunTarget::Scenario(scenario_id) => {
@@ -594,7 +682,7 @@ fn print_workload_result_line(res: &WorkloadResult) {
         res.duration_ms,
         attr_parts,
     );
-    if let Some(tel_line) = res.telemetry.as_ref().and_then(format_telemetry_summary) {
+    if let Some(tel_line) = format_result_telemetry_summary(res) {
         println!("      Telemetry: {tel_line}");
     }
     if let Some(series_line) = format_series_summary(res) {
@@ -602,8 +690,37 @@ fn print_workload_result_line(res: &WorkloadResult) {
     }
 }
 
-fn format_telemetry_summary(tel: &TelemetrySummary) -> Option<String> {
+fn format_result_telemetry_summary(res: &WorkloadResult) -> Option<String> {
+    let tel = res.telemetry.as_ref()?;
+    format_telemetry_summary(tel, res.subsystem, res.perf_per_watt())
+}
+
+fn format_telemetry_summary(
+    tel: &TelemetrySummary,
+    subsystem: Subsystem,
+    perf_per_watt: Option<f64>,
+) -> Option<String> {
     let mut parts = Vec::new();
+    if subsystem == Subsystem::Gpu {
+        append_gpu_telemetry_parts(tel, &mut parts);
+        append_cpu_telemetry_parts(tel, &mut parts);
+    } else {
+        append_cpu_telemetry_parts(tel, &mut parts);
+        append_gpu_telemetry_parts(tel, &mut parts);
+    }
+    if let Some(ppw) = perf_per_watt {
+        parts.push(format!("perf/W={ppw:.2}pts/W"));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if let Some(n) = tel.sample_count {
+        parts.push(format!("n={n}"));
+    }
+    Some(parts.join(", "))
+}
+
+fn append_cpu_telemetry_parts(tel: &TelemetrySummary, parts: &mut Vec<String>) {
     if let Some(clk) = tel.avg_cpu_clock_mhz {
         parts.push(format!("cpu_clk={clk:.0}MHz"));
     }
@@ -625,13 +742,24 @@ fn format_telemetry_summary(tel: &TelemetrySummary) -> Option<String> {
     if tel.clock_stretching_detected == Some(true) {
         parts.push("CLOCK_STRETCHING".into());
     }
-    if parts.is_empty() {
-        return None;
+}
+
+fn append_gpu_telemetry_parts(tel: &TelemetrySummary, parts: &mut Vec<String>) {
+    if let Some(temp) = tel.peak_gpu_temp_c.or(tel.avg_gpu_temp_c) {
+        parts.push(format!("gpu_temp={temp:.1}C"));
     }
-    if let Some(n) = tel.sample_count {
-        parts.push(format!("n={n}"));
+    if let Some(pwr) = tel.avg_gpu_power_w {
+        parts.push(format!("gpu_pwr={pwr:.1}W"));
     }
-    Some(parts.join(", "))
+    if let Some(clk) = tel.avg_gpu_clock_mhz {
+        parts.push(format!("gpu_clk={clk:.0}MHz"));
+    }
+    if let Some(vram) = tel.peak_gpu_mem_used_mib {
+        parts.push(format!("gpu_vram={vram:.0}MiB"));
+    }
+    if let Some(fan) = tel.avg_gpu_fan_pct {
+        parts.push(format!("gpu_fan={fan:.0}%"));
+    }
 }
 
 fn format_extra_metric(key: &str, value: f64) -> String {
@@ -923,15 +1051,40 @@ mod tests {
             avg_mem_used_gib: Some(16.2),
             avg_cpu_power_w: Some(175.0),
             peak_cpu_temp_c: Some(81.5),
+            avg_gpu_temp_c: Some(65.0),
+            peak_gpu_temp_c: Some(69.0),
+            avg_gpu_power_w: Some(215.5),
+            avg_gpu_clock_mhz: Some(2820.0),
+            peak_gpu_mem_used_mib: Some(4096.0),
+            avg_gpu_fan_pct: Some(48.0),
             sample_count: Some(6),
             ..Default::default()
         };
-        let formatted = format_telemetry_summary(&summary).expect("formatted telemetry");
+        let formatted =
+            format_telemetry_summary(&summary, Subsystem::Gpu, Some(9.28)).expect("formatted");
+        assert!(formatted.starts_with("gpu_temp=69.0C"));
+        assert!(formatted.contains("gpu_pwr=215.5W"));
+        assert!(formatted.contains("gpu_clk=2820MHz"));
+        assert!(formatted.contains("gpu_vram=4096MiB"));
+        assert!(formatted.contains("gpu_fan=48%"));
         assert!(formatted.contains("cpu_clk=5025MHz"));
         assert!(formatted.contains("cpu_util=98.4%"));
         assert!(formatted.contains("mem_gib=16.2"));
         assert!(formatted.contains("cpu_pwr=175.0W"));
         assert!(formatted.contains("cpu_temp=81.5C"));
+        assert!(formatted.contains("perf/W=9.28pts/W"));
         assert!(formatted.contains("n=6"));
+    }
+
+    #[test]
+    fn parses_telemetry_gpu_option_and_rejects_invalid_args() {
+        assert_eq!(parse_telemetry_options(&[]).expect("default"), None);
+        assert_eq!(
+            parse_telemetry_options(&["--gpu".into(), " radeon ".into()]).expect("gpu filter"),
+            Some("radeon".to_string())
+        );
+        assert!(parse_telemetry_options(&["--gpu".into()]).is_err());
+        assert!(parse_telemetry_options(&["--gpu".into(), "   ".into()]).is_err());
+        assert!(parse_telemetry_options(&["--unknown".into()]).is_err());
     }
 }

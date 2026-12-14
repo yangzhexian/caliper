@@ -92,7 +92,7 @@ dev.caliper.bench/
 | `avg_gpu_fan_pct` | `Option<f64>` | GPU 平均风扇转速占比（%） |
 | `ccd_temp_delta_c` | `Option<f64>` | 双 CCD 温差（°C，由 WP-303 外部传感器日志填充） |
 | `sample_count` | `Option<u32>` | 参与聚合的遥测采样点数量 |
-| `source` | `Option<String>` | 遥测数据源标识（如 `"windows_pdh_cpu"`、`"nvml"`、`"argus_hist"`、`"hwinfo_csv"`） |
+| `source` | `Option<String>` | 遥测数据源标识：原生实时组合值包括 `"windows_pdh_nvml"`（PDH CPU + NVIDIA NVML）、`"windows_pdh_adl"`（PDH CPU + AMD ADL/DXGI）、`"windows_pdh_gpu"`（PDH CPU + Windows DXGI/PDH 跨厂商兜底）、`"windows_pdh_cpu"`（仅 CPU PDH）、`"nvml"` / `"adl"` / `"windows_gpu"`（仅 GPU 实时）；外部日志导入值包括 `"argus_hist"`、`"hwinfo_csv"` |
 
 ### 2.5 `TelemetrySample`（`<batch_id>.tel.jsonl` 时序流单行格式）
 

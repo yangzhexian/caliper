@@ -1,6 +1,8 @@
-//! Background 500 ms CPU telemetry sampler and Pre-Flight idle load checker.
+//! Background 500 ms CPU + GPU live telemetry samplers and Pre-Flight idle load checker.
 
-use crate::pdh_cpu::PdhCpuCollector;
+use crate::gpu_dxgi_adl::GpuTelemetryCollector;
+use crate::gpu_nvml::{GpuSensorSnapshot, NVML_BACKEND_NAME};
+use crate::pdh_cpu::{CpuSensorSnapshot, PdhCpuCollector, utc_now_rfc3339};
 use caliper_core::{
     ActiveTelemetryWindow, PREFLIGHT_IDLE_CPU_WARN_PCT, TelemetryProvider, TelemetrySample,
     TelemetrySummary, WorkloadTelemetryCapture, summarize_telemetry_samples,
@@ -16,8 +18,67 @@ pub const DEFAULT_SAMPLE_INTERVAL_MS: u64 = 500;
 /// Default Pre-Flight idle CPU measurement window (500 ms).
 pub const DEFAULT_PREFLIGHT_DURATION_MS: u64 = 500;
 
-/// Telemetry source identifier recorded in `TelemetrySummary.source`.
+/// Telemetry source identifier recorded in `TelemetrySummary.source` for CPU-only PDH runs.
 pub const PDH_TELEMETRY_SOURCE: &str = "windows_pdh_cpu";
+
+/// Telemetry source identifier when Windows PDH CPU and NVIDIA NVML GPU are both active.
+pub const PDH_NVML_TELEMETRY_SOURCE: &str = "windows_pdh_nvml";
+
+/// Telemetry source identifier when Windows PDH CPU and AMD ADL GPU are both active.
+pub const PDH_ADL_TELEMETRY_SOURCE: &str = "windows_pdh_adl";
+
+/// Telemetry source identifier when Windows PDH CPU and cross-vendor Windows GPU (DXGI/PDH) are active.
+pub const PDH_GPU_TELEMETRY_SOURCE: &str = "windows_pdh_gpu";
+
+/// Result of a live diagnostic probe (`caliper-cli telemetry`).
+#[derive(Debug, Clone, Default)]
+pub struct LiveTelemetryProbe {
+    pub samples: Vec<TelemetrySample>,
+    pub summary: Option<TelemetrySummary>,
+    pub gpu_adapter: Option<String>,
+    pub gpu_backend: Option<String>,
+    pub avg_gpu_util_pct: Option<f64>,
+}
+
+/// Resolves the canonical `TelemetrySummary.source` identifier from active CPU/GPU backends.
+pub fn telemetry_source_label(has_cpu: bool, gpu_backend: Option<&str>) -> &'static str {
+    match (has_cpu, gpu_backend) {
+        (true, Some(NVML_BACKEND_NAME)) => PDH_NVML_TELEMETRY_SOURCE,
+        (true, Some("adl")) => PDH_ADL_TELEMETRY_SOURCE,
+        (true, Some(_)) => PDH_GPU_TELEMETRY_SOURCE,
+        (true, None) => PDH_TELEMETRY_SOURCE,
+        (false, Some(NVML_BACKEND_NAME)) => NVML_BACKEND_NAME,
+        (false, Some("adl")) => "adl",
+        (false, Some(_)) => "windows_gpu",
+        (false, None) => "none",
+    }
+}
+
+/// Merges optional CPU and GPU instantaneous snapshots into a single `TelemetrySample`.
+pub(crate) fn merge_sensor_snapshots(
+    cpu: Option<CpuSensorSnapshot>,
+    gpu: Option<&GpuSensorSnapshot>,
+    workload_id: Option<&str>,
+    elapsed_ms: u64,
+) -> TelemetrySample {
+    let mut sample = match cpu {
+        Some(c) => c.into_sample(workload_id, elapsed_ms),
+        None => TelemetrySample {
+            timestamp_utc: utc_now_rfc3339(),
+            elapsed_ms,
+            workload_id: workload_id.map(ToString::to_string),
+            ..Default::default()
+        },
+    };
+    if let Some(g) = gpu {
+        sample.gpu_temp_c = g.gpu_temp_c;
+        sample.gpu_power_w = g.gpu_power_w;
+        sample.gpu_clock_mhz = g.gpu_clock_mhz;
+        sample.gpu_mem_used_mib = g.gpu_mem_used_mib;
+        sample.gpu_fan_pct = g.gpu_fan_pct;
+    }
+    sample
+}
 
 /// Samples total system CPU utilization over `duration_ms` (minimum 100 ms).
 /// Returns `None` on non-Windows hosts or when PDH counters are unavailable.
@@ -27,8 +88,8 @@ pub fn sample_idle_cpu_util_pct(duration_ms: u64) -> Option<f64> {
     collector.collect_snapshot().cpu_util_pct
 }
 
-/// Captures a short live telemetry probe over `total_duration_ms` at `step_ms` intervals.
-/// Useful for CLI diagnostics (`caliper-cli telemetry`).
+/// Captures a short live CPU-only telemetry probe over `total_duration_ms` at `step_ms` intervals.
+/// Kept for backward compatibility; prefer `probe_live_telemetry` for unified CPU + GPU probes.
 pub fn probe_live_cpu_telemetry(
     total_duration_ms: u64,
     step_ms: u64,
@@ -61,7 +122,73 @@ pub fn probe_live_cpu_telemetry(
     (samples, summary)
 }
 
-/// Live Windows PDH/PCW CPU telemetry provider implementing `caliper_core::TelemetryProvider`.
+/// Captures a unified live CPU + GPU telemetry probe over `total_duration_ms` at `step_ms` intervals.
+pub fn probe_live_telemetry(
+    total_duration_ms: u64,
+    step_ms: u64,
+    gpu_filter: Option<&str>,
+) -> LiveTelemetryProbe {
+    let mut cpu = PdhCpuCollector::open();
+    let mut gpu = GpuTelemetryCollector::open(gpu_filter);
+    if cpu.is_none() && gpu.is_none() {
+        return LiveTelemetryProbe::default();
+    }
+
+    let gpu_adapter = gpu.as_ref().map(|g| g.adapter_name().to_string());
+    let mut observed_gpu_backend: Option<&'static str> = gpu.as_ref().map(|g| g.backend_name());
+
+    let step = Duration::from_millis(step_ms.clamp(100, 2000));
+    let target = Duration::from_millis(total_duration_ms.max(step.as_millis() as u64));
+    let start = Instant::now();
+    let mut samples = Vec::new();
+    let mut util_sum = 0.0_f64;
+    let mut util_count = 0_usize;
+
+    while start.elapsed() < target || samples.is_empty() {
+        let remaining = target.saturating_sub(start.elapsed());
+        let wait = if samples.is_empty() {
+            step
+        } else {
+            remaining.min(step)
+        };
+        if wait.is_zero() {
+            break;
+        }
+        thread::sleep(wait);
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        let cpu_snap = cpu.as_mut().map(PdhCpuCollector::collect_snapshot);
+        let gpu_snap = gpu.as_mut().map(GpuTelemetryCollector::collect_snapshot);
+        if let Some(ref g) = gpu_snap {
+            observed_gpu_backend = Some(g.backend);
+            if let Some(u) = g.gpu_util_pct
+                && u.is_finite()
+            {
+                util_sum += u;
+                util_count += 1;
+            }
+        }
+        samples.push(merge_sensor_snapshots(
+            cpu_snap,
+            gpu_snap.as_ref(),
+            None,
+            elapsed_ms,
+        ));
+    }
+
+    let source = telemetry_source_label(cpu.is_some(), observed_gpu_backend);
+    let summary = summarize_telemetry_samples(&samples, source);
+    let avg_gpu_util_pct = (util_count > 0).then(|| util_sum / util_count as f64);
+
+    LiveTelemetryProbe {
+        samples,
+        summary,
+        gpu_adapter,
+        gpu_backend: observed_gpu_backend.map(ToString::to_string),
+        avg_gpu_util_pct,
+    }
+}
+
+/// Live Windows PDH/PCW CPU-only telemetry provider (preserved for backward compatibility).
 #[derive(Debug, Clone)]
 pub struct CpuTelemetryProvider {
     sample_interval: Duration,
@@ -102,41 +229,138 @@ impl CpuTelemetryProvider {
 
 impl TelemetryProvider for CpuTelemetryProvider {
     fn preflight_check(&self) -> Vec<String> {
-        let duration_ms = self.preflight_duration.as_millis() as u64;
-        if duration_ms == 0 {
-            return Vec::new();
-        }
-        if let Some(util) = sample_idle_cpu_util_pct(duration_ms)
-            && util > PREFLIGHT_IDLE_CPU_WARN_PCT
-        {
-            return vec![format!(
-                "Pre-flight idle CPU utilization is {util:.1}% (> {PREFLIGHT_IDLE_CPU_WARN_PCT:.0}%) — close background apps for best repeatability."
-            )];
-        }
-        Vec::new()
+        run_preflight_idle_check(self.preflight_duration)
     }
 
     fn start_window(&self, workload_id: &str) -> Option<Box<dyn ActiveTelemetryWindow>> {
-        let interval = self.sample_interval;
-        let wid = workload_id.to_string();
-        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
-        let worker_signal = Arc::clone(&stop_signal);
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
+        start_sampler_window(workload_id, self.sample_interval, false, None)
+    }
+}
 
-        let handle = thread::Builder::new()
-            .name("caliper-pdh-sampler".into())
-            .spawn(move || run_sampler_loop(wid, interval, worker_signal, ready_tx))
-            .ok()?;
+/// Unified live CPU + GPU telemetry provider (500 ms default cadence) implementing
+/// `caliper_core::TelemetryProvider`.
+#[derive(Debug, Clone)]
+pub struct LiveTelemetryProvider {
+    sample_interval: Duration,
+    preflight_duration: Duration,
+    gpu_filter: Option<String>,
+}
 
-        match ready_rx.recv() {
-            Ok(true) => Some(Box::new(CpuTelemetryWindow {
-                stop_signal,
-                handle: Some(handle),
-            })),
-            _ => {
-                let _ = handle.join();
-                None
-            }
+impl Default for LiveTelemetryProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveTelemetryProvider {
+    pub fn new() -> Self {
+        Self {
+            sample_interval: Duration::from_millis(DEFAULT_SAMPLE_INTERVAL_MS),
+            preflight_duration: Duration::from_millis(DEFAULT_PREFLIGHT_DURATION_MS),
+            gpu_filter: None,
+        }
+    }
+
+    pub fn with_gpu_filter(mut self, gpu_filter: Option<String>) -> Self {
+        self.gpu_filter = gpu_filter
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    pub fn with_interval(mut self, sample_interval: Duration) -> Self {
+        self.sample_interval = sample_interval.max(Duration::from_millis(100));
+        self
+    }
+
+    pub fn with_preflight_duration(mut self, duration: Duration) -> Self {
+        self.preflight_duration = duration;
+        self
+    }
+
+    pub fn sample_interval(&self) -> Duration {
+        self.sample_interval
+    }
+
+    pub fn gpu_filter(&self) -> Option<&str> {
+        self.gpu_filter.as_deref()
+    }
+}
+
+impl TelemetryProvider for LiveTelemetryProvider {
+    fn preflight_check(&self) -> Vec<String> {
+        run_preflight_idle_check(self.preflight_duration)
+    }
+
+    fn start_window(&self, workload_id: &str) -> Option<Box<dyn ActiveTelemetryWindow>> {
+        start_sampler_window(
+            workload_id,
+            self.sample_interval,
+            true,
+            self.gpu_filter.clone(),
+        )
+    }
+}
+
+fn run_preflight_idle_check(preflight_duration: Duration) -> Vec<String> {
+    let duration_ms = preflight_duration.as_millis() as u64;
+    if duration_ms == 0 {
+        return Vec::new();
+    }
+    if let Some(util) = sample_idle_cpu_util_pct(duration_ms)
+        && util > PREFLIGHT_IDLE_CPU_WARN_PCT
+    {
+        return vec![format!(
+            "Pre-flight idle CPU utilization is {util:.1}% (> {PREFLIGHT_IDLE_CPU_WARN_PCT:.0}%) — close background apps for best repeatability."
+        )];
+    }
+    Vec::new()
+}
+
+struct SamplerResult {
+    samples: Vec<TelemetrySample>,
+    source: &'static str,
+}
+
+fn start_sampler_window(
+    workload_id: &str,
+    interval: Duration,
+    enable_gpu: bool,
+    gpu_filter: Option<String>,
+) -> Option<Box<dyn ActiveTelemetryWindow>> {
+    let wid = workload_id.to_string();
+    let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let worker_signal = Arc::clone(&stop_signal);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
+
+    let thread_name = if enable_gpu {
+        "caliper-live-sampler"
+    } else {
+        "caliper-pdh-sampler"
+    };
+
+    let handle = thread::Builder::new()
+        .name(thread_name.into())
+        .spawn(move || {
+            run_sampler_loop(
+                wid,
+                interval,
+                enable_gpu,
+                gpu_filter,
+                worker_signal,
+                ready_tx,
+            )
+        })
+        .ok()?;
+
+    match ready_rx.recv() {
+        Ok(true) => Some(Box::new(SamplerWindow {
+            stop_signal,
+            handle: Some(handle),
+        })),
+        _ => {
+            let _ = handle.join();
+            None
         }
     }
 }
@@ -144,15 +368,28 @@ impl TelemetryProvider for CpuTelemetryProvider {
 fn run_sampler_loop(
     workload_id: String,
     interval: Duration,
+    enable_gpu: bool,
+    gpu_filter: Option<String>,
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
     ready_tx: mpsc::SyncSender<bool>,
-) -> Vec<TelemetrySample> {
-    let Some(mut collector) = PdhCpuCollector::open() else {
-        let _ = ready_tx.send(false);
-        return Vec::new();
+) -> SamplerResult {
+    let mut cpu = PdhCpuCollector::open();
+    let mut gpu = if enable_gpu {
+        GpuTelemetryCollector::open(gpu_filter.as_deref())
+    } else {
+        None
     };
+
+    if cpu.is_none() && gpu.is_none() {
+        let _ = ready_tx.send(false);
+        return SamplerResult {
+            samples: Vec::new(),
+            source: "none",
+        };
+    }
     let _ = ready_tx.send(true);
 
+    let mut observed_gpu_backend: Option<&'static str> = gpu.as_ref().map(|g| g.backend_name());
     let window_start = Instant::now();
     let mut samples = Vec::new();
     let (lock, cvar) = &*stop_signal;
@@ -171,36 +408,56 @@ fn run_sampler_loop(
         };
 
         if stopped {
-            // Ensure short workloads (< sample_interval) still capture one delta sample.
-            if samples.is_empty() && window_start.elapsed() >= Duration::from_millis(50) {
-                let elapsed_ms = window_start.elapsed().as_millis() as u64;
-                samples.push(
-                    collector
-                        .collect_snapshot()
-                        .into_sample(Some(&workload_id), elapsed_ms),
-                );
+            // Ensure short workloads (< sample_interval) still capture one sample.
+            if samples.is_empty() {
+                let elapsed = window_start.elapsed();
+                let allow_cpu = elapsed >= Duration::from_millis(50);
+                if allow_cpu || gpu.is_some() {
+                    let cpu_snap = if allow_cpu {
+                        cpu.as_mut().map(PdhCpuCollector::collect_snapshot)
+                    } else {
+                        None
+                    };
+                    let gpu_snap = gpu.as_mut().map(GpuTelemetryCollector::collect_snapshot);
+                    if let Some(ref g) = gpu_snap {
+                        observed_gpu_backend = Some(g.backend);
+                    }
+                    samples.push(merge_sensor_snapshots(
+                        cpu_snap,
+                        gpu_snap.as_ref(),
+                        Some(&workload_id),
+                        elapsed.as_millis() as u64,
+                    ));
+                }
             }
             break;
         }
 
         let elapsed_ms = window_start.elapsed().as_millis() as u64;
-        samples.push(
-            collector
-                .collect_snapshot()
-                .into_sample(Some(&workload_id), elapsed_ms),
-        );
+        let cpu_snap = cpu.as_mut().map(PdhCpuCollector::collect_snapshot);
+        let gpu_snap = gpu.as_mut().map(GpuTelemetryCollector::collect_snapshot);
+        if let Some(ref g) = gpu_snap {
+            observed_gpu_backend = Some(g.backend);
+        }
+        samples.push(merge_sensor_snapshots(
+            cpu_snap,
+            gpu_snap.as_ref(),
+            Some(&workload_id),
+            elapsed_ms,
+        ));
     }
 
-    samples
+    let source = telemetry_source_label(cpu.is_some(), observed_gpu_backend);
+    SamplerResult { samples, source }
 }
 
-struct CpuTelemetryWindow {
+struct SamplerWindow {
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
-    handle: Option<JoinHandle<Vec<TelemetrySample>>>,
+    handle: Option<JoinHandle<SamplerResult>>,
 }
 
-impl CpuTelemetryWindow {
-    fn signal_and_join(&mut self) -> Vec<TelemetrySample> {
+impl SamplerWindow {
+    fn signal_and_join(&mut self) -> SamplerResult {
         let (lock, cvar) = &*self.stop_signal;
         {
             let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -210,23 +467,26 @@ impl CpuTelemetryWindow {
         self.handle
             .take()
             .and_then(|h| h.join().ok())
-            .unwrap_or_default()
+            .unwrap_or(SamplerResult {
+                samples: Vec::new(),
+                source: "none",
+            })
     }
 }
 
-impl ActiveTelemetryWindow for CpuTelemetryWindow {
+impl ActiveTelemetryWindow for SamplerWindow {
     fn stop(mut self: Box<Self>) -> WorkloadTelemetryCapture {
-        let samples = self.signal_and_join();
-        let summary = summarize_telemetry_samples(&samples, PDH_TELEMETRY_SOURCE);
+        let res = self.signal_and_join();
+        let summary = summarize_telemetry_samples(&res.samples, res.source);
         WorkloadTelemetryCapture {
             summary,
-            samples,
+            samples: res.samples,
             warnings: Vec::new(),
         }
     }
 }
 
-impl Drop for CpuTelemetryWindow {
+impl Drop for SamplerWindow {
     fn drop(&mut self) {
         if self.handle.is_some() {
             let _ = self.signal_and_join();
@@ -237,6 +497,116 @@ impl Drop for CpuTelemetryWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use caliper_core::{
+        MetricUnit, SampleStats, ScoreDirection, Subsystem, VerificationStatus, WorkloadResult,
+    };
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn resolves_telemetry_source_labels_for_all_backend_combinations() {
+        assert_eq!(
+            telemetry_source_label(true, Some("nvml")),
+            "windows_pdh_nvml"
+        );
+        assert_eq!(telemetry_source_label(true, Some("adl")), "windows_pdh_adl");
+        assert_eq!(
+            telemetry_source_label(true, Some("dxgi_pdh")),
+            "windows_pdh_gpu"
+        );
+        assert_eq!(telemetry_source_label(true, None), "windows_pdh_cpu");
+        assert_eq!(telemetry_source_label(false, Some("nvml")), "nvml");
+        assert_eq!(
+            telemetry_source_label(false, Some("dxgi_pdh")),
+            "windows_gpu"
+        );
+        assert_eq!(telemetry_source_label(false, None), "none");
+    }
+
+    #[test]
+    fn merges_cpu_and_gpu_snapshots_and_computes_gpu_perf_per_watt() {
+        let cpu1 = CpuSensorSnapshot {
+            cpu_util_pct: Some(25.0),
+            cpu_clock_mhz: Some(4800.0),
+            mem_used_gib: Some(18.0),
+            ..Default::default()
+        };
+        let gpu1 = GpuSensorSnapshot {
+            adapter_name: "NVIDIA GeForce RTX 5070".into(),
+            backend: NVML_BACKEND_NAME,
+            gpu_temp_c: Some(64.0),
+            gpu_power_w: Some(200.0),
+            gpu_clock_mhz: Some(2750.0),
+            gpu_mem_used_mib: Some(4096.0),
+            gpu_fan_pct: Some(45.0),
+            gpu_util_pct: Some(98.0),
+        };
+        let gpu2 = GpuSensorSnapshot {
+            adapter_name: "NVIDIA GeForce RTX 5070".into(),
+            backend: NVML_BACKEND_NAME,
+            gpu_temp_c: Some(70.0),
+            gpu_power_w: Some(250.0),
+            gpu_clock_mhz: Some(2850.0),
+            gpu_mem_used_mib: Some(4608.0),
+            gpu_fan_pct: Some(55.0),
+            gpu_util_pct: Some(100.0),
+        };
+
+        let samples = vec![
+            merge_sensor_snapshots(
+                Some(cpu1.clone()),
+                Some(&gpu1),
+                Some("gpu.fp32_compute.v1"),
+                500,
+            ),
+            merge_sensor_snapshots(Some(cpu1), Some(&gpu2), Some("gpu.fp32_compute.v1"), 1000),
+        ];
+
+        let summary = summarize_telemetry_samples(&samples, PDH_NVML_TELEMETRY_SOURCE)
+            .expect("summary present");
+        assert_eq!(summary.source.as_deref(), Some("windows_pdh_nvml"));
+        assert!((summary.avg_gpu_temp_c.unwrap() - 67.0).abs() < 1e-9);
+        assert!((summary.peak_gpu_temp_c.unwrap() - 70.0).abs() < 1e-9);
+        assert!((summary.avg_gpu_power_w.unwrap() - 225.0).abs() < 1e-9);
+        assert!((summary.peak_gpu_power_w.unwrap() - 250.0).abs() < 1e-9);
+        assert!((summary.avg_gpu_clock_mhz.unwrap() - 2800.0).abs() < 1e-9);
+        assert!((summary.peak_gpu_mem_used_mib.unwrap() - 4608.0).abs() < 1e-9);
+        assert!((summary.avg_gpu_fan_pct.unwrap() - 50.0).abs() < 1e-9);
+
+        let result = WorkloadResult {
+            workload_id: "gpu.fp32_compute.v1".into(),
+            display_name: "GPU FP32 Shader Compute (FMA)".into(),
+            subsystem: Subsystem::Gpu,
+            unit: MetricUnit::Gflops,
+            direction: ScoreDirection::HigherIsBetter,
+            samples: vec![30_000.0],
+            summary: SampleStats {
+                count: 1,
+                mean: 30_000.0,
+                median: 30_000.0,
+                trimmed_mean: 30_000.0,
+                min: 30_000.0,
+                max: 30_000.0,
+                std_dev: 0.0,
+                cv_percent: 0.0,
+                p95: 30_000.0,
+            },
+            normalized_score: 2250.0,
+            duration_ms: 1000,
+            verification: VerificationStatus::Passed {
+                checksum: "ok".into(),
+            },
+            started_at_utc: None,
+            ended_at_utc: None,
+            telemetry: Some(summary),
+            series_points: Vec::new(),
+            attributes: BTreeMap::new(),
+            extra_metrics: BTreeMap::new(),
+        };
+
+        // 2250.0 normalized pts / 225.0 W = 10.0 pts/W
+        let ppw = result.perf_per_watt().expect("perf_per_watt present");
+        assert!((ppw - 10.0).abs() < 1e-9);
+    }
 
     #[cfg(target_os = "windows")]
     #[test]
@@ -255,6 +625,27 @@ mod tests {
         assert_eq!(summary.source.as_deref(), Some(PDH_TELEMETRY_SOURCE));
         assert!(summary.sample_count.unwrap_or(0) >= 1);
         assert!(summary.avg_mem_used_gib.unwrap_or(0.0) > 0.1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn live_telemetry_provider_and_probe_merge_cpu_and_gpu_cleanly() {
+        let provider = LiveTelemetryProvider::new()
+            .with_interval(Duration::from_millis(150))
+            .with_preflight_duration(Duration::ZERO);
+        let Some(window) = provider.start_window("test.live_window.v1") else {
+            return;
+        };
+        thread::sleep(Duration::from_millis(350));
+        let capture = window.stop();
+        assert!(!capture.samples.is_empty());
+        let summary = capture.summary.expect("live summary generated");
+        assert!(summary.sample_count.unwrap_or(0) >= 1);
+        assert!(summary.avg_mem_used_gib.unwrap_or(0.0) > 0.1);
+
+        let probe = probe_live_telemetry(300, 150, None);
+        assert!(!probe.samples.is_empty());
+        assert!(probe.summary.is_some());
     }
 
     #[cfg(target_os = "windows")]

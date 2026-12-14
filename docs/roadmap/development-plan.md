@@ -61,7 +61,7 @@
 ### M3：硬件遥测闭环与 Argus / HWiNFO 生态打通
 - [x] **WP-301** `feat(telemetry): add live Windows PDH and per-core clock sampler`
   - 运行基准期间以 500 ms 步长采样逻辑核利用率、PCW 频率、RAPL 整包功耗与内存占用，自动检测 **Clock Stretching**（表显频率 vs 真实吞吐比异常）。
-- [ ] **WP-302** `feat(telemetry): add NVML and ADL/DXGI GPU telemetry collector`
+- [x] **WP-302** `feat(telemetry): add NVML and ADL/DXGI GPU telemetry collector`
   - 采集 NVIDIA（NVML）与 AMD/Intel GPU 实时温度、功耗（TBP）、核心频率、显存占用与风扇转速。
 - [ ] **WP-303** `feat(telemetry): add Argus .hist and HWiNFO .csv importer`
   - 解析 `%LOCALAPPDATA%\dev.argus.taskmanager\history\*.hist`（ARGH v3）与 HWiNFO 导出的 `.CSV` 传感器日志，按时间窗口自动关联到 Caliper 批次，使零特权模式下也能获得完整 CPU 温度/CCD 温差/风扇曲线。

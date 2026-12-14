@@ -344,7 +344,7 @@ mod imp {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn add_english_counter(query: PDH_HQUERY, path: &str) -> Option<PDH_HCOUNTER> {
+    pub(crate) fn add_english_counter(query: PDH_HQUERY, path: &str) -> Option<PDH_HCOUNTER> {
         let wide = to_wide_null(path);
         let mut counter: PDH_HCOUNTER = ptr::null_mut();
         let status = unsafe { PdhAddEnglishCounterW(query, wide.as_ptr(), 0, &mut counter) };
@@ -368,7 +368,7 @@ mod imp {
         v.is_finite().then_some(v)
     }
 
-    fn read_array_counter(counter: PDH_HCOUNTER, format: u32) -> Vec<(String, f64)> {
+    pub(crate) fn read_array_counter(counter: PDH_HCOUNTER, format: u32) -> Vec<(String, f64)> {
         let mut buf_size = 0u32;
         let mut item_count = 0u32;
         let status = unsafe {
@@ -528,6 +528,9 @@ mod imp {
 }
 
 pub use imp::PdhCpuCollector;
+
+#[cfg(target_os = "windows")]
+pub(crate) use imp::{add_english_counter, read_array_counter};
 
 #[cfg(test)]
 mod tests {
