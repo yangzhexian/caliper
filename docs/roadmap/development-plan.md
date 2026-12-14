@@ -10,8 +10,8 @@
 | :---: | :--- | :--- | :---: |
 | **M0** | 项目初始化与骨架闭环 | Cargo Workspace、调研与架构文档、AI 工作流与 Git 钩子、核心领域模型、首批真实 CPU/内存基准、CLI 执行对比器、GPUI Kit 桌面壳 | ✅ 已完成 |
 | **M1** | CPU 与内存基准引擎完善 | 全套 CPU 单/多核/线程扩展/科学计算校验核、缓存层级指针追逐延迟阶梯、跨 CCD 延迟矩阵 | ✅ 已完成 |
-| **M2** | 存储 Direct I/O 与 GPU 计算引擎 | Windows 无缓存直通 SSD 测试、基于 `wgpu`（DX12/Vulkan）的 GPU Compute 基准（FP32/FP16 GEMM、显存带宽、PCIe 传输、模拟帧时间） | 🔜 下一阶段 |
-| **M3** | 原生遥测与日志生态融合 | Windows PDH/PCW 逐核频率与功耗采集、NVML/DXGI GPU 传感、时钟拉伸检测、**Argus `.hist` & HWiNFO `.csv` 一键导入关联** | ⏳ 规划中 |
+| **M2** | 存储 Direct I/O 与 GPU 计算引擎 | Windows 无缓存直通 SSD 测试、基于 `wgpu`（DX12/Vulkan）的 GPU Compute 基准（FP32/FP16 GEMM、显存带宽、PCIe 传输、模拟帧时间） | ✅ 已完成 |
+| **M3** | 原生遥测与日志生态融合 | Windows PDH/PCW 逐核频率与功耗采集、NVML/DXGI GPU 传感、时钟拉伸检测、**Argus `.hist` & HWiNFO `.csv` 一键导入关联** | 🔜 下一阶段 |
 | **M4** | GPUI Kit 现代桌面 UI 与多批次图表 | 完整 4 页现代原生界面（Run / Compare / Batches / Settings）、交互式分组柱状图/折线图/雷达图/能效散点图、硬件差异高亮 | ⏳ 规划中 |
 | **M5** | 五大场景化套装与报告中心 | 游戏 / 视频渲染 / 科学计算 / 深度学习 / 超频调优完整权重校准、自定义场景编排、Markdown/HTML/PNG 对比报告导出 | ⏳ 规划中 |
 | **M6** | 稳定性工程与 Windows 发布 | 自动化 UI 回归探针、Benchmark 可重复性基准门禁（CV < 2%）、NSIS/MSI 安装包、CI 自动化构建与签名 | ⏳ 规划中 |
@@ -52,7 +52,7 @@
     - `gpu.vram_bandwidth`（显存拷贝与 Triad 带宽）
     - `gpu.pcie_transfer`（Host ↔ Device 传输带宽）
     - `gpu.frame_pacing_sim`（多帧渲染时间分布，输出 Avg FPS、1% Low、P99 帧时间）
-- [ ] **WP-203** `feat(workloads): add simulated LLM decode memory-bound kernel`
+- [x] **WP-203** `feat(workloads): add simulated LLM decode memory-bound kernel`
   - 模拟本地大模型（如 8B Q4 权重）在 CPU 内存与 GPU 显存上的 Decode 阶段矩阵-向量乘（GEMV），输出可直觉理解的等效 `tok/s`。
 - **M2 验收标准**：覆盖 CPU / Memory / GPU / Storage 全部 4 大子系统；GPU 与 SSD 测试均具防缓存/回读校验机制；CLI 支持 `--subsystem` 与 `--storage-dir` 参数。
 
