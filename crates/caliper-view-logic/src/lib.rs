@@ -1,0 +1,425 @@
+use caliper_core::{
+    BenchmarkBatch, ComparisonReport, HardwareFingerprint, MetricUnit, SCHEMA_VERSION, ScenarioId,
+    ScoreDirection, Significance, Subsystem, TelemetrySummary, VerificationStatus, WorkloadResult,
+    compare_batches, compute_sample_stats, normalized_score, weighted_geometric_mean,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Palette colors (hex RGB) for up to 6 overlaid batches, color-blind friendly.
+pub const BATCH_PALETTE_HEX: [u32; 6] = [
+    0x3B82F6, // Blue (Baseline)
+    0x10B981, // Emerald
+    0xF59E0B, // Amber
+    0xEC4899, // Pink
+    0x8B5CF6, // Violet
+    0x06B6D4, // Cyan
+];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BarSeriesItem {
+    pub batch_id: String,
+    pub batch_label: String,
+    pub color_hex: u32,
+    pub raw_value: f64,
+    pub display_value: String,
+    /// Relative bar length in `0.0..=1.0` where max score in this row = 1.0.
+    pub fill_ratio: f64,
+    pub delta_label: String,
+    pub significance: Significance,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroupedBarRow {
+    pub workload_id: String,
+    pub title: String,
+    pub subsystem: Subsystem,
+    pub unit_symbol: String,
+    pub direction: ScoreDirection,
+    pub bars: Vec<BarSeriesItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroupedBarChartModel {
+    pub baseline_label: String,
+    pub rows: Vec<GroupedBarRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RadarAxis {
+    pub axis_label: String,
+    /// Value per batch in `0.0..=100.0` (100 = best batch on this axis).
+    pub batch_values: Vec<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RadarChartModel {
+    pub batch_labels: Vec<String>,
+    pub batch_colors: Vec<u32>,
+    pub axes: Vec<RadarAxis>,
+}
+
+pub fn build_grouped_bar_chart(report: &ComparisonReport) -> GroupedBarChartModel {
+    let rows = report
+        .rows
+        .iter()
+        .map(|row| {
+            let max_score = row
+                .entries
+                .iter()
+                .map(|e| e.normalized_score)
+                .fold(0.0_f64, f64::max)
+                .max(1e-9);
+
+            let bars = row
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(idx, e)| {
+                    let delta_label = match e.significance {
+                        Significance::Baseline => "BASE".to_string(),
+                        _ => format!("{:+.2}%", e.delta_percent),
+                    };
+                    BarSeriesItem {
+                        batch_id: e.batch_id.clone(),
+                        batch_label: e.batch_label.clone(),
+                        color_hex: BATCH_PALETTE_HEX[idx % BATCH_PALETTE_HEX.len()],
+                        raw_value: e.value,
+                        display_value: format_metric(e.value, row.unit),
+                        fill_ratio: (e.normalized_score / max_score).clamp(0.02, 1.0),
+                        delta_label,
+                        significance: e.significance,
+                    }
+                })
+                .collect();
+
+            GroupedBarRow {
+                workload_id: row.workload_id.clone(),
+                title: row.display_name.clone(),
+                subsystem: row.subsystem,
+                unit_symbol: row.unit.symbol().to_string(),
+                direction: row.direction,
+                bars,
+            }
+        })
+        .collect();
+
+    GroupedBarChartModel {
+        baseline_label: report.baseline_label.clone(),
+        rows,
+    }
+}
+
+/// Projects multi-batch results into a 0..100 normalized radar chart per subsystem.
+pub fn build_subsystem_radar(report: &ComparisonReport) -> RadarChartModel {
+    let batch_count = report.batch_ids.len();
+    let mut grouped: BTreeMap<&'static str, Vec<Vec<f64>>> = BTreeMap::new();
+
+    for row in &report.rows {
+        let key = row.subsystem.display_name();
+        let slots = grouped
+            .entry(key)
+            .or_insert_with(|| vec![Vec::new(); batch_count]);
+        for (b_idx, b_id) in report.batch_ids.iter().enumerate() {
+            if let Some(entry) = row.entries.iter().find(|e| &e.batch_id == b_id) {
+                slots[b_idx].push(entry.normalized_score);
+            }
+        }
+    }
+
+    let axes = grouped
+        .into_iter()
+        .map(|(axis_label, per_batch)| {
+            let means: Vec<f64> = per_batch
+                .iter()
+                .map(|scores| {
+                    if scores.is_empty() {
+                        0.0
+                    } else {
+                        scores.iter().sum::<f64>() / scores.len() as f64
+                    }
+                })
+                .collect();
+            let max_v = means.iter().copied().fold(0.0_f64, f64::max).max(1e-9);
+            let batch_values = means.into_iter().map(|m| (m / max_v) * 100.0).collect();
+            RadarAxis {
+                axis_label: axis_label.to_string(),
+                batch_values,
+            }
+        })
+        .collect();
+
+    RadarChartModel {
+        batch_labels: report.batch_labels.clone(),
+        batch_colors: (0..batch_count)
+            .map(|i| BATCH_PALETTE_HEX[i % BATCH_PALETTE_HEX.len()])
+            .collect(),
+        axes,
+    }
+}
+
+pub fn format_metric(value: f64, unit: MetricUnit) -> String {
+    match unit {
+        MetricUnit::Points | MetricUnit::Iops => format!("{value:.0} {}", unit.symbol()),
+        MetricUnit::Nanoseconds | MetricUnit::Seconds => format!("{value:.2} {}", unit.symbol()),
+        _ => format!("{value:.1} {}", unit.symbol()),
+    }
+}
+
+/// Renders an aligned CLI / Markdown multi-batch comparison summary with ASCII bars.
+pub fn render_comparison_text(report: &ComparisonReport) -> String {
+    let chart = build_grouped_bar_chart(report);
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Multi-Batch Comparison (Baseline: {})\n",
+        report.baseline_label
+    ));
+    out.push_str(&"=".repeat(78));
+    out.push('\n');
+
+    out.push_str("Composite Scores:\n");
+    for (_, label, score, delta) in &report.composite_deltas {
+        let s = score.map_or_else(|| "n/a".into(), |v| format!("{v:.1} pts"));
+        let d = delta.map_or_else(|| "".into(), |v| format!(" ({v:+.2}%)"));
+        out.push_str(&format!("  - {label:<34} {s:>12}{d}\n"));
+    }
+
+    for row in &chart.rows {
+        out.push_str(&format!(
+            "\n[{}] {} ({})\n",
+            row.subsystem.display_name(),
+            row.title,
+            row.unit_symbol
+        ));
+        for bar in &row.bars {
+            let filled = (bar.fill_ratio * 28.0).round() as usize;
+            let visual = format!("{}{}", "#".repeat(filled), "-".repeat(28 - filled));
+            let sig = match bar.significance {
+                Significance::Baseline => "BASE",
+                Significance::Improved => "UP  ",
+                Significance::Regressed => "DOWN",
+                Significance::WithinNoise => "FLAT",
+            };
+            out.push_str(&format!(
+                "  {:<26} |{visual}| {:>13}  {:>7} [{sig}]\n",
+                truncate_label(&bar.batch_label, 26),
+                bar.display_value,
+                bar.delta_label
+            ));
+        }
+    }
+
+    if !report.hardware_diffs.is_empty() {
+        out.push_str("\nHardware / Environment Differences vs Baseline:\n");
+        for diff in &report.hardware_diffs {
+            out.push_str(&format!(
+                "  * [{}] {}: '{}' -> '{}'\n",
+                diff.target_label, diff.field, diff.baseline_value, diff.target_value
+            ));
+        }
+    }
+    out
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() && max_chars > 3 {
+        let prefix: String = collected.chars().take(max_chars - 3).collect();
+        format!("{prefix}...")
+    } else {
+        collected
+    }
+}
+
+/// Illustrative multi-batch tuning dataset used by the desktop preview when no local runs exist yet.
+pub fn sample_tuning_batches() -> Vec<BenchmarkBatch> {
+    let make = |id: &str,
+                label: &str,
+                ram_mt: u32,
+                power_plan: &str,
+                sc: f64,
+                gemm: f64,
+                bw: f64,
+                lat: f64,
+                temp: f64,
+                watts: f64|
+     -> BenchmarkBatch {
+        let mk_res = |wid: &str,
+                      name: &str,
+                      sub: Subsystem,
+                      unit: MetricUnit,
+                      dir: ScoreDirection,
+                      val: f64,
+                      ref_v: f64| {
+            let samples = vec![val * 0.996, val, val * 1.004];
+            let summary = compute_sample_stats(&samples);
+            WorkloadResult {
+                workload_id: wid.into(),
+                display_name: name.into(),
+                subsystem: sub,
+                unit,
+                direction: dir,
+                samples,
+                summary,
+                normalized_score: normalized_score(val, ref_v, dir),
+                duration_ms: 1500,
+                verification: VerificationStatus::Passed {
+                    checksum: "verified".into(),
+                },
+                telemetry: Some(TelemetrySummary {
+                    avg_cpu_temp_c: Some(temp - 4.0),
+                    peak_cpu_temp_c: Some(temp),
+                    avg_cpu_power_w: Some(watts),
+                    peak_cpu_power_w: Some(watts + 6.0),
+                    ..Default::default()
+                }),
+                series_points: vec![],
+            }
+        };
+
+        let results = vec![
+            mk_res(
+                "cpu.scalar_boost.v1",
+                "CPU Single-Core Boost",
+                Subsystem::Cpu,
+                MetricUnit::Points,
+                ScoreDirection::HigherIsBetter,
+                sc,
+                1000.0,
+            ),
+            mk_res(
+                "cpu.fp64_gemm_mt.v1",
+                "CPU Multi-Core FP64 GEMM",
+                Subsystem::Cpu,
+                MetricUnit::Gflops,
+                ScoreDirection::HigherIsBetter,
+                gemm,
+                120.0,
+            ),
+            mk_res(
+                "mem.stream_triad.v1",
+                "Memory STREAM Triad",
+                Subsystem::Memory,
+                MetricUnit::GbPerSec,
+                ScoreDirection::HigherIsBetter,
+                bw,
+                50.0,
+            ),
+            mk_res(
+                "mem.pointer_chase_latency.v1",
+                "Memory Random Latency",
+                Subsystem::Memory,
+                MetricUnit::Nanoseconds,
+                ScoreDirection::LowerIsBetter,
+                lat,
+                75.0,
+            ),
+        ];
+
+        let composite = weighted_geometric_mean(&[
+            (results[0].normalized_score, 0.25),
+            (results[1].normalized_score, 0.35),
+            (results[2].normalized_score, 0.20),
+            (results[3].normalized_score, 0.20),
+        ]);
+
+        BenchmarkBatch {
+            schema_version: SCHEMA_VERSION,
+            id: id.into(),
+            label: label.into(),
+            tags: vec!["demo".into()],
+            notes: "Sample tuning comparison batch".into(),
+            scenario_id: ScenarioId::OverclockTuning,
+            created_at_utc: "2026-12-14T08:00:00Z".into(),
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            hardware: HardwareFingerprint {
+                cpu_model: "AMD Ryzen 9 9950X 16-Core Processor".into(),
+                physical_cores: 16,
+                logical_processors: 32,
+                motherboard_vendor: "ASUSTeK COMPUTER INC.".into(),
+                motherboard_product: "TUF GAMING B850M-PLUS WIFI".into(),
+                bios_version: "1402".into(),
+                memory_total_gib: 64.0,
+                memory_configured_mt_s: Some(ram_mt),
+                memory_dimm_count: Some(2),
+                gpu_adapters: vec!["NVIDIA GeForce RTX 5070".into()],
+                storage_devices: vec!["Samsung SSD 9100 PRO 1TB".into()],
+                os_version: "Windows 11".into(),
+                power_plan: power_plan.into(),
+            },
+            results,
+            composite_score: composite,
+            warnings: vec![],
+        }
+    };
+
+    vec![
+        make(
+            "sample-01",
+            "BIOS 1402 | Stock 4800",
+            4800,
+            "High Performance",
+            1180.0,
+            192.0,
+            56.2,
+            81.5,
+            95.5,
+            196.0,
+        ),
+        make(
+            "sample-02",
+            "BIOS 1402 | EXPO 6000 + PTM7950",
+            6000,
+            "Balanced",
+            1205.0,
+            201.0,
+            71.4,
+            66.8,
+            86.2,
+            195.0,
+        ),
+        make(
+            "sample-03",
+            "BIOS 1402 | EXPO 6000 + CO -15",
+            6000,
+            "Balanced",
+            1242.0,
+            214.5,
+            72.1,
+            65.4,
+            81.4,
+            182.0,
+        ),
+    ]
+}
+
+pub fn sample_comparison_report() -> ComparisonReport {
+    let batches = sample_tuning_batches();
+    compare_batches(&batches, "sample-01").expect("sample batches always compare")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_grouped_bar_and_radar_models_from_sample_batches() {
+        let report = sample_comparison_report();
+        let bars = build_grouped_bar_chart(&report);
+        assert_eq!(bars.rows.len(), 4);
+        assert_eq!(bars.rows[0].bars.len(), 3);
+        assert_eq!(bars.rows[0].bars[0].delta_label, "BASE");
+
+        let radar = build_subsystem_radar(&report);
+        assert_eq!(radar.axes.len(), 2); // CPU + Memory
+        for axis in &radar.axes {
+            assert_eq!(axis.batch_values.len(), 3);
+            assert!(axis.batch_values.iter().any(|v| (*v - 100.0).abs() < 1e-6));
+        }
+
+        let txt = render_comparison_text(&report);
+        assert!(txt.contains("BIOS 1402 | EXPO 6000 + CO -15"));
+        assert!(txt.contains("RAM Speed (MT/s)"));
+    }
+}
