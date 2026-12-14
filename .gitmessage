@@ -1,0 +1,15 @@
+# <type>(<scope>): <imperative summary, <= 72 chars, no trailing period>
+#
+# Allowed types:
+#   feat | fix | perf | refactor | docs | test | build | ci | chore | style | revert
+# Allowed scopes:
+#   core | workloads | telemetry | view-logic | cli | desktop | workspace | workflow | research | architecture | roadmap
+#
+# Example:
+#   feat(workloads): add CPU thread-scaling sweep benchmark
+#
+# Body (optional): explain WHAT and WHY, not HOW.
+#
+# Footer (optional):
+#   BREAKING CHANGE: <description>
+#   Refs: WP-101

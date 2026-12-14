@@ -1,0 +1,38 @@
+#!/bin/sh
+# Conventional Commits 1.0.0 validator for Caliper (runs in Git for Windows sh / POSIX sh)
+COMMIT_MSG_FILE="$1"
+
+if [ ! -f "$COMMIT_MSG_FILE" ]; then
+    echo "ERROR: commit message file not found: $COMMIT_MSG_FILE" >&2
+    exit 1
+fi
+
+# Extract first non-comment line, stripping Windows CR if present
+FIRST_LINE=$(grep -v '^#' "$COMMIT_MSG_FILE" | head -n 1 | tr -d '\r')
+
+# Allow merge / revert auto-generated commits
+if echo "$FIRST_LINE" | grep -Eq '^(Merge |Revert ")'; then
+    exit 0
+fi
+
+PATTERN='^(feat|fix|perf|refactor|docs|test|build|ci|chore|style|revert)(\([a-z0-9-]+\))?(!)?: [^ ].{1,98}$'
+
+if ! echo "$FIRST_LINE" | grep -Eq "$PATTERN"; then
+    echo "================================================================" >&2
+    echo "ERROR: Commit message violates Conventional Commits 1.0.0!" >&2
+    echo "Got: $FIRST_LINE" >&2
+    echo "" >&2
+    echo "Expected: <type>(<scope>): <description>" >&2
+    echo "Types:    feat|fix|perf|refactor|docs|test|build|ci|chore|style|revert" >&2
+    echo "Scopes:   core|workloads|telemetry|view-logic|cli|desktop|workspace|workflow|research|architecture|roadmap" >&2
+    echo "See:      docs/workflow/conventional-commits.md" >&2
+    echo "================================================================" >&2
+    exit 1
+fi
+
+if echo "$FIRST_LINE" | grep -Eq '\.$'; then
+    echo "ERROR: Commit subject must not end with a trailing period: $FIRST_LINE" >&2
+    exit 1
+fi
+
+exit 0
