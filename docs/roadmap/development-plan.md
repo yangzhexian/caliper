@@ -9,8 +9,8 @@
 | 阶段 | 名称 | 核心产出 | 状态 |
 | :---: | :--- | :--- | :---: |
 | **M0** | 项目初始化与骨架闭环 | Cargo Workspace、调研与架构文档、AI 工作流与 Git 钩子、核心领域模型、首批真实 CPU/内存基准、CLI 执行对比器、GPUI Kit 桌面壳 | ✅ 已完成 |
-| **M1** | CPU 与内存基准引擎完善 | 全套 CPU 单/多核/线程扩展/科学计算校验核、缓存层级指针追逐延迟阶梯、跨 CCD 延迟矩阵 | 🔜 下一阶段 |
-| **M2** | 存储 Direct I/O 与 GPU 计算引擎 | Windows 无缓存直通 SSD 测试、基于 `wgpu`（DX12/Vulkan）的 GPU Compute 基准（FP32/FP16 GEMM、显存带宽、PCIe 传输、模拟帧时间） | ⏳ 规划中 |
+| **M1** | CPU 与内存基准引擎完善 | 全套 CPU 单/多核/线程扩展/科学计算校验核、缓存层级指针追逐延迟阶梯、跨 CCD 延迟矩阵 | ✅ 已完成 |
+| **M2** | 存储 Direct I/O 与 GPU 计算引擎 | Windows 无缓存直通 SSD 测试、基于 `wgpu`（DX12/Vulkan）的 GPU Compute 基准（FP32/FP16 GEMM、显存带宽、PCIe 传输、模拟帧时间） | 🔜 下一阶段 |
 | **M3** | 原生遥测与日志生态融合 | Windows PDH/PCW 逐核频率与功耗采集、NVML/DXGI GPU 传感、时钟拉伸检测、**Argus `.hist` & HWiNFO `.csv` 一键导入关联** | ⏳ 规划中 |
 | **M4** | GPUI Kit 现代桌面 UI 与多批次图表 | 完整 4 页现代原生界面（Run / Compare / Batches / Settings）、交互式分组柱状图/折线图/雷达图/能效散点图、硬件差异高亮 | ⏳ 规划中 |
 | **M5** | 五大场景化套装与报告中心 | 游戏 / 视频渲染 / 科学计算 / 深度学习 / 超频调优完整权重校准、自定义场景编排、Markdown/HTML/PNG 对比报告导出 | ⏳ 规划中 |
@@ -37,7 +37,7 @@
   - 通过运行时特性检测（`is_x86_feature_detected!`）提供标量回退 + AVX2/FMA + AVX-512 分发路径，附带解析解/残差校验，直接检测 PBO CO 负压静默算错。
 - [x] **WP-103** `feat(workloads): add multi-level cache and memory latency ladder`
   - 扫描工作集 `16 KiB → 64 KiB → 256 KiB → 1 MiB → 8 MiB → 32 MiB → 128 MiB → 256 MiB`（Sattolo 随机环链破除硬件预取），输出 L1/L2/L3/DRAM 延迟阶梯曲线。
-- [ ] **WP-104** `feat(workloads): add sustained thermal soak mode and compression workload`
+- [x] **WP-104** `feat(workloads): add sustained thermal soak mode and compression workload`
   - 新增模拟视频编码/压缩混合多线程负载（LZ4/ZSTD + 整数哈希），支持固定时长（如 3 分钟 / 10 分钟）热稳态循环并计算首尾分钟性能衰减率（Thermal Throttle Index）。
 - **M1 验收标准**：在测试机上连续运行 3 批次，单轮 `CV < 2%`，`cargo test --workspace` 100% 通过，CLI 可导出包含线程扩展与缓存延迟曲线的批次 JSON。
 

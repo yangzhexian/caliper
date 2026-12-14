@@ -59,15 +59,15 @@ dev.caliper.bench/
 | `subsystem` | `Subsystem` | `Cpu \| Memory \| Gpu \| Storage \| System` |
 | `unit` | `MetricUnit` | `Gflops \| GbPerSec \| MbPerSec \| Nanoseconds \| Iops \| TokensPerSec \| Fps \| Points \| Seconds` |
 | `direction` | `ScoreDirection` | `HigherIsBetter \| LowerIsBetter` |
-| `samples` | `Vec<f64>` | 全部正式迭代的原始测量值（已剔除 Warm-up） |
+| `samples` | `Vec<f64>` | 全部正式迭代的原始测量值（已剔除 Warm-up）；对于持续热稳态类负载（`is_sustained() == true`，如 `cpu.thermal_soak.v1`），直接记录该次固定时长运行产出的各时间窗口 `series_points` 吞吐值，使 `summary` 与 `cv_percent` 真实反映长时热稳态波动 |
 | `summary` | `SampleStats` | `mean`、`median`、`trimmed_mean`、`min`、`max`、`std_dev`、`cv_percent`、`p95` |
 | `normalized_score` | `f64` | 相对参照基线（`reference_value`）换算出的无量纲分值（基线 = 1000.0） |
 | `duration_ms` | `u64` | 该单项总耗时（毫秒） |
 | `verification` | `VerificationStatus` | `Passed { checksum }` / `Failed { expected, actual }` / `NotApplicable` |
 | `telemetry` | `Option<TelemetrySummary>` | 该单项执行窗口内的 `avg/peak_cpu_temp_c`、`avg/peak_cpu_power_w`、`avg_cpu_clock_mhz`、`avg_effective_clock_mhz`、`avg_gpu_temp_c`、`avg_gpu_power_w` |
-| `series_points` | `Vec<SeriesPoint>` | 可选内部曲线点（例如线程扩展曲线 `(threads, gflops)`、缓存延迟阶梯 `(working_set_kb, ns)`）；多轮迭代按 `(x_label, x_value)` 保序对齐并以 `SampleStats::primary()` 聚合 |
+| `series_points` | `Vec<SeriesPoint>` | 可选内部曲线点（例如线程扩展曲线 `(threads, gflops)`、缓存延迟阶梯 `(working_set_kb, ns)`、热稳态时间窗吞吐曲线 `(window_end_secs, mb_per_s)`）；多轮迭代按 `(x_label, x_value)` 保序对齐并以 `SampleStats::primary()` 聚合 |
 | `attributes` | `BTreeMap<String, String>` | 可选结构化属性标签（默认空、缺省向后兼容），如 `simd_isa`（`"avx512f"` / `"avx2_fma"` / `"scalar"`） |
-| `extra_metrics` | `BTreeMap<String, f64>` | 可选附加数值指标（默认空、缺省向后兼容）：`*_err` 类（如 `residual_rel_err`、`ifft_max_rel_err`、`parseval_rel_err`）跨轮取最坏最大值；其余指标（线程扩展类：`single_thread_gflops`、`max_thread_gflops`、`mp_ratio`、`linear_scaling_efficiency_pct`、`cross_ccd_8t_to_16t_pct`、`smt_16t_to_max_pct`；缓存延迟阶梯类：`l1_16kib_ns`、`l2_256kib_ns`、`l3_32mib_ns`、`dram_256mib_ns`、`dram_to_l1_ratio`）按各轮值经 `SampleStats::primary()` 聚合 |
+| `extra_metrics` | `BTreeMap<String, f64>` | 可选附加数值指标（默认空、缺省向后兼容）：`*_err` 类（如 `residual_rel_err`、`ifft_max_rel_err`、`parseval_rel_err`）跨轮取最坏最大值；其余指标按各轮值经 `SampleStats::primary()` 聚合：<br>• 线程扩展（`cpu.thread_scaling.v1`）：`single_thread_gflops`、`max_thread_gflops`、`mp_ratio`、`linear_scaling_efficiency_pct`、`cross_ccd_8t_to_16t_pct`、`smt_16t_to_max_pct`<br>• 缓存延迟阶梯（`mem.cache_latency_ladder.v1`）：`l1_16kib_ns`、`l2_256kib_ns`、`l3_32mib_ns`、`dram_256mib_ns`、`dram_to_l1_ratio`<br>• 压缩+哈希混合（`cpu.compression_mix.v1`）：`compression_ratio`（原始字节 / 压缩后字节）、`threads`<br>• 固定时长热稳态浸泡（`cpu.thermal_soak.v1`）：`thermal_throttle_index_pct`（首尾窗口衰减率 `((first - last) / first) * 100`，`>= 5.0%` 自动触发 `BenchmarkBatch.warnings` 散热告警）、`first_window_mb_s`、`last_window_mb_s`、`min_window_mb_s`、`soak_duration_secs`、`compression_ratio`、`threads` |
 
 ---
 
