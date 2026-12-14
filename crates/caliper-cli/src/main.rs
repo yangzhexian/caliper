@@ -41,7 +41,7 @@ fn print_usage() {
          USAGE:\n\
          \x20 caliper-cli scenarios\n\
          \x20 caliper-cli inspect\n\
-         \x20 caliper-cli run [--scenario <id> | --workload <id1,id2>] --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--quick] [--data-dir <dir>]\n\
+         \x20 caliper-cli run [--scenario <id> | --workload <id1,id2>] --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--threads N] [--quick] [--data-dir <dir>]\n\
          \x20 caliper-cli list [--data-dir <dir>]\n\
          \x20 caliper-cli compare [--baseline <id>] [--all | <id1> <id2> ...] [--data-dir <dir>]\n\
          \n\
@@ -110,6 +110,7 @@ struct RunOptions {
     tags: Vec<String>,
     notes: String,
     iterations: usize,
+    threads: Option<usize>,
     quick: bool,
     data_dir: Option<PathBuf>,
 }
@@ -122,6 +123,7 @@ fn parse_run_options(args: &[String]) -> Result<RunOptions, String> {
         tags: Vec::new(),
         notes: String::new(),
         iterations: 3,
+        threads: None,
         quick: false,
         data_dir: None,
     };
@@ -169,6 +171,17 @@ fn parse_run_options(args: &[String]) -> Result<RunOptions, String> {
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --iterations '{raw}'"))?;
             }
+            "--threads" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --threads")?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --threads '{raw}'"))?;
+                if parsed == 0 {
+                    return Err("--threads must be >= 1".into());
+                }
+                opts.threads = Some(parsed);
+            }
             "--quick" => opts.quick = true,
             "--data-dir" => {
                 i += 1;
@@ -197,7 +210,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         },
         quick: opts.quick,
         cooldown_ms: if opts.quick { 0 } else { 500 },
-        threads_override: None,
+        threads_override: opts.threads,
     };
 
     let batch = if opts.workloads.is_empty() {
@@ -274,7 +287,7 @@ fn print_workload_result_line(res: &WorkloadResult) {
         let items: Vec<String> = res
             .extra_metrics
             .iter()
-            .map(|(k, v)| format!("{k}={v:.2e}"))
+            .map(|(k, &v)| format_extra_metric(k, v))
             .collect();
         format!(" [{}]", items.join(", "))
     };
@@ -288,6 +301,33 @@ fn print_workload_result_line(res: &WorkloadResult) {
         res.duration_ms,
         isa_part,
     );
+    if let Some(series_line) = format_series_summary(res) {
+        println!("      {series_line}");
+    }
+}
+
+fn format_extra_metric(key: &str, value: f64) -> String {
+    if key.ends_with("_err") {
+        format!("{key}={value:.2e}")
+    } else {
+        format!("{key}={value:.2}")
+    }
+}
+
+fn format_series_summary(res: &WorkloadResult) -> Option<String> {
+    if res.series_points.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = res
+        .series_points
+        .iter()
+        .map(|p| format!("{}: {:.2}", p.x_label, p.y_value))
+        .collect();
+    Some(format!(
+        "Series ({}): {}",
+        res.unit.symbol(),
+        items.join(" | ")
+    ))
 }
 
 fn cmd_list(args: &[String]) -> Result<(), String> {
@@ -389,4 +429,39 @@ fn extract_data_dir(args: &[String]) -> Result<PathBuf, String> {
         i += 1;
     }
     Ok(default_data_dir())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_threads_option_and_rejects_zero() {
+        let args: Vec<String> = vec![
+            "--workload".into(),
+            "cpu.thread_scaling.v1".into(),
+            "--threads".into(),
+            "8".into(),
+            "--label".into(),
+            "t8".into(),
+        ];
+        let opts = parse_run_options(&args).expect("valid options");
+        assert_eq!(opts.threads, Some(8));
+        assert_eq!(opts.workloads, vec!["cpu.thread_scaling.v1"]);
+
+        let bad_zero: Vec<String> = vec!["--threads".into(), "0".into()];
+        assert!(parse_run_options(&bad_zero).is_err());
+
+        let bad_nan: Vec<String> = vec!["--threads".into(), "abc".into()];
+        assert!(parse_run_options(&bad_nan).is_err());
+    }
+
+    #[test]
+    fn formats_error_and_regular_extra_metrics_distinctly() {
+        assert_eq!(
+            format_extra_metric("residual_rel_err", 1.25e-13),
+            "residual_rel_err=1.25e-13"
+        );
+        assert_eq!(format_extra_metric("mp_ratio", 14.376), "mp_ratio=14.38");
+    }
 }

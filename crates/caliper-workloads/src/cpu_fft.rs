@@ -96,7 +96,6 @@ impl Workload for Fp64FftMtWorkload {
         extra_metrics.insert("parseval_rel_err".into(), check.parseval_rel_err);
 
         IterationMeasurement {
-            value: gflops,
             checksum: Some(format!(
                 "ifft={:.2e}, parseval={:.2e}, isa={}",
                 check.ifft_max_rel_err,
@@ -109,6 +108,7 @@ impl Workload for Fp64FftMtWorkload {
             )),
             attributes,
             extra_metrics,
+            ..IterationMeasurement::new(gflops)
         }
     }
 }

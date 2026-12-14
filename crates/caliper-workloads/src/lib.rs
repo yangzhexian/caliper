@@ -1,13 +1,14 @@
 pub mod cpu;
 pub mod cpu_fft;
 pub mod cpu_gemm;
+pub mod cpu_scaling;
 pub mod memory;
 pub mod simd;
 
 use caliper_core::{
     BenchmarkBatch, HardwareFingerprint, MetricUnit, SCHEMA_VERSION, ScenarioId, ScoreDirection,
-    Subsystem, VerificationStatus, WorkloadResult, compute_sample_stats, find_scenario,
-    normalized_score, weighted_geometric_mean,
+    SeriesPoint, Subsystem, VerificationStatus, WorkloadResult, compute_sample_stats,
+    find_scenario, normalized_score, weighted_geometric_mean,
 };
 use std::collections::BTreeMap;
 use std::hint::black_box;
@@ -41,8 +42,24 @@ pub struct IterationMeasurement {
     pub checksum: Option<String>,
     pub verification_ok: bool,
     pub expected_checksum: Option<String>,
+    pub series_points: Vec<SeriesPoint>,
     pub attributes: BTreeMap<String, String>,
     pub extra_metrics: BTreeMap<String, f64>,
+}
+
+impl IterationMeasurement {
+    /// Creates a measurement with empty metadata/series and `verification_ok = true`.
+    pub fn new(value: f64) -> Self {
+        Self {
+            value,
+            checksum: None,
+            verification_ok: true,
+            expected_checksum: None,
+            series_points: Vec::new(),
+            attributes: BTreeMap::new(),
+            extra_metrics: BTreeMap::new(),
+        }
+    }
 }
 
 pub trait Workload: Send + Sync {
@@ -62,6 +79,7 @@ pub fn builtin_workloads() -> Vec<Box<dyn Workload>> {
         Box::new(cpu::Fp64GemmMtWorkload),
         Box::new(cpu_gemm::Fp64GemmSimdWorkload),
         Box::new(cpu_fft::Fp64FftMtWorkload),
+        Box::new(cpu_scaling::CpuThreadScalingWorkload),
         Box::new(memory::StreamTriadWorkload),
         Box::new(memory::PointerChaseLatencyWorkload),
     ]
@@ -83,7 +101,8 @@ pub fn execute_workload(workload: &dyn Workload, config: &RunConfig) -> Workload
     let mut samples = Vec::with_capacity(iters);
     let mut verification = VerificationStatus::NotApplicable;
     let mut attributes = BTreeMap::new();
-    let mut extra_metrics = BTreeMap::new();
+    let mut extra_metric_samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut series_buckets: Vec<(String, f64, Vec<f64>)> = Vec::new();
 
     for _ in 0..iters {
         let m = workload.run_iteration(config);
@@ -96,12 +115,16 @@ pub fn execute_workload(workload: &dyn Workload, config: &RunConfig) -> Workload
         );
         merge_iteration_metadata(
             &mut attributes,
-            &mut extra_metrics,
+            &mut extra_metric_samples,
+            &mut series_buckets,
             m.attributes,
             m.extra_metrics,
+            m.series_points,
         );
     }
 
+    let extra_metrics = aggregate_extra_metrics(extra_metric_samples);
+    let series_points = aggregate_series_points(series_buckets);
     let summary = compute_sample_stats(&samples);
     let score = normalized_score(
         summary.primary(),
@@ -121,7 +144,7 @@ pub fn execute_workload(workload: &dyn Workload, config: &RunConfig) -> Workload
         duration_ms: started.elapsed().as_millis() as u64,
         verification,
         telemetry: None,
-        series_points: vec![],
+        series_points,
         attributes,
         extra_metrics,
     }
@@ -152,29 +175,64 @@ fn update_verification(
 
 fn merge_iteration_metadata(
     attributes: &mut BTreeMap<String, String>,
-    extra_metrics: &mut BTreeMap<String, f64>,
+    extra_metric_samples: &mut BTreeMap<String, Vec<f64>>,
+    series_buckets: &mut Vec<(String, f64, Vec<f64>)>,
     iter_attrs: BTreeMap<String, String>,
     iter_metrics: BTreeMap<String, f64>,
+    iter_series: Vec<SeriesPoint>,
 ) {
     for (k, v) in iter_attrs {
         attributes.insert(k, v);
     }
     for (k, v) in iter_metrics {
-        if k.ends_with("_err") {
-            extra_metrics
-                .entry(k)
-                .and_modify(|prev| {
-                    if !prev.is_finite() || !v.is_finite() {
-                        *prev = f64::NAN;
-                    } else if v > *prev {
-                        *prev = v;
-                    }
-                })
-                .or_insert(v);
+        extra_metric_samples.entry(k).or_default().push(v);
+    }
+    for pt in iter_series {
+        let x_val = if pt.x_value == 0.0 { 0.0 } else { pt.x_value };
+        if let Some((_, _, ys)) = series_buckets
+            .iter_mut()
+            .find(|(lbl, xv, _)| *lbl == pt.x_label && xv.total_cmp(&x_val).is_eq())
+        {
+            ys.push(pt.y_value);
         } else {
-            extra_metrics.insert(k, v);
+            series_buckets.push((pt.x_label, x_val, vec![pt.y_value]));
         }
     }
+}
+
+fn aggregate_extra_metrics(samples_by_key: BTreeMap<String, Vec<f64>>) -> BTreeMap<String, f64> {
+    let mut aggregated = BTreeMap::new();
+    for (k, vals) in samples_by_key {
+        if vals.is_empty() {
+            continue;
+        }
+        let value = if k.ends_with("_err") {
+            vals.into_iter()
+                .reduce(|acc, v| {
+                    if !acc.is_finite() || !v.is_finite() {
+                        f64::NAN
+                    } else {
+                        acc.max(v)
+                    }
+                })
+                .unwrap_or(0.0)
+        } else {
+            compute_sample_stats(&vals).primary()
+        };
+        aggregated.insert(k, value);
+    }
+    aggregated
+}
+
+fn aggregate_series_points(buckets: Vec<(String, f64, Vec<f64>)>) -> Vec<SeriesPoint> {
+    buckets
+        .into_iter()
+        .map(|(x_label, x_value, ys)| SeriesPoint {
+            x_label,
+            x_value,
+            y_value: compute_sample_stats(&ys).primary(),
+        })
+        .collect()
 }
 
 /// Runs all workloads configured for a scenario and returns a complete `BenchmarkBatch`.
@@ -375,8 +433,8 @@ mod tests {
                 checksum: Some("rel_err=1.00e-6".into()),
                 verification_ok: false,
                 expected_checksum: Some("rel_err<1e-12".into()),
-                attributes: BTreeMap::new(),
                 extra_metrics: extra,
+                ..IterationMeasurement::new(100.0)
             }
         }
     }
@@ -427,10 +485,113 @@ mod tests {
     }
 
     #[test]
-    fn builtin_workloads_retains_v1_and_registers_v2_and_fft() {
+    fn builtin_workloads_retains_v1_and_registers_v2_fft_and_scaling() {
         assert!(find_workload("cpu.fp64_gemm_mt.v1").is_some());
         assert!(find_workload("cpu.fp64_gemm_mt.v2").is_some());
         assert!(find_workload("cpu.fft_fp64_mt.v1").is_some());
+        assert!(find_workload("cpu.thread_scaling.v1").is_some());
+    }
+
+    #[test]
+    fn execute_workload_aggregates_series_points_and_extra_metrics_across_iterations() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MultiIterSeriesMock {
+            calls: AtomicUsize,
+        }
+
+        impl Workload for MultiIterSeriesMock {
+            fn id(&self) -> &'static str {
+                "test.series_mock.v1"
+            }
+
+            fn display_name(&self) -> &'static str {
+                "Series Mock"
+            }
+
+            fn subsystem(&self) -> Subsystem {
+                Subsystem::Cpu
+            }
+
+            fn unit(&self) -> MetricUnit {
+                MetricUnit::Gflops
+            }
+
+            fn direction(&self) -> ScoreDirection {
+                ScoreDirection::HigherIsBetter
+            }
+
+            fn reference_value(&self) -> f64 {
+                100.0
+            }
+
+            fn run_iteration(&self, _config: &RunConfig) -> IterationMeasurement {
+                // Call 0 is warm-up (must be discarded); calls 1, 2, 3 are formal iterations.
+                let idx = self.calls.fetch_add(1, Ordering::Relaxed);
+                let (t1, t4, mp, err) = match idx {
+                    0 => (999.0, 9999.0, 99.0, 1.0), // warm-up noise
+                    1 => (100.0, 380.0, 3.80, 1e-13),
+                    2 => (104.0, 416.0, 4.00, 5e-12), // worst error
+                    _ => (102.0, 390.0, 3.82, 2e-13), // last iter should NOT overwrite median
+                };
+
+                let mut extra = BTreeMap::new();
+                extra.insert("mp_ratio".into(), mp);
+                extra.insert("residual_rel_err".into(), err);
+
+                let mut attrs = BTreeMap::new();
+                attrs.insert("simd_isa".into(), "avx2_fma".into());
+
+                IterationMeasurement {
+                    value: t4,
+                    checksum: Some("ok".into()),
+                    verification_ok: true,
+                    expected_checksum: Some("ok".into()),
+                    series_points: vec![
+                        SeriesPoint {
+                            x_label: "1T".into(),
+                            x_value: 1.0,
+                            y_value: t1,
+                        },
+                        SeriesPoint {
+                            x_label: "4T".into(),
+                            x_value: 4.0,
+                            y_value: t4,
+                        },
+                    ],
+                    attributes: attrs,
+                    extra_metrics: extra,
+                }
+            }
+        }
+
+        let mock = MultiIterSeriesMock {
+            calls: AtomicUsize::new(0),
+        };
+        let cfg = RunConfig {
+            iterations: 3,
+            quick: true,
+            cooldown_ms: 0,
+            threads_override: Some(4),
+        };
+        let res = execute_workload(&mock, &cfg);
+
+        // Warm-up excluded; series order preserved; primary() for 3 iters is median.
+        assert_eq!(res.series_points.len(), 2);
+        assert_eq!(res.series_points[0].x_label, "1T");
+        assert!((res.series_points[0].x_value - 1.0).abs() < 1e-12);
+        assert!((res.series_points[0].y_value - 102.0).abs() < 1e-12);
+        assert_eq!(res.series_points[1].x_label, "4T");
+        assert!((res.series_points[1].x_value - 4.0).abs() < 1e-12);
+        assert!((res.series_points[1].y_value - 390.0).abs() < 1e-12);
+
+        // Non-error extra_metrics take median (3.82), NOT last/max; *_err takes worst-case max (5e-12).
+        assert!((res.extra_metrics["mp_ratio"] - 3.82).abs() < 1e-12);
+        assert!((res.extra_metrics["residual_rel_err"] - 5e-12).abs() < 1e-24);
+        assert_eq!(
+            res.attributes.get("simd_isa").map(String::as_str),
+            Some("avx2_fma")
+        );
     }
 
     #[test]

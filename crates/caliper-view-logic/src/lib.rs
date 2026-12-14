@@ -1,7 +1,8 @@
 use caliper_core::{
     BenchmarkBatch, ComparisonReport, HardwareFingerprint, MetricUnit, SCHEMA_VERSION, ScenarioId,
-    ScoreDirection, Significance, Subsystem, TelemetrySummary, VerificationStatus, WorkloadResult,
-    compare_batches, compute_sample_stats, normalized_score, weighted_geometric_mean,
+    ScoreDirection, SeriesPoint, Significance, Subsystem, TelemetrySummary, VerificationStatus,
+    WorkloadResult, compare_batches, compute_sample_stats, normalized_score,
+    weighted_geometric_mean,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -57,6 +58,30 @@ pub struct RadarChartModel {
     pub batch_labels: Vec<String>,
     pub batch_colors: Vec<u32>,
     pub axes: Vec<RadarAxis>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LineChartSeries {
+    pub batch_id: String,
+    pub batch_label: String,
+    pub color_hex: u32,
+    pub points: Vec<SeriesPoint>,
+    pub extra_metrics: BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultiBatchLineChartModel {
+    pub workload_id: String,
+    pub title: String,
+    pub subsystem: Subsystem,
+    pub unit_symbol: String,
+    pub direction: ScoreDirection,
+    pub x_labels: Vec<String>,
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+    pub series: Vec<LineChartSeries>,
 }
 
 pub fn build_grouped_bar_chart(report: &ComparisonReport) -> GroupedBarChartModel {
@@ -156,6 +181,97 @@ pub fn build_subsystem_radar(report: &ComparisonReport) -> RadarChartModel {
             .collect(),
         axes,
     }
+}
+
+/// Projects `series_points` of a given `workload_id` across multiple batches into a UI-agnostic
+/// overlaid line chart model (e.g., thread scaling sweeps, cache latency ladders, thermal soaks).
+pub fn build_series_line_chart(
+    batches: &[BenchmarkBatch],
+    workload_id: &str,
+) -> Option<MultiBatchLineChartModel> {
+    let mut meta: Option<(String, Subsystem, String, ScoreDirection)> = None;
+    let mut series: Vec<LineChartSeries> = Vec::new();
+    let mut x_ticks: Vec<(f64, String)> = Vec::new();
+
+    for (idx, batch) in batches.iter().enumerate() {
+        let Some(res) = batch
+            .results
+            .iter()
+            .find(|r| r.workload_id == workload_id && !r.series_points.is_empty())
+        else {
+            continue;
+        };
+
+        let mut points: Vec<SeriesPoint> = res
+            .series_points
+            .iter()
+            .filter(|p| p.x_value.is_finite() && p.y_value.is_finite())
+            .cloned()
+            .collect();
+        if points.is_empty() {
+            continue;
+        }
+        points.sort_by(|a, b| a.x_value.total_cmp(&b.x_value));
+
+        if meta.is_none() {
+            meta = Some((
+                res.display_name.clone(),
+                res.subsystem,
+                res.unit.symbol().to_string(),
+                res.direction,
+            ));
+        }
+
+        for pt in &points {
+            let x_norm = if pt.x_value == 0.0 { 0.0 } else { pt.x_value };
+            if !x_ticks.iter().any(|(xv, _)| xv.total_cmp(&x_norm).is_eq()) {
+                x_ticks.push((x_norm, pt.x_label.clone()));
+            }
+        }
+
+        series.push(LineChartSeries {
+            batch_id: batch.id.clone(),
+            batch_label: batch.label.clone(),
+            color_hex: BATCH_PALETTE_HEX[idx % BATCH_PALETTE_HEX.len()],
+            points,
+            extra_metrics: res.extra_metrics.clone(),
+        });
+    }
+
+    let (title, subsystem, unit_symbol, direction) = meta?;
+    if series.is_empty() {
+        return None;
+    }
+
+    x_ticks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let x_labels: Vec<String> = x_ticks.into_iter().map(|(_, lbl)| lbl).collect();
+
+    let mut x_min = f64::INFINITY;
+    let mut x_max = f64::NEG_INFINITY;
+    let mut y_min = f64::INFINITY;
+    let mut y_max = f64::NEG_INFINITY;
+    for s in &series {
+        for pt in &s.points {
+            x_min = x_min.min(pt.x_value);
+            x_max = x_max.max(pt.x_value);
+            y_min = y_min.min(pt.y_value);
+            y_max = y_max.max(pt.y_value);
+        }
+    }
+
+    Some(MultiBatchLineChartModel {
+        workload_id: workload_id.to_string(),
+        title,
+        subsystem,
+        unit_symbol,
+        direction,
+        x_labels,
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+        series,
+    })
 }
 
 pub fn format_metric(value: f64, unit: MetricUnit) -> String {
@@ -423,5 +539,75 @@ mod tests {
         let txt = render_comparison_text(&report);
         assert!(txt.contains("BIOS 1402 | EXPO 6000 + CO -15"));
         assert!(txt.contains("RAM Speed (MT/s)"));
+    }
+
+    #[test]
+    fn builds_multi_batch_series_line_chart_and_returns_none_when_absent() {
+        let mut batches = sample_tuning_batches();
+        assert!(build_series_line_chart(&batches, "cpu.thread_scaling.v1").is_none());
+
+        let mk_scaling_result = |scale: f64| -> WorkloadResult {
+            let points = vec![
+                SeriesPoint {
+                    x_label: "1T".into(),
+                    x_value: 1.0,
+                    y_value: 100.0 * scale,
+                },
+                SeriesPoint {
+                    x_label: "8T".into(),
+                    x_value: 8.0,
+                    y_value: 740.0 * scale,
+                },
+                SeriesPoint {
+                    x_label: "16T".into(),
+                    x_value: 16.0,
+                    y_value: 1400.0 * scale,
+                },
+            ];
+            let mut extra = BTreeMap::new();
+            extra.insert("mp_ratio".into(), 14.0);
+            WorkloadResult {
+                workload_id: "cpu.thread_scaling.v1".into(),
+                display_name: "CPU Thread Scaling Sweep (1T -> MaxT)".into(),
+                subsystem: Subsystem::Cpu,
+                unit: MetricUnit::Gflops,
+                direction: ScoreDirection::HigherIsBetter,
+                samples: vec![1400.0 * scale],
+                summary: compute_sample_stats(&[1400.0 * scale]),
+                normalized_score: normalized_score(
+                    1400.0 * scale,
+                    300.0,
+                    ScoreDirection::HigherIsBetter,
+                ),
+                duration_ms: 900,
+                verification: VerificationStatus::Passed {
+                    checksum: "ok".into(),
+                },
+                telemetry: None,
+                series_points: points,
+                attributes: BTreeMap::new(),
+                extra_metrics: extra,
+            }
+        };
+
+        // Attach to batch 0 and batch 2 (skipping batch 1 to verify palette index preservation).
+        batches[0].results.push(mk_scaling_result(1.0));
+        batches[2].results.push(mk_scaling_result(1.1));
+
+        let chart = build_series_line_chart(&batches, "cpu.thread_scaling.v1")
+            .expect("line chart model present");
+        assert_eq!(chart.workload_id, "cpu.thread_scaling.v1");
+        assert_eq!(chart.unit_symbol, "GFLOP/s");
+        assert_eq!(chart.x_labels, vec!["1T", "8T", "16T"]);
+        assert_eq!(chart.series.len(), 2);
+        assert_eq!(chart.series[0].batch_id, "sample-01");
+        assert_eq!(chart.series[0].color_hex, BATCH_PALETTE_HEX[0]);
+        assert_eq!(chart.series[1].batch_id, "sample-03");
+        assert_eq!(chart.series[1].color_hex, BATCH_PALETTE_HEX[2]);
+        assert!((chart.x_min - 1.0).abs() < 1e-9);
+        assert!((chart.x_max - 16.0).abs() < 1e-9);
+        assert!((chart.y_min - 100.0).abs() < 1e-9);
+        assert!((chart.y_max - 1540.0).abs() < 1e-9);
+        assert_eq!(chart.series[0].extra_metrics.get("mp_ratio"), Some(&14.0));
     }
 }

@@ -76,7 +76,6 @@ impl Workload for Fp64GemmSimdWorkload {
         extra_metrics.insert("residual_rel_err".into(), check.residual_rel_err);
 
         IterationMeasurement {
-            value: gflops,
             checksum: Some(format!(
                 "wsum={:.4} (rel_err={:.2e}, isa={})",
                 check.actual_weighted_sum,
@@ -90,6 +89,7 @@ impl Workload for Fp64GemmSimdWorkload {
             )),
             attributes,
             extra_metrics,
+            ..IterationMeasurement::new(gflops)
         }
     }
 }
