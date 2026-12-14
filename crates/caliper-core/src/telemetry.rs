@@ -88,6 +88,7 @@ pub fn summarize_telemetry_samples(
     let avg_gpu_fan_pct = mean_opt(samples.iter().filter_map(|s| s.gpu_fan_pct));
     let avg_cpu_util_pct = mean_opt(samples.iter().filter_map(|s| s.cpu_util_pct));
     let avg_mem_used_gib = mean_opt(samples.iter().filter_map(|s| s.mem_used_gib));
+    let ccd_temp_delta_c = mean_opt(samples.iter().filter_map(|s| s.ccd_temp_delta_c));
 
     let (clock_stretch_ratio, clock_stretching_detected) =
         match (avg_cpu_clock_mhz, avg_effective_clock_mhz) {
@@ -124,7 +125,7 @@ pub fn summarize_telemetry_samples(
         avg_gpu_clock_mhz,
         peak_gpu_mem_used_mib,
         avg_gpu_fan_pct,
-        ccd_temp_delta_c: None,
+        ccd_temp_delta_c,
         sample_count,
         source,
     })
@@ -218,6 +219,7 @@ mod tests {
                 cpu_clock_mhz: Some(5000.0),
                 cpu_effective_clock_mhz: Some(4600.0),
                 cpu_temp_c: Some(74.0),
+                ccd_temp_delta_c: Some(3.0),
                 cpu_power_w: Some(180.0),
                 mem_used_gib: Some(16.0),
                 gpu_temp_c: Some(45.0),
@@ -236,6 +238,7 @@ mod tests {
                 cpu_clock_mhz: Some(5200.0),
                 cpu_effective_clock_mhz: Some(4700.0),
                 cpu_temp_c: Some(82.0),
+                ccd_temp_delta_c: Some(5.0),
                 cpu_power_w: Some(200.0),
                 mem_used_gib: Some(18.0),
                 gpu_temp_c: Some(55.0),
@@ -265,6 +268,7 @@ mod tests {
         assert!((summary.avg_gpu_clock_mhz.unwrap() - 1600.0).abs() < 1e-9);
         assert!((summary.peak_gpu_mem_used_mib.unwrap() - 2048.0).abs() < 1e-9);
         assert!((summary.avg_gpu_fan_pct.unwrap() - 35.0).abs() < 1e-9);
+        assert!((summary.ccd_temp_delta_c.unwrap() - 4.0).abs() < 1e-9);
         assert!((summary.clock_stretch_ratio.unwrap() - (4650.0 / 5100.0)).abs() < 1e-9);
         assert_eq!(summary.clock_stretching_detected, Some(true));
         assert_eq!(summary.sample_count, Some(2));

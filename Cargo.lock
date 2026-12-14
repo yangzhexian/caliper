@@ -893,6 +893,7 @@ dependencies = [
  "caliper-core",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
  "time",
  "windows-sys 0.61.2",
 ]

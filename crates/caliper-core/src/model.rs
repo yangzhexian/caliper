@@ -225,6 +225,8 @@ pub struct TelemetrySample {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_temp_c: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ccd_temp_delta_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_power_w: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_used_gib: Option<f64>,
@@ -278,13 +280,33 @@ pub struct WorkloadResult {
 }
 
 impl WorkloadResult {
-    /// Returns performance-per-watt if CPU or GPU average power telemetry is available.
-    pub fn perf_per_watt(&self) -> Option<f64> {
+    /// Returns the representative average power draw in watts for this workload's subsystem.
+    pub fn avg_power_w(&self) -> Option<f64> {
         let tel = self.telemetry.as_ref()?;
         let watts = match self.subsystem {
             Subsystem::Gpu => tel.avg_gpu_power_w.or(tel.avg_cpu_power_w),
             _ => tel.avg_cpu_power_w,
         }?;
+        (watts.is_finite() && watts > 0.0).then_some(watts)
+    }
+
+    /// Returns the representative peak temperature in Celsius for this workload's subsystem.
+    pub fn peak_temp_c(&self) -> Option<f64> {
+        let tel = self.telemetry.as_ref()?;
+        let temp = match self.subsystem {
+            Subsystem::Gpu => tel
+                .peak_gpu_temp_c
+                .or(tel.avg_gpu_temp_c)
+                .or(tel.peak_cpu_temp_c)
+                .or(tel.avg_cpu_temp_c),
+            _ => tel.peak_cpu_temp_c.or(tel.avg_cpu_temp_c),
+        }?;
+        temp.is_finite().then_some(temp)
+    }
+
+    /// Returns performance-per-watt if CPU or GPU average power telemetry is available.
+    pub fn perf_per_watt(&self) -> Option<f64> {
+        let watts = self.avg_power_w()?;
         if watts > 1.0 && self.normalized_score.is_finite() {
             Some(self.normalized_score / watts)
         } else {

@@ -24,7 +24,17 @@ pub struct BatchDelta {
     pub delta_percent: f64,
     pub significance: Significance,
     pub perf_per_watt: Option<f64>,
+    #[serde(default)]
+    pub perf_per_watt_delta_percent: Option<f64>,
+    #[serde(default)]
+    pub avg_power_w: Option<f64>,
     pub peak_cpu_temp_c: Option<f64>,
+    #[serde(default)]
+    pub peak_temp_c: Option<f64>,
+    #[serde(default)]
+    pub peak_temp_delta_c: Option<f64>,
+    #[serde(default)]
+    pub ccd_temp_delta_c: Option<f64>,
     #[serde(default)]
     pub clock_stretching_suspect: bool,
 }
@@ -125,6 +135,8 @@ pub fn compare_batches(batches: &[BenchmarkBatch], baseline_id: &str) -> Option<
         };
         let base_val = base_res.summary.primary();
         let base_cv = base_res.summary.cv_percent;
+        let base_ppw = base_res.perf_per_watt();
+        let base_peak_temp = base_res.peak_temp_c();
 
         let mut entries = Vec::new();
         for (idx, batch) in batches.iter().enumerate() {
@@ -168,6 +180,14 @@ pub fn compare_batches(batches: &[BenchmarkBatch], baseline_id: &str) -> Option<
                 if let Some(msg) = stretch_warning {
                     warnings.push(msg);
                 }
+                let perf_per_watt = res.perf_per_watt();
+                let perf_per_watt_delta_percent =
+                    compute_perf_per_watt_delta(idx == base_idx, base_ppw, perf_per_watt);
+                let avg_power_w = res.avg_power_w();
+                let peak_temp_c = res.peak_temp_c();
+                let peak_temp_delta_c =
+                    compute_temp_delta(idx == base_idx, base_peak_temp, peak_temp_c);
+                let ccd_temp_delta_c = res.telemetry.as_ref().and_then(|t| t.ccd_temp_delta_c);
                 entries.push(BatchDelta {
                     batch_id: batch.id.clone(),
                     batch_label: batch.label.clone(),
@@ -176,8 +196,13 @@ pub fn compare_batches(batches: &[BenchmarkBatch], baseline_id: &str) -> Option<
                     cv_percent: res.summary.cv_percent,
                     delta_percent,
                     significance,
-                    perf_per_watt: res.perf_per_watt(),
+                    perf_per_watt,
+                    perf_per_watt_delta_percent,
+                    avg_power_w,
                     peak_cpu_temp_c: res.telemetry.as_ref().and_then(|t| t.peak_cpu_temp_c),
+                    peak_temp_c,
+                    peak_temp_delta_c,
+                    ccd_temp_delta_c,
                     clock_stretching_suspect,
                 });
             }
@@ -231,6 +256,39 @@ pub fn compare_batches(batches: &[BenchmarkBatch], baseline_id: &str) -> Option<
         hardware_diffs,
         warnings,
     })
+}
+
+fn compute_perf_per_watt_delta(
+    is_baseline: bool,
+    base_ppw: Option<f64>,
+    target_ppw: Option<f64>,
+) -> Option<f64> {
+    let target = target_ppw?;
+    if is_baseline {
+        return Some(0.0);
+    }
+    let base = base_ppw?;
+    if !base.is_finite() || base <= f64::EPSILON || !target.is_finite() {
+        return None;
+    }
+    Some(relative_delta_percent(
+        base,
+        target,
+        ScoreDirection::HigherIsBetter,
+    ))
+}
+
+fn compute_temp_delta(
+    is_baseline: bool,
+    base_temp_c: Option<f64>,
+    target_temp_c: Option<f64>,
+) -> Option<f64> {
+    let target = target_temp_c?;
+    if is_baseline {
+        return Some(0.0);
+    }
+    let base = base_temp_c?;
+    (base.is_finite() && target.is_finite()).then_some(target - base)
 }
 
 /// Cross-batch clock stretching heuristic:
@@ -430,5 +488,110 @@ mod tests {
         assert_eq!(report.warnings.len(), 1);
         assert!(report.warnings[0].contains("clock stretching"));
         assert!(report.warnings[0].contains("Aggressive CO -35"));
+    }
+
+    #[test]
+    fn computes_perf_per_watt_and_thermal_deltas_for_cpu_and_gpu_workloads() {
+        use crate::model::TelemetrySummary;
+
+        let mut base = sample_batch("b1", "Stock", 4800, 100.0, 80.0);
+        base.results[0].telemetry = Some(TelemetrySummary {
+            avg_cpu_power_w: Some(200.0),
+            peak_cpu_temp_c: Some(92.0),
+            ccd_temp_delta_c: Some(6.5),
+            ..Default::default()
+        });
+        base.results.push(WorkloadResult {
+            workload_id: "gpu.vram_bandwidth.v1".into(),
+            display_name: "GPU VRAM Bandwidth".into(),
+            subsystem: Subsystem::Gpu,
+            unit: MetricUnit::GbPerSec,
+            direction: ScoreDirection::HigherIsBetter,
+            samples: vec![600.0, 600.0, 600.0],
+            summary: compute_sample_stats(&[600.0, 600.0, 600.0]),
+            normalized_score: 1200.0,
+            duration_ms: 1000,
+            verification: VerificationStatus::Passed {
+                checksum: "ok".into(),
+            },
+            started_at_utc: None,
+            ended_at_utc: None,
+            telemetry: Some(TelemetrySummary {
+                avg_gpu_power_w: Some(240.0),
+                peak_gpu_temp_c: Some(74.0),
+                avg_cpu_power_w: Some(50.0),
+                peak_cpu_temp_c: Some(55.0),
+                ..Default::default()
+            }),
+            series_points: vec![],
+            attributes: BTreeMap::new(),
+            extra_metrics: BTreeMap::new(),
+        });
+
+        let mut tuned = sample_batch("b2", "CO -15 + Undervolt", 6000, 110.0, 65.0);
+        tuned.results[0].telemetry = Some(TelemetrySummary {
+            avg_cpu_power_w: Some(180.0),
+            peak_cpu_temp_c: Some(81.5),
+            ccd_temp_delta_c: Some(3.2),
+            ..Default::default()
+        });
+        tuned.results.push(WorkloadResult {
+            workload_id: "gpu.vram_bandwidth.v1".into(),
+            display_name: "GPU VRAM Bandwidth".into(),
+            subsystem: Subsystem::Gpu,
+            unit: MetricUnit::GbPerSec,
+            direction: ScoreDirection::HigherIsBetter,
+            samples: vec![630.0, 630.0, 630.0],
+            summary: compute_sample_stats(&[630.0, 630.0, 630.0]),
+            normalized_score: 1260.0,
+            duration_ms: 1000,
+            verification: VerificationStatus::Passed {
+                checksum: "ok".into(),
+            },
+            started_at_utc: None,
+            ended_at_utc: None,
+            telemetry: Some(TelemetrySummary {
+                avg_gpu_power_w: Some(210.0),
+                peak_gpu_temp_c: Some(67.0),
+                avg_cpu_power_w: Some(48.0),
+                peak_cpu_temp_c: Some(52.0),
+                ..Default::default()
+            }),
+            series_points: vec![],
+            attributes: BTreeMap::new(),
+            extra_metrics: BTreeMap::new(),
+        });
+
+        let report = compare_batches(&[base, tuned], "b1").expect("report");
+
+        // CPU row: base ppw = 1000/200 = 5.0; tuned ppw = 1100/180 = 6.1111 (+22.22%), temp -10.5C
+        let cpu_base = &report.rows[0].entries[0];
+        let cpu_tuned = &report.rows[0].entries[1];
+        assert!((cpu_base.perf_per_watt.unwrap() - 5.0).abs() < 1e-9);
+        assert_eq!(cpu_base.perf_per_watt_delta_percent, Some(0.0));
+        assert_eq!(cpu_base.peak_temp_delta_c, Some(0.0));
+        assert_eq!(cpu_base.ccd_temp_delta_c, Some(6.5));
+        assert!((cpu_tuned.perf_per_watt.unwrap() - (1100.0 / 180.0)).abs() < 1e-9);
+        assert!((cpu_tuned.perf_per_watt_delta_percent.unwrap() - 22.2222222).abs() < 1e-4);
+        assert_eq!(cpu_tuned.avg_power_w, Some(180.0));
+        assert_eq!(cpu_tuned.peak_temp_c, Some(81.5));
+        assert!((cpu_tuned.peak_temp_delta_c.unwrap() - (-10.5)).abs() < 1e-9);
+        assert_eq!(cpu_tuned.ccd_temp_delta_c, Some(3.2));
+
+        // GPU row prefers GPU power/temp over CPU: base ppw = 1200/240 = 5.0; tuned = 1260/210 = 6.0 (+20%), temp -7.0C
+        let gpu_tuned = &report.rows[2].entries[1];
+        assert!((gpu_tuned.perf_per_watt.unwrap() - 6.0).abs() < 1e-9);
+        assert!((gpu_tuned.perf_per_watt_delta_percent.unwrap() - 20.0).abs() < 1e-6);
+        assert_eq!(gpu_tuned.avg_power_w, Some(210.0));
+        assert_eq!(gpu_tuned.peak_temp_c, Some(67.0));
+        assert!((gpu_tuned.peak_temp_delta_c.unwrap() - (-7.0)).abs() < 1e-9);
+
+        // Memory row had no telemetry -> all telemetry delta fields remain None.
+        let mem_tuned = &report.rows[1].entries[1];
+        assert!(mem_tuned.perf_per_watt.is_none());
+        assert!(mem_tuned.perf_per_watt_delta_percent.is_none());
+        assert!(mem_tuned.avg_power_w.is_none());
+        assert!(mem_tuned.peak_temp_c.is_none());
+        assert!(mem_tuned.peak_temp_delta_c.is_none());
     }
 }

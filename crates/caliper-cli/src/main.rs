@@ -3,7 +3,10 @@ use caliper_core::{
     WorkloadResult, builtin_scenarios, compare_batches, default_data_dir, find_scenario,
 };
 use caliper_telemetry::{
-    LiveTelemetryProvider, collect_hardware_fingerprint, probe_live_telemetry,
+    ARGUS_HIST_SOURCE, CorrelateOptions, DEFAULT_WINDOW_TOLERANCE_MS, HWINFO_CSV_SOURCE,
+    LiveTelemetryProvider, batch_time_window_utc, collect_hardware_fingerprint,
+    correlate_batch_telemetry, default_argus_history_dir, find_argus_hist_files_for_window,
+    merge_telemetry_streams, parse_argus_hist_file, parse_hwinfo_csv_file, probe_live_telemetry,
 };
 use caliper_view_logic::render_comparison_text;
 use caliper_workloads::{
@@ -28,6 +31,7 @@ fn main() -> ExitCode {
         "run" => cmd_run(&args[1..]),
         "list" => cmd_list(&args[1..]),
         "compare" => cmd_compare(&args[1..]),
+        "import-telemetry" => cmd_import_telemetry(&args[1..]),
         other => Err(format!("unknown subcommand '{other}'. Run with --help.")),
     };
 
@@ -51,6 +55,7 @@ fn print_usage() {
          \x20 caliper-cli run [--scenario <id> | --workload <id1,id2>] [--subsystem <list>] [--storage-dir <dir>] [--gpu <name>] --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--threads N] [--soak-secs N] [--quick] [--no-telemetry] [--data-dir <dir>]\n\
          \x20 caliper-cli list [--data-dir <dir>]\n\
          \x20 caliper-cli compare [--baseline <id>] [--all | <id1> <id2> ...] [--data-dir <dir>]\n\
+         \x20 caliper-cli import-telemetry --batch <id|latest> (--argus <auto|path> | --hwinfo <csv_path>) [--tz-offset-mins N] [--prefer-import] [--tolerance-ms N] [--data-dir <dir>]\n\
          \n\
          SCENARIOS:\n\
          \x20 gaming | video_rendering | scientific_computing | deep_learning | overclock_tuning\n\
@@ -739,6 +744,9 @@ fn append_cpu_telemetry_parts(tel: &TelemetrySummary, parts: &mut Vec<String>) {
     if let Some(temp) = tel.peak_cpu_temp_c.or(tel.avg_cpu_temp_c) {
         parts.push(format!("cpu_temp={temp:.1}C"));
     }
+    if let Some(ccd_delta) = tel.ccd_temp_delta_c {
+        parts.push(format!("ccd_delta={ccd_delta:.1}C"));
+    }
     if tel.clock_stretching_detected == Some(true) {
         parts.push("CLOCK_STRETCHING".into());
     }
@@ -886,6 +894,261 @@ fn extract_data_dir(args: &[String]) -> Result<PathBuf, String> {
         i += 1;
     }
     Ok(default_data_dir())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ImportSourceArg {
+    ArgusAuto,
+    ArgusPath(PathBuf),
+    HwInfoCsv(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImportTelemetryOptions {
+    batch: String,
+    source: ImportSourceArg,
+    tz_offset_mins: Option<i32>,
+    prefer_import: bool,
+    tolerance_ms: u64,
+    data_dir: Option<PathBuf>,
+}
+
+fn parse_import_telemetry_options(args: &[String]) -> Result<ImportTelemetryOptions, String> {
+    let mut batch: Option<String> = None;
+    let mut source: Option<ImportSourceArg> = None;
+    let mut tz_offset_mins: Option<i32> = None;
+    let mut prefer_import = false;
+    let mut tolerance_ms = DEFAULT_WINDOW_TOLERANCE_MS;
+    let mut data_dir: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--batch" | "-b" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --batch")?.trim();
+                if raw.is_empty() {
+                    return Err("empty value for --batch".into());
+                }
+                batch = Some(raw.to_string());
+            }
+            "--argus" => {
+                i += 1;
+                if source.is_some() {
+                    return Err("specify only one of --argus or --hwinfo".into());
+                }
+                let raw = args.get(i).ok_or("missing value for --argus")?.trim();
+                if raw.is_empty() {
+                    return Err("empty value for --argus".into());
+                }
+                source = Some(if raw.eq_ignore_ascii_case("auto") {
+                    ImportSourceArg::ArgusAuto
+                } else {
+                    ImportSourceArg::ArgusPath(PathBuf::from(raw))
+                });
+            }
+            "--hwinfo" => {
+                i += 1;
+                if source.is_some() {
+                    return Err("specify only one of --argus or --hwinfo".into());
+                }
+                let raw = args.get(i).ok_or("missing value for --hwinfo")?.trim();
+                if raw.is_empty() {
+                    return Err("empty value for --hwinfo".into());
+                }
+                source = Some(ImportSourceArg::HwInfoCsv(PathBuf::from(raw)));
+            }
+            "--tz-offset-mins" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --tz-offset-mins")?;
+                let parsed = raw
+                    .parse::<i32>()
+                    .map_err(|_| format!("invalid --tz-offset-mins '{raw}'"))?;
+                if !(-840..=840).contains(&parsed) {
+                    return Err("--tz-offset-mins must be within -840..=840".into());
+                }
+                tz_offset_mins = Some(parsed);
+            }
+            "--prefer-import" => prefer_import = true,
+            "--tolerance-ms" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --tolerance-ms")?;
+                tolerance_ms = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --tolerance-ms '{raw}'"))?;
+            }
+            "--data-dir" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --data-dir")?.trim();
+                if raw.is_empty() {
+                    return Err("empty value for --data-dir".into());
+                }
+                data_dir = Some(PathBuf::from(raw));
+            }
+            other => return Err(format!("unknown option '{other}' for import-telemetry")),
+        }
+        i += 1;
+    }
+
+    let batch = batch.ok_or("missing required --batch <id|latest>")?;
+    let source = source.ok_or("must specify either --argus <auto|path> or --hwinfo <csv_path>")?;
+
+    Ok(ImportTelemetryOptions {
+        batch,
+        source,
+        tz_offset_mins,
+        prefer_import,
+        tolerance_ms,
+        data_dir,
+    })
+}
+
+fn load_imported_samples(
+    batch: &caliper_core::BenchmarkBatch,
+    opts: &ImportTelemetryOptions,
+) -> Result<
+    (
+        Vec<caliper_core::TelemetrySample>,
+        &'static str,
+        Vec<PathBuf>,
+    ),
+    String,
+> {
+    match &opts.source {
+        ImportSourceArg::ArgusAuto => {
+            let dir = default_argus_history_dir();
+            let (start_utc, end_utc) = batch_time_window_utc(batch)
+                .ok_or_else(|| format!("batch '{}' has no valid UTC timestamp", batch.id))?;
+            let files = find_argus_hist_files_for_window(&dir, start_utc, end_utc);
+            if files.is_empty() {
+                return Err(format!(
+                    "no Argus .hist files found in '{}' for UTC window {}..{}",
+                    dir.display(),
+                    start_utc.date(),
+                    end_utc.date()
+                ));
+            }
+            let samples = parse_argus_files(&files)?;
+            Ok((samples, ARGUS_HIST_SOURCE, files))
+        }
+        ImportSourceArg::ArgusPath(path) => {
+            let files = if path.is_dir() {
+                let (start_utc, end_utc) = batch_time_window_utc(batch)
+                    .ok_or_else(|| format!("batch '{}' has no valid UTC timestamp", batch.id))?;
+                let discovered = find_argus_hist_files_for_window(path, start_utc, end_utc);
+                if discovered.is_empty() {
+                    return Err(format!(
+                        "no Argus .hist files found in '{}' for UTC window {}..{}",
+                        path.display(),
+                        start_utc.date(),
+                        end_utc.date()
+                    ));
+                }
+                discovered
+            } else {
+                vec![path.clone()]
+            };
+            let samples = parse_argus_files(&files)?;
+            Ok((samples, ARGUS_HIST_SOURCE, files))
+        }
+        ImportSourceArg::HwInfoCsv(path) => {
+            let samples =
+                parse_hwinfo_csv_file(path, opts.tz_offset_mins).map_err(|e| e.to_string())?;
+            Ok((samples, HWINFO_CSV_SOURCE, vec![path.clone()]))
+        }
+    }
+}
+
+fn parse_argus_files(files: &[PathBuf]) -> Result<Vec<caliper_core::TelemetrySample>, String> {
+    let mut all = Vec::new();
+    for path in files {
+        let mut parsed = parse_argus_hist_file(path).map_err(|e| e.to_string())?;
+        all.append(&mut parsed);
+    }
+    Ok(all)
+}
+
+fn cmd_import_telemetry(args: &[String]) -> Result<(), String> {
+    let opts = parse_import_telemetry_options(args)?;
+    let store = BatchStore::open(opts.data_dir.clone().unwrap_or_else(default_data_dir))
+        .map_err(|e| e.to_string())?;
+
+    let mut batch = if opts.batch.eq_ignore_ascii_case("latest") {
+        store
+            .load_all()
+            .map_err(|e| e.to_string())?
+            .pop()
+            .ok_or_else(|| format!("no batches found in {}", store.batches_dir().display()))?
+    } else {
+        store
+            .load_by_id(&opts.batch)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("batch '{}' not found", opts.batch))?
+    };
+
+    let (imported_samples, source_label, source_files) = load_imported_samples(&batch, &opts)?;
+    let (report, matched_samples) = correlate_batch_telemetry(
+        &mut batch,
+        &imported_samples,
+        source_label,
+        CorrelateOptions {
+            tolerance_ms: opts.tolerance_ms,
+            prefer_import: opts.prefer_import,
+        },
+    );
+
+    println!(
+        "Telemetry Import [{}] -> batch {} ('{}'):",
+        report.source_name, batch.id, batch.label
+    );
+    for f in &source_files {
+        println!("  Source File : {}", f.display());
+    }
+    println!(
+        "  Parsed      : {} external samples | Matched: {} samples across {}/{} workloads (tolerance=±{}ms, prefer_import={})",
+        report.imported_total_samples,
+        report.matched_samples,
+        report.matched_workloads,
+        report.total_workloads,
+        opts.tolerance_ms,
+        opts.prefer_import
+    );
+
+    if report.matched_workloads == 0 {
+        println!("  No samples overlapped this batch's time windows; batch left unchanged.");
+        return Ok(());
+    }
+
+    let existing_stream = store
+        .load_telemetry_stream(&batch.id)
+        .map_err(|e| e.to_string())?;
+    let merged_stream =
+        merge_telemetry_streams(&existing_stream, &matched_samples, opts.prefer_import);
+    let tel_path = store
+        .save_telemetry_stream(&batch.id, &merged_stream)
+        .map_err(|e| e.to_string())?;
+    let batch_path = store.save(&batch).map_err(|e| e.to_string())?;
+
+    println!(
+        "  Updated     : {} (stream: {} samples -> {})",
+        batch_path.display(),
+        merged_stream.len(),
+        tel_path.display()
+    );
+    for res in &batch.results {
+        if let Some(tel_line) = format_result_telemetry_summary(res) {
+            let src = res
+                .telemetry
+                .as_ref()
+                .and_then(|t| t.source.as_deref())
+                .unwrap_or("unknown");
+            println!("  - {:<34} [{}] {tel_line}", res.workload_id, src);
+        }
+    }
+    for warn in &report.new_warnings {
+        println!("  [WARN] {warn}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1086,5 +1349,73 @@ mod tests {
         assert!(parse_telemetry_options(&["--gpu".into()]).is_err());
         assert!(parse_telemetry_options(&["--gpu".into(), "   ".into()]).is_err());
         assert!(parse_telemetry_options(&["--unknown".into()]).is_err());
+    }
+
+    #[test]
+    fn parses_import_telemetry_options_for_argus_and_hwinfo() {
+        let argus_auto = parse_import_telemetry_options(&[
+            "--batch".into(),
+            "latest".into(),
+            "--argus".into(),
+            "auto".into(),
+            "--prefer-import".into(),
+            "--data-dir".into(),
+            "C:\\temp\\caliper".into(),
+        ])
+        .expect("valid argus auto");
+        assert_eq!(argus_auto.batch, "latest");
+        assert_eq!(argus_auto.source, ImportSourceArg::ArgusAuto);
+        assert!(argus_auto.prefer_import);
+        assert_eq!(argus_auto.tolerance_ms, DEFAULT_WINDOW_TOLERANCE_MS);
+        assert_eq!(
+            argus_auto.data_dir,
+            Some(PathBuf::from("C:\\temp\\caliper"))
+        );
+
+        let hwinfo = parse_import_telemetry_options(&[
+            "--batch".into(),
+            "20261214-160000-ab12".into(),
+            "--hwinfo".into(),
+            "sensors.csv".into(),
+            "--tz-offset-mins".into(),
+            "480".into(),
+            "--tolerance-ms".into(),
+            "2500".into(),
+        ])
+        .expect("valid hwinfo");
+        assert_eq!(hwinfo.batch, "20261214-160000-ab12");
+        assert_eq!(
+            hwinfo.source,
+            ImportSourceArg::HwInfoCsv(PathBuf::from("sensors.csv"))
+        );
+        assert_eq!(hwinfo.tz_offset_mins, Some(480));
+        assert_eq!(hwinfo.tolerance_ms, 2500);
+        assert!(!hwinfo.prefer_import);
+
+        // Missing required --batch or source, conflicting sources, and out-of-range tz rejected.
+        assert!(parse_import_telemetry_options(&["--argus".into(), "auto".into()]).is_err());
+        assert!(parse_import_telemetry_options(&["--batch".into(), "latest".into()]).is_err());
+        assert!(
+            parse_import_telemetry_options(&[
+                "--batch".into(),
+                "latest".into(),
+                "--argus".into(),
+                "auto".into(),
+                "--hwinfo".into(),
+                "a.csv".into(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_import_telemetry_options(&[
+                "--batch".into(),
+                "latest".into(),
+                "--hwinfo".into(),
+                "a.csv".into(),
+                "--tz-offset-mins".into(),
+                "999".into(),
+            ])
+            .is_err()
+        );
     }
 }

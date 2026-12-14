@@ -28,6 +28,20 @@ pub struct BarSeriesItem {
     pub fill_ratio: f64,
     pub delta_label: String,
     pub significance: Significance,
+    #[serde(default)]
+    pub perf_per_watt: Option<f64>,
+    #[serde(default)]
+    pub perf_per_watt_delta_percent: Option<f64>,
+    #[serde(default)]
+    pub avg_power_w: Option<f64>,
+    #[serde(default)]
+    pub peak_temp_c: Option<f64>,
+    #[serde(default)]
+    pub peak_temp_delta_c: Option<f64>,
+    #[serde(default)]
+    pub ccd_temp_delta_c: Option<f64>,
+    #[serde(default)]
+    pub clock_stretching_suspect: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -84,6 +98,36 @@ pub struct MultiBatchLineChartModel {
     pub series: Vec<LineChartSeries>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EfficiencyScatterPoint {
+    pub batch_id: String,
+    pub batch_label: String,
+    pub color_hex: u32,
+    pub raw_value: f64,
+    pub display_value: String,
+    pub normalized_score: f64,
+    pub avg_power_w: Option<f64>,
+    pub peak_temp_c: Option<f64>,
+    pub perf_per_watt: Option<f64>,
+    pub ccd_temp_delta_c: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EfficiencyScatterModel {
+    pub workload_id: String,
+    pub title: String,
+    pub subsystem: Subsystem,
+    pub unit_symbol: String,
+    pub direction: ScoreDirection,
+    pub power_min_w: Option<f64>,
+    pub power_max_w: Option<f64>,
+    pub temp_min_c: Option<f64>,
+    pub temp_max_c: Option<f64>,
+    pub score_min: f64,
+    pub score_max: f64,
+    pub points: Vec<EfficiencyScatterPoint>,
+}
+
 pub fn build_grouped_bar_chart(report: &ComparisonReport) -> GroupedBarChartModel {
     let rows = report
         .rows
@@ -114,6 +158,13 @@ pub fn build_grouped_bar_chart(report: &ComparisonReport) -> GroupedBarChartMode
                         fill_ratio: (e.normalized_score / max_score).clamp(0.02, 1.0),
                         delta_label,
                         significance: e.significance,
+                        perf_per_watt: e.perf_per_watt,
+                        perf_per_watt_delta_percent: e.perf_per_watt_delta_percent,
+                        avg_power_w: e.avg_power_w,
+                        peak_temp_c: e.peak_temp_c,
+                        peak_temp_delta_c: e.peak_temp_delta_c,
+                        ccd_temp_delta_c: e.ccd_temp_delta_c,
+                        clock_stretching_suspect: e.clock_stretching_suspect,
                     }
                 })
                 .collect();
@@ -274,6 +325,91 @@ pub fn build_series_line_chart(
     })
 }
 
+/// Projects performance vs power/temperature across batches into a UI-agnostic scatter chart model.
+///
+/// Only batches containing `workload_id` with at least one power or temperature telemetry reading
+/// are included. Palette indices mirror batch position for color consistency across charts.
+pub fn build_efficiency_scatter(
+    batches: &[BenchmarkBatch],
+    workload_id: &str,
+) -> Option<EfficiencyScatterModel> {
+    let mut meta: Option<(String, Subsystem, String, ScoreDirection)> = None;
+    let mut points: Vec<EfficiencyScatterPoint> = Vec::new();
+    let mut power_min_w: Option<f64> = None;
+    let mut power_max_w: Option<f64> = None;
+    let mut temp_min_c: Option<f64> = None;
+    let mut temp_max_c: Option<f64> = None;
+    let mut score_min = f64::INFINITY;
+    let mut score_max = f64::NEG_INFINITY;
+
+    for (idx, batch) in batches.iter().enumerate() {
+        let Some(res) = batch.results.iter().find(|r| r.workload_id == workload_id) else {
+            continue;
+        };
+        if !res.normalized_score.is_finite() {
+            continue;
+        }
+        let avg_power_w = res.avg_power_w();
+        let peak_temp_c = res.peak_temp_c();
+        if avg_power_w.is_none() && peak_temp_c.is_none() {
+            continue;
+        }
+        if meta.is_none() {
+            meta = Some((
+                res.display_name.clone(),
+                res.subsystem,
+                res.unit.symbol().to_string(),
+                res.direction,
+            ));
+        }
+
+        if let Some(w) = avg_power_w {
+            power_min_w = Some(power_min_w.map_or(w, |cur| cur.min(w)));
+            power_max_w = Some(power_max_w.map_or(w, |cur| cur.max(w)));
+        }
+        if let Some(t) = peak_temp_c {
+            temp_min_c = Some(temp_min_c.map_or(t, |cur| cur.min(t)));
+            temp_max_c = Some(temp_max_c.map_or(t, |cur| cur.max(t)));
+        }
+        score_min = score_min.min(res.normalized_score);
+        score_max = score_max.max(res.normalized_score);
+
+        let raw_value = res.summary.primary();
+        points.push(EfficiencyScatterPoint {
+            batch_id: batch.id.clone(),
+            batch_label: batch.label.clone(),
+            color_hex: BATCH_PALETTE_HEX[idx % BATCH_PALETTE_HEX.len()],
+            raw_value,
+            display_value: format_metric(raw_value, res.unit),
+            normalized_score: res.normalized_score,
+            avg_power_w,
+            peak_temp_c,
+            perf_per_watt: res.perf_per_watt(),
+            ccd_temp_delta_c: res.telemetry.as_ref().and_then(|t| t.ccd_temp_delta_c),
+        });
+    }
+
+    let (title, subsystem, unit_symbol, direction) = meta?;
+    if points.is_empty() {
+        return None;
+    }
+
+    Some(EfficiencyScatterModel {
+        workload_id: workload_id.to_string(),
+        title,
+        subsystem,
+        unit_symbol,
+        direction,
+        power_min_w,
+        power_max_w,
+        temp_min_c,
+        temp_max_c,
+        score_min,
+        score_max,
+        points,
+    })
+}
+
 pub fn format_metric(value: f64, unit: MetricUnit) -> String {
     match unit {
         MetricUnit::Points | MetricUnit::Iops => format!("{value:.0} {}", unit.symbol()),
@@ -316,8 +452,9 @@ pub fn render_comparison_text(report: &ComparisonReport) -> String {
                 Significance::Regressed => "DOWN",
                 Significance::WithinNoise => "FLAT",
             };
+            let tel_suffix = format_bar_telemetry_suffix(bar);
             out.push_str(&format!(
-                "  {:<26} |{visual}| {:>13}  {:>7} [{sig}]\n",
+                "  {:<26} |{visual}| {:>13}  {:>7} [{sig}]{tel_suffix}\n",
                 truncate_label(&bar.batch_label, 26),
                 bar.display_value,
                 bar.delta_label
@@ -341,6 +478,41 @@ pub fn render_comparison_text(report: &ComparisonReport) -> String {
         }
     }
     out
+}
+
+fn format_bar_telemetry_suffix(bar: &BarSeriesItem) -> String {
+    let mut parts = Vec::new();
+    let is_baseline = bar.significance == Significance::Baseline;
+
+    if let Some(ppw) = bar.perf_per_watt {
+        if !is_baseline && let Some(delta) = bar.perf_per_watt_delta_percent {
+            parts.push(format!("{ppw:.2} pts/W ({delta:+.1}%)"));
+        } else {
+            parts.push(format!("{ppw:.2} pts/W"));
+        }
+    }
+    if let Some(w) = bar.avg_power_w {
+        parts.push(format!("{w:.1}W"));
+    }
+    if let Some(temp) = bar.peak_temp_c {
+        if !is_baseline && let Some(dt) = bar.peak_temp_delta_c {
+            parts.push(format!("{temp:.1}°C ({dt:+.1}°C)"));
+        } else {
+            parts.push(format!("{temp:.1}°C"));
+        }
+    }
+    if let Some(ccd) = bar.ccd_temp_delta_c {
+        parts.push(format!("CCD Δ{ccd:.1}°C"));
+    }
+    if bar.clock_stretching_suspect {
+        parts.push("STRETCH!".into());
+    }
+
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("  | {}", parts.join(", "))
+    }
 }
 
 fn truncate_label(s: &str, max_chars: usize) -> String {
@@ -873,5 +1045,77 @@ mod tests {
             );
             assert!(axis.batch_values.iter().all(|v| *v > 0.0 && *v <= 100.0001));
         }
+    }
+
+    #[test]
+    fn renders_efficiency_thermal_and_ccd_deltas_and_preserves_clean_no_telemetry_layout() {
+        let mut batches = sample_tuning_batches();
+        batches[0].results[1]
+            .telemetry
+            .as_mut()
+            .unwrap()
+            .ccd_temp_delta_c = Some(5.4);
+        batches[2].results[1]
+            .telemetry
+            .as_mut()
+            .unwrap()
+            .ccd_temp_delta_c = Some(2.8);
+
+        let report = compare_batches(&batches, "sample-01").expect("report");
+        let chart = build_grouped_bar_chart(&report);
+        let gemm_row = &chart.rows[1];
+        assert!(gemm_row.bars[2].perf_per_watt.is_some());
+        assert!(gemm_row.bars[2].perf_per_watt_delta_percent.unwrap() > 15.0);
+        assert!((gemm_row.bars[2].peak_temp_delta_c.unwrap() - (-14.1)).abs() < 1e-6);
+        assert_eq!(gemm_row.bars[2].ccd_temp_delta_c, Some(2.8));
+
+        let txt = render_comparison_text(&report);
+        assert!(txt.contains("pts/W"));
+        assert!(txt.contains("182.0W"));
+        assert!(txt.contains("81.4°C (-14.1°C)"));
+        assert!(txt.contains("CCD Δ2.8°C"));
+
+        // Strip telemetry -> verify no trailing pipe clutter appears.
+        for b in &mut batches {
+            for r in &mut b.results {
+                r.telemetry = None;
+            }
+        }
+        let clean_report = compare_batches(&batches, "sample-01").expect("clean report");
+        let clean_txt = render_comparison_text(&clean_report);
+        assert!(!clean_txt.contains("pts/W"));
+        assert!(!clean_txt.contains("  | "));
+    }
+
+    #[test]
+    fn builds_efficiency_scatter_model_and_skips_batches_without_telemetry() {
+        let mut batches = sample_tuning_batches();
+        // Remove telemetry from batch 1 to verify palette index preservation for batch 2.
+        for r in &mut batches[1].results {
+            r.telemetry = None;
+        }
+        batches[2].results[1]
+            .telemetry
+            .as_mut()
+            .unwrap()
+            .ccd_temp_delta_c = Some(3.1);
+
+        let scatter = build_efficiency_scatter(&batches, "cpu.fp64_gemm_mt.v1")
+            .expect("scatter model present");
+        assert_eq!(scatter.workload_id, "cpu.fp64_gemm_mt.v1");
+        assert_eq!(scatter.subsystem, Subsystem::Cpu);
+        assert_eq!(scatter.points.len(), 2);
+        assert_eq!(scatter.points[0].batch_id, "sample-01");
+        assert_eq!(scatter.points[0].color_hex, BATCH_PALETTE_HEX[0]);
+        assert_eq!(scatter.points[1].batch_id, "sample-03");
+        assert_eq!(scatter.points[1].color_hex, BATCH_PALETTE_HEX[2]);
+        assert_eq!(scatter.points[1].ccd_temp_delta_c, Some(3.1));
+        assert!((scatter.power_min_w.unwrap() - 182.0).abs() < 1e-6);
+        assert!((scatter.power_max_w.unwrap() - 196.0).abs() < 1e-6);
+        assert!((scatter.temp_min_c.unwrap() - 81.4).abs() < 1e-6);
+        assert!((scatter.temp_max_c.unwrap() - 95.5).abs() < 1e-6);
+        assert!(scatter.score_max > scatter.score_min);
+
+        assert!(build_efficiency_scatter(&batches, "nonexistent.workload").is_none());
     }
 }
