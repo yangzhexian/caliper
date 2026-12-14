@@ -33,7 +33,7 @@
 ### M1：CPU 与内存深度测试引擎（针对超频/科学计算/双 CCD 深度优化）
 - [ ] **WP-101** `feat(workloads): add CPU thread-scaling sweep workload`
   - 实现 1 → 2 → 4 → 8 → 16 → LogicalMax 阶梯线程扩展测试（输出 `series_points` 供折线图绘制），自动计算单核/全核加速比与跨 CCD 扩展效率。
-- [ ] **WP-102** `feat(workloads): add SIMD AVX2/AVX-512 FP64 GEMM and FFT kernels`
+- [x] **WP-102** `feat(workloads): add SIMD AVX2/AVX-512 FP64 GEMM and FFT kernels`
   - 通过运行时特性检测（`is_x86_feature_detected!`）提供标量回退 + AVX2/FMA + AVX-512 分发路径，附带解析解/残差校验，直接检测 PBO CO 负压静默算错。
 - [ ] **WP-103** `feat(workloads): add multi-level cache and memory latency ladder`
   - 扫描工作集 `16 KiB → 64 KiB → 256 KiB → 1 MiB → 8 MiB → 32 MiB → 128 MiB → 256 MiB`（Sattolo 随机环链破除硬件预取），输出 L1/L2/L3/DRAM 延迟阶梯曲线。

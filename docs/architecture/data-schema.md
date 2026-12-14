@@ -66,6 +66,8 @@ dev.caliper.bench/
 | `verification` | `VerificationStatus` | `Passed { checksum }` / `Failed { expected, actual }` / `NotApplicable` |
 | `telemetry` | `Option<TelemetrySummary>` | 该单项执行窗口内的 `avg/peak_cpu_temp_c`、`avg/peak_cpu_power_w`、`avg_cpu_clock_mhz`、`avg_effective_clock_mhz`、`avg_gpu_temp_c`、`avg_gpu_power_w` |
 | `series_points` | `Vec<SeriesPoint>` | 可选内部曲线点（例如线程扩展曲线 `(threads, gflops)`、缓存延迟阶梯 `(working_set_kb, ns)`） |
+| `attributes` | `BTreeMap<String, String>` | 可选结构化属性标签（默认空、缺省向后兼容），如 `simd_isa`（`"avx512f"` / `"avx2_fma"` / `"scalar"`） |
+| `extra_metrics` | `BTreeMap<String, f64>` | 可选附加数值指标（默认空、缺省向后兼容），如 `residual_rel_err`、`ifft_max_rel_err`、`parseval_rel_err` |
 
 ---
 
