@@ -15,6 +15,27 @@ pub enum Subsystem {
 }
 
 impl Subsystem {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Memory => "memory",
+            Self::Gpu => "gpu",
+            Self::Storage => "storage",
+            Self::System => "system",
+        }
+    }
+
+    pub fn parse(input: &str) -> Option<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "cpu" => Some(Self::Cpu),
+            "memory" | "mem" | "ram" => Some(Self::Memory),
+            "gpu" => Some(Self::Gpu),
+            "storage" | "disk" | "ssd" => Some(Self::Storage),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
+
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Cpu => "CPU",
@@ -251,5 +272,38 @@ mod tests {
         let res: WorkloadResult = serde_json::from_str(legacy_json).expect("legacy v1 json");
         assert!(res.attributes.is_empty());
         assert!(res.extra_metrics.is_empty());
+    }
+
+    #[test]
+    fn subsystem_as_str_and_parse_cover_all_variants_aliases_and_invalid_inputs() {
+        let cases = [
+            ("cpu", Subsystem::Cpu),
+            ("  CPU  ", Subsystem::Cpu),
+            ("memory", Subsystem::Memory),
+            ("mem", Subsystem::Memory),
+            ("RAM", Subsystem::Memory),
+            ("gpu", Subsystem::Gpu),
+            ("storage", Subsystem::Storage),
+            ("disk", Subsystem::Storage),
+            ("SSD", Subsystem::Storage),
+            ("system", Subsystem::System),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(Subsystem::parse(raw), Some(expected), "input={raw}");
+        }
+
+        for variant in [
+            Subsystem::Cpu,
+            Subsystem::Memory,
+            Subsystem::Gpu,
+            Subsystem::Storage,
+            Subsystem::System,
+        ] {
+            assert_eq!(Subsystem::parse(variant.as_str()), Some(variant));
+        }
+
+        for invalid in ["", "  ", "nvme", "network", "all", "cpu,storage"] {
+            assert_eq!(Subsystem::parse(invalid), None, "invalid={invalid}");
+        }
     }
 }

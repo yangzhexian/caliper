@@ -1,10 +1,12 @@
 use caliper_core::{
-    BatchStore, ScenarioId, VerificationStatus, WorkloadResult, builtin_scenarios, compare_batches,
-    default_data_dir,
+    BatchStore, ScenarioId, Subsystem, VerificationStatus, WorkloadResult, builtin_scenarios,
+    compare_batches, default_data_dir, find_scenario,
 };
 use caliper_telemetry::collect_hardware_fingerprint;
 use caliper_view_logic::render_comparison_text;
-use caliper_workloads::{RunConfig, find_workload, run_scenario, run_workloads};
+use caliper_workloads::{
+    RunConfig, active_workloads_for_subsystems, find_workload, run_scenario, run_workloads,
+};
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -41,12 +43,15 @@ fn print_usage() {
          USAGE:\n\
          \x20 caliper-cli scenarios\n\
          \x20 caliper-cli inspect\n\
-         \x20 caliper-cli run [--scenario <id> | --workload <id1,id2>] --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--threads N] [--soak-secs N] [--quick] [--data-dir <dir>]\n\
+         \x20 caliper-cli run [--scenario <id> | --workload <id1,id2>] [--subsystem <list>] [--storage-dir <dir>] --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--threads N] [--soak-secs N] [--quick] [--data-dir <dir>]\n\
          \x20 caliper-cli list [--data-dir <dir>]\n\
          \x20 caliper-cli compare [--baseline <id>] [--all | <id1> <id2> ...] [--data-dir <dir>]\n\
          \n\
          SCENARIOS:\n\
-         \x20 gaming | video_rendering | scientific_computing | deep_learning | overclock_tuning",
+         \x20 gaming | video_rendering | scientific_computing | deep_learning | overclock_tuning\n\
+         \n\
+         SUBSYSTEMS:\n\
+         \x20 cpu | memory (mem, ram) | gpu | storage (disk, ssd) | system",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -104,8 +109,10 @@ fn cmd_inspect() -> Result<(), String> {
 }
 
 struct RunOptions {
-    scenario: ScenarioId,
+    scenario: Option<ScenarioId>,
     workloads: Vec<String>,
+    subsystems: Vec<Subsystem>,
+    storage_dir: Option<PathBuf>,
     label: String,
     tags: Vec<String>,
     notes: String,
@@ -116,10 +123,35 @@ struct RunOptions {
     data_dir: Option<PathBuf>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RunTarget {
+    Scenario(ScenarioId),
+    Workloads(Vec<String>),
+}
+
+fn parse_subsystem_list(raw: &str, out: &mut Vec<Subsystem>) -> Result<(), String> {
+    let mut parsed_any = false;
+    for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let sub = Subsystem::parse(tok).ok_or_else(|| {
+            format!("unknown subsystem '{tok}' (expected cpu, memory, gpu, storage, system)")
+        })?;
+        if !out.contains(&sub) {
+            out.push(sub);
+        }
+        parsed_any = true;
+    }
+    if !parsed_any {
+        return Err("empty value for --subsystem".into());
+    }
+    Ok(())
+}
+
 fn parse_run_options(args: &[String]) -> Result<RunOptions, String> {
     let mut opts = RunOptions {
-        scenario: ScenarioId::OverclockTuning,
+        scenario: None,
         workloads: Vec::new(),
+        subsystems: Vec::new(),
+        storage_dir: None,
         label: "Unnamed Batch".to_string(),
         tags: Vec::new(),
         notes: String::new(),
@@ -136,8 +168,9 @@ fn parse_run_options(args: &[String]) -> Result<RunOptions, String> {
             "--scenario" | "-s" => {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value for --scenario")?;
-                opts.scenario =
-                    ScenarioId::parse(raw).ok_or_else(|| format!("unknown scenario '{raw}'"))?;
+                opts.scenario = Some(
+                    ScenarioId::parse(raw).ok_or_else(|| format!("unknown scenario '{raw}'"))?,
+                );
             }
             "--workload" | "-w" => {
                 i += 1;
@@ -148,6 +181,19 @@ fn parse_run_options(args: &[String]) -> Result<RunOptions, String> {
                     }
                     opts.workloads.push(id.to_string());
                 }
+            }
+            "--subsystem" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --subsystem")?;
+                parse_subsystem_list(raw, &mut opts.subsystems)?;
+            }
+            "--storage-dir" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --storage-dir")?;
+                if raw.trim().is_empty() {
+                    return Err("empty value for --storage-dir".into());
+                }
+                opts.storage_dir = Some(PathBuf::from(raw));
             }
             "--label" | "-l" => {
                 i += 1;
@@ -210,8 +256,95 @@ fn parse_run_options(args: &[String]) -> Result<RunOptions, String> {
     Ok(opts)
 }
 
+fn resolve_run_target(opts: &RunOptions) -> Result<RunTarget, String> {
+    if !opts.workloads.is_empty() {
+        if opts.subsystems.is_empty() {
+            return Ok(RunTarget::Workloads(opts.workloads.clone()));
+        }
+        let filtered: Vec<String> = opts
+            .workloads
+            .iter()
+            .filter(|id| {
+                find_workload(id)
+                    .map(|w| opts.subsystems.contains(&w.subsystem()))
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        if filtered.is_empty() {
+            return Err(format!(
+                "no requested workloads match subsystems [{}]",
+                format_subsystems(&opts.subsystems)
+            ));
+        }
+        return Ok(RunTarget::Workloads(filtered));
+    }
+
+    if let Some(scenario_id) = opts.scenario {
+        if opts.subsystems.is_empty() {
+            return Ok(RunTarget::Scenario(scenario_id));
+        }
+        let profile = find_scenario(scenario_id)
+            .ok_or_else(|| format!("unknown scenario '{}'", scenario_id.as_str()))?;
+        let filtered: Vec<String> = profile
+            .workloads
+            .iter()
+            .filter(|w| {
+                find_workload(&w.workload_id)
+                    .map(|wl| opts.subsystems.contains(&wl.subsystem()))
+                    .unwrap_or(false)
+            })
+            .map(|w| w.workload_id.clone())
+            .collect();
+        if filtered.is_empty() {
+            return Err(format!(
+                "scenario '{}' has no workloads matching subsystems [{}]",
+                scenario_id.as_str(),
+                format_subsystems(&opts.subsystems)
+            ));
+        }
+        return Ok(RunTarget::Workloads(filtered));
+    }
+
+    if !opts.subsystems.is_empty() {
+        let ids = active_workloads_for_subsystems(&opts.subsystems);
+        if ids.is_empty() {
+            return Err(format!(
+                "no active builtin workloads available for subsystems [{}]",
+                format_subsystems(&opts.subsystems)
+            ));
+        }
+        return Ok(RunTarget::Workloads(ids));
+    }
+
+    Ok(RunTarget::Scenario(ScenarioId::OverclockTuning))
+}
+
+fn format_subsystems(subsystems: &[Subsystem]) -> String {
+    subsystems
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn prepare_storage_dir(dir: &PathBuf) -> Result<(), String> {
+    if dir.exists() && !dir.is_dir() {
+        return Err(format!(
+            "--storage-dir '{}' exists and is not a directory",
+            dir.display()
+        ));
+    }
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to prepare --storage-dir '{}': {e}", dir.display()))
+}
+
 fn cmd_run(args: &[String]) -> Result<(), String> {
     let opts = parse_run_options(args)?;
+    let target = resolve_run_target(&opts)?;
+    if let Some(ref storage_dir) = opts.storage_dir {
+        prepare_storage_dir(storage_dir)?;
+    }
 
     println!("Collecting hardware fingerprint...");
     let hardware = collect_hardware_fingerprint();
@@ -225,46 +358,50 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         cooldown_ms: if opts.quick { 0 } else { 500 },
         threads_override: opts.threads,
         soak_duration_secs: opts.soak_secs,
+        storage_dir: opts.storage_dir,
     };
 
-    let batch = if opts.workloads.is_empty() {
-        println!(
-            "Running scenario '{}' (label='{}', iterations={}, quick={})...",
-            opts.scenario.as_str(),
-            opts.label,
-            cfg.iterations,
-            cfg.quick
-        );
-        run_scenario(
-            opts.scenario,
-            opts.label,
-            opts.tags,
-            opts.notes,
-            hardware,
-            &cfg,
-            |wid, step, total| {
-                println!("  [{step}/{total}] Executing {wid}...");
-            },
-        )
-    } else {
-        println!(
-            "Running workloads [{}] (label='{}', iterations={}, quick={})...",
-            opts.workloads.join(", "),
-            opts.label,
-            cfg.iterations,
-            cfg.quick
-        );
-        run_workloads(
-            &opts.workloads,
-            opts.label,
-            opts.tags,
-            opts.notes,
-            hardware,
-            &cfg,
-            |wid, step, total| {
-                println!("  [{step}/{total}] Executing {wid}...");
-            },
-        )
+    let batch = match target {
+        RunTarget::Scenario(scenario_id) => {
+            println!(
+                "Running scenario '{}' (label='{}', iterations={}, quick={})...",
+                scenario_id.as_str(),
+                opts.label,
+                cfg.iterations,
+                cfg.quick
+            );
+            run_scenario(
+                scenario_id,
+                opts.label,
+                opts.tags,
+                opts.notes,
+                hardware,
+                &cfg,
+                |wid, step, total| {
+                    println!("  [{step}/{total}] Executing {wid}...");
+                },
+            )
+        }
+        RunTarget::Workloads(workloads) => {
+            println!(
+                "Running workloads [{}] (label='{}', iterations={}, quick={})...",
+                workloads.join(", "),
+                opts.label,
+                cfg.iterations,
+                cfg.quick
+            );
+            run_workloads(
+                &workloads,
+                opts.label,
+                opts.tags,
+                opts.notes,
+                hardware,
+                &cfg,
+                |wid, step, total| {
+                    println!("  [{step}/{total}] Executing {wid}...");
+                },
+            )
+        }
     };
 
     let store = BatchStore::open(opts.data_dir.unwrap_or_else(default_data_dir))
@@ -290,11 +427,13 @@ fn print_workload_result_line(res: &WorkloadResult) {
         VerificationStatus::Failed { .. } => "FAIL",
         VerificationStatus::NotApplicable => "N/A",
     };
-    let isa_part = res
-        .attributes
-        .get("simd_isa")
-        .map(|isa| format!(", isa={isa}"))
-        .unwrap_or_default();
+    let mut attr_parts = String::new();
+    if let Some(isa) = res.attributes.get("simd_isa") {
+        attr_parts.push_str(&format!(", isa={isa}"));
+    }
+    if let Some(io_mode) = res.attributes.get("io_mode") {
+        attr_parts.push_str(&format!(", io={io_mode}"));
+    }
     let metrics_part = if res.extra_metrics.is_empty() {
         String::new()
     } else {
@@ -313,7 +452,7 @@ fn print_workload_result_line(res: &WorkloadResult) {
         res.normalized_score,
         res.summary.cv_percent,
         res.duration_ms,
-        isa_part,
+        attr_parts,
     );
     if let Some(series_line) = format_series_summary(res) {
         println!("      {series_line}");
@@ -337,11 +476,12 @@ fn format_series_summary(res: &WorkloadResult) -> Option<String> {
         .iter()
         .map(|p| format!("{}: {:.2}", p.x_label, p.y_value))
         .collect();
-    Some(format!(
-        "Series ({}): {}",
-        res.unit.symbol(),
-        items.join(" | ")
-    ))
+    let unit = res
+        .attributes
+        .get("series_unit")
+        .map(String::as_str)
+        .unwrap_or_else(|| res.unit.symbol());
+    Some(format!("Series ({unit}): {}", items.join(" | ")))
 }
 
 fn cmd_list(args: &[String]) -> Result<(), String> {
@@ -497,5 +637,68 @@ mod tests {
             "residual_rel_err=1.25e-13"
         );
         assert_eq!(format_extra_metric("mp_ratio", 14.376), "mp_ratio=14.38");
+    }
+
+    #[test]
+    fn parses_subsystem_and_storage_dir_and_resolves_targets() {
+        let args: Vec<String> = vec![
+            "--subsystem".into(),
+            "storage,cpu,ssd".into(),
+            "--storage-dir".into(),
+            "C:\\temp\\caliper-test".into(),
+            "--label".into(),
+            "sub-test".into(),
+        ];
+        let opts = parse_run_options(&args).expect("valid subsystem options");
+        assert_eq!(opts.subsystems, vec![Subsystem::Storage, Subsystem::Cpu]);
+        assert_eq!(
+            opts.storage_dir,
+            Some(PathBuf::from("C:\\temp\\caliper-test"))
+        );
+
+        // Storage-only resolves all 5 active storage workloads.
+        let storage_opts = parse_run_options(&["--subsystem".into(), "storage".into()])
+            .expect("storage subsystem");
+        let target = resolve_run_target(&storage_opts).expect("resolve storage");
+        assert_eq!(
+            target,
+            RunTarget::Workloads(vec![
+                "storage.seq1m_q8t1.v1".into(),
+                "storage.seq1m_q1t1.v1".into(),
+                "storage.rnd4k_q32t16.v1".into(),
+                "storage.rnd4k_q1t1.v1".into(),
+                "storage.mixed_70r30w_4k.v1".into(),
+            ])
+        );
+
+        // Scenario + subsystem filters workloads inside that scenario.
+        let filtered_opts = parse_run_options(&[
+            "--scenario".into(),
+            "gaming".into(),
+            "--subsystem".into(),
+            "storage".into(),
+        ])
+        .expect("scenario + subsystem");
+        assert_eq!(
+            resolve_run_target(&filtered_opts).expect("filtered gaming"),
+            RunTarget::Workloads(vec!["storage.rnd4k_q1t1.v1".into()])
+        );
+
+        // Scenario with no matching subsystem returns clear error.
+        let empty_filtered = parse_run_options(&[
+            "--scenario".into(),
+            "scientific_computing".into(),
+            "--subsystem".into(),
+            "storage".into(),
+        ])
+        .expect("parse scientific + storage");
+        assert!(resolve_run_target(&empty_filtered).is_err());
+
+        // Invalid subsystem / missing or empty values rejected.
+        assert!(parse_run_options(&["--subsystem".into(), "invalid".into()]).is_err());
+        assert!(parse_run_options(&["--subsystem".into(), "".into()]).is_err());
+        assert!(parse_run_options(&["--subsystem".into()]).is_err());
+        assert!(parse_run_options(&["--storage-dir".into(), "   ".into()]).is_err());
+        assert!(parse_run_options(&["--storage-dir".into()]).is_err());
     }
 }

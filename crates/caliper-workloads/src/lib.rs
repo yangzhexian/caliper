@@ -6,6 +6,8 @@ pub mod cpu_scaling;
 pub mod memory;
 pub mod memory_ladder;
 pub mod simd;
+pub mod storage;
+pub mod storage_io;
 
 use caliper_core::{
     BenchmarkBatch, HardwareFingerprint, MetricUnit, SCHEMA_VERSION, ScenarioId, ScoreDirection,
@@ -14,6 +16,7 @@ use caliper_core::{
 };
 use std::collections::BTreeMap;
 use std::hint::black_box;
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
@@ -26,6 +29,7 @@ pub struct RunConfig {
     pub cooldown_ms: u64,
     pub threads_override: Option<usize>,
     pub soak_duration_secs: Option<u64>,
+    pub storage_dir: Option<PathBuf>,
 }
 
 impl Default for RunConfig {
@@ -36,7 +40,18 @@ impl Default for RunConfig {
             cooldown_ms: 300,
             threads_override: None,
             soak_duration_secs: None,
+            storage_dir: None,
         }
+    }
+}
+
+impl RunConfig {
+    /// Returns the target directory for storage Direct I/O temporary test files,
+    /// falling back to `<temp_dir>/caliper-storage-bench`.
+    pub fn resolved_storage_dir(&self) -> PathBuf {
+        self.storage_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("caliper-storage-bench"))
     }
 }
 
@@ -74,6 +89,10 @@ pub trait Workload: Send + Sync {
     fn direction(&self) -> ScoreDirection;
     /// Reference value corresponding to a normalized score of 1000.0.
     fn reference_value(&self) -> f64;
+    /// Returns `true` for legacy workloads retained only for historical batch compatibility.
+    fn is_legacy(&self) -> bool {
+        false
+    }
     /// Returns `true` for fixed-duration sustained workloads (e.g. thermal soak) that run
     /// one short warm-up plus a single full-duration pass rather than `1 + iterations` passes.
     fn is_sustained(&self) -> bool {
@@ -99,7 +118,22 @@ pub fn builtin_workloads() -> Vec<Box<dyn Workload>> {
         Box::new(memory::StreamTriadWorkload),
         Box::new(memory::PointerChaseLatencyWorkload),
         Box::new(memory_ladder::CacheLatencyLadderWorkload),
+        Box::new(storage::Seq1mQ8T1Workload),
+        Box::new(storage::Seq1mQ1T1Workload),
+        Box::new(storage::Rnd4kQ32T16Workload),
+        Box::new(storage::Rnd4kQ1T1Workload),
+        Box::new(storage::Mixed70r30w4kWorkload),
     ]
+}
+
+/// Returns IDs of all active built-in workloads matching `subsystems`,
+/// excluding legacy compatibility kernels and fixed-duration sustained soak workloads.
+pub fn active_workloads_for_subsystems(subsystems: &[Subsystem]) -> Vec<String> {
+    builtin_workloads()
+        .into_iter()
+        .filter(|w| !w.is_legacy() && !w.is_sustained() && subsystems.contains(&w.subsystem()))
+        .map(|w| w.id().to_string())
+        .collect()
 }
 
 pub fn find_workload(id: &str) -> Option<Box<dyn Workload>> {
@@ -365,8 +399,12 @@ fn run_workload_plan(
 
 fn collect_result_warnings(res: &WorkloadResult, warnings: &mut Vec<String>) {
     if matches!(res.verification, VerificationStatus::Failed { .. }) {
+        let hint = match res.subsystem {
+            Subsystem::Storage => "check storage integrity, drive health, or controller stability!",
+            _ => "check CPU CO undervolt or RAM stability!",
+        };
         warnings.push(format!(
-            "Verification failed on {} — check CPU CO undervolt or RAM stability!",
+            "Verification failed on {} — {hint}",
             res.workload_id
         ));
     }
@@ -538,7 +576,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_workloads_retains_legacy_and_registers_m1_kernels() {
+    fn builtin_workloads_retains_legacy_and_registers_m1_and_storage_kernels() {
         assert!(find_workload("cpu.fp64_gemm_mt.v1").is_some());
         assert!(find_workload("cpu.fp64_gemm_mt.v2").is_some());
         assert!(find_workload("cpu.fft_fp64_mt.v1").is_some());
@@ -547,7 +585,39 @@ mod tests {
         assert!(find_workload("cpu.thermal_soak.v1").is_some());
         assert!(find_workload("mem.pointer_chase_latency.v1").is_some());
         assert!(find_workload("mem.cache_latency_ladder.v1").is_some());
-        assert_eq!(builtin_workloads().len(), 10);
+        assert!(find_workload("storage.seq1m_q8t1.v1").is_some());
+        assert!(find_workload("storage.seq1m_q1t1.v1").is_some());
+        assert!(find_workload("storage.rnd4k_q32t16.v1").is_some());
+        assert!(find_workload("storage.rnd4k_q1t1.v1").is_some());
+        assert!(find_workload("storage.mixed_70r30w_4k.v1").is_some());
+        assert_eq!(builtin_workloads().len(), 15);
+
+        let storage_ids = active_workloads_for_subsystems(&[Subsystem::Storage]);
+        assert_eq!(
+            storage_ids,
+            vec![
+                "storage.seq1m_q8t1.v1",
+                "storage.seq1m_q1t1.v1",
+                "storage.rnd4k_q32t16.v1",
+                "storage.rnd4k_q1t1.v1",
+                "storage.mixed_70r30w_4k.v1",
+            ]
+        );
+
+        let cpu_mem_ids = active_workloads_for_subsystems(&[Subsystem::Cpu, Subsystem::Memory]);
+        assert!(!cpu_mem_ids.iter().any(|id| id == "cpu.fp64_gemm_mt.v1"));
+        assert!(
+            !cpu_mem_ids
+                .iter()
+                .any(|id| id == "mem.pointer_chase_latency.v1")
+        );
+        assert!(!cpu_mem_ids.iter().any(|id| id == "cpu.thermal_soak.v1"));
+        assert!(cpu_mem_ids.iter().any(|id| id == "cpu.fp64_gemm_mt.v2"));
+        assert!(
+            cpu_mem_ids
+                .iter()
+                .any(|id| id == "mem.cache_latency_ladder.v1")
+        );
     }
 
     #[test]

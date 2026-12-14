@@ -91,6 +91,10 @@ impl Workload for Fp64GemmMtWorkload {
         120.0
     }
 
+    fn is_legacy(&self) -> bool {
+        true
+    }
+
     fn run_iteration(&self, config: &RunConfig) -> IterationMeasurement {
         let threads = config.threads_override.unwrap_or_else(|| {
             thread::available_parallelism()

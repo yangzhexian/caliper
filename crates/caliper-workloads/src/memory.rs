@@ -148,6 +148,10 @@ impl Workload for PointerChaseLatencyWorkload {
         75.0
     }
 
+    fn is_legacy(&self) -> bool {
+        true
+    }
+
     fn run_iteration(&self, config: &RunConfig) -> IterationMeasurement {
         // 64 bytes per node (1 cache line). Quick = 32 MiB, Normal = 128 MiB (> 64 MiB L3).
         let bytes = if config.quick {
