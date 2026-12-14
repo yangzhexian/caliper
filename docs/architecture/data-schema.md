@@ -64,10 +64,54 @@ dev.caliper.bench/
 | `normalized_score` | `f64` | 相对参照基线（`reference_value`）换算出的无量纲分值（基线 = 1000.0） |
 | `duration_ms` | `u64` | 该单项总耗时（毫秒） |
 | `verification` | `VerificationStatus` | `Passed { checksum }` / `Failed { expected, actual }` / `NotApplicable` |
-| `telemetry` | `Option<TelemetrySummary>` | 该单项执行窗口内的 `avg/peak_cpu_temp_c`、`avg/peak_cpu_power_w`、`avg_cpu_clock_mhz`、`avg_effective_clock_mhz`、`avg_gpu_temp_c`、`avg_gpu_power_w` |
+| `started_at_utc` | `Option<String>` | 正式迭代窗口开始时的 RFC 3339 UTC 时间戳（位于 `run_warmup` 之后，供实时采样与 WP-303 外部日志时间窗对齐；缺省向后兼容） |
+| `ended_at_utc` | `Option<String>` | 正式迭代窗口结束时的 RFC 3339 UTC 时间戳（缺省向后兼容） |
+| `telemetry` | `Option<TelemetrySummary>` | 该单项执行窗口内的遥测聚合摘要（详见 2.4） |
 | `series_points` | `Vec<SeriesPoint>` | 可选内部曲线点（例如线程扩展曲线 `(threads, gflops)`、缓存延迟阶梯 `(working_set_kb, ns)`、热稳态时间窗吞吐曲线 `(window_end_secs, mb_per_s)`、存储延迟分位数曲线 `P50/P90/P95/P99/P99.9 (percentile, us)`、GPU 帧时间分位数曲线 `P50/P90/P95/P99/P99.9 (percentile, ms)`）；多轮迭代按 `(x_label, x_value)` 保序对齐并以 `SampleStats::primary()` 聚合 |
 | `attributes` | `BTreeMap<String, String>` | 可选结构化属性标签（默认空、缺省向后兼容），如 `simd_isa`（`"avx512f"` / `"avx2_fma"` / `"scalar"`）、`model_profile`（如 `"8b_q4_0"`）、存储引擎标签 `io_mode`（`"win32_direct_io"` / `"portable_file_io"`）、`storage_dir`、GPU 运行时标签 `gpu_adapter` / `gpu_backend`（`"dx12"` / `"vulkan"` 等）/ `gpu_device_type`（`"discrete_gpu"` / `"integrated_gpu"` / `"virtual_gpu"` / `"cpu"`）/ `gpu_timing`（`"timestamp_query"` / `"wall_clock"`）/ `gpu_fp16_mode`（`"native_f16"` / `"emulated_f16x2"`）/ `gpu_status`（无硬件 GPU 时为 `"unavailable"`）及可选 `series_unit`（如 `"us"` / `"ms"`） |
 | `extra_metrics` | `BTreeMap<String, f64>` | 可选附加数值指标（默认空、缺省向后兼容）：`*_err` 类（如 `residual_rel_err`、`ifft_max_rel_err`、`parseval_rel_err`）跨轮取最坏最大值；其余指标按各轮值经 `SampleStats::primary()` 聚合：<br>• 线程扩展（`cpu.thread_scaling.v1`）：`single_thread_gflops`、`max_thread_gflops`、`mp_ratio`、`linear_scaling_efficiency_pct`、`cross_ccd_8t_to_16t_pct`、`smt_16t_to_max_pct`<br>• 缓存延迟阶梯（`mem.cache_latency_ladder.v1`）：`l1_16kib_ns`、`l2_256kib_ns`、`l3_32mib_ns`、`dram_256mib_ns`、`dram_to_l1_ratio`<br>• 压缩+哈希混合（`cpu.compression_mix.v1`）：`compression_ratio`（原始字节 / 压缩后字节）、`threads`<br>• 固定时长热稳态浸泡（`cpu.thermal_soak.v1`）：`thermal_throttle_index_pct`（首尾窗口衰减率 `((first - last) / first) * 100`，`>= 5.0%` 自动触发 `BenchmarkBatch.warnings` 散热告警）、`first_window_mb_s`、`last_window_mb_s`、`min_window_mb_s`、`soak_duration_secs`、`compression_ratio`、`threads`<br>• 本地大模型 8B Q4_0 Decode GEMV（`llm.decode_q4_cpu.v1` / `llm.decode_q4_gpu.v1`，主指标 `tok/s`，附 `model_profile = "8b_q4_0"` 及 `simd_isa` 或 GPU 运行时属性）：`effective_bandwidth_gb_s`（真实量化权重读取带宽 GB/s）、`tpot_ms`（Time Per Output Token 毫秒，`1000 / tok_s`）、`model_weight_gb`（参照 8B Q4 体量 `4.52` GB）、`residual_rel_err`（相对标量精确参考的最大相对误差，CPU 门限 `< 1e-4`、GPU 门限 `< 1e-3`）<br>• GPU FP32 着色算力（`gpu.fp32_compute.v1`，主指标 `GFLOP/s`）：`tflops`、`residual_rel_err`<br>• GPU FP16 分块矩阵乘（`gpu.fp16_gemm.v1`，主指标 `GFLOP/s`）：`tflops`、`residual_rel_err`（附 `gpu_fp16_mode` 属性）<br>• GPU 显存带宽（`gpu.vram_bandwidth.v1`，主指标 Triad `GB/s`）：`copy_gb_s`、`triad_gb_s`、`buffer_mib`<br>• GPU PCIe 双向传输（`gpu.pcie_transfer.v1`，主指标双向平均 `GB/s`）：`h2d_gb_s`、`d2h_gb_s`、`transfer_mib`<br>• GPU 多帧渲染节奏（`gpu.frame_pacing_sim.v1`，主指标 `Avg FPS`）：`avg_fps`、`one_percent_low_fps`、`point_one_percent_low_fps`、`avg_frame_ms`、`p95_frame_ms`、`p99_frame_ms`（`series_points` 含 `P50/P90/P95/P99/P99.9` 帧时间 ms，`series_unit = "ms"`）<br>• 存储顺序 1 MiB（`storage.seq1m_q8t1.v1` / `storage.seq1m_q1t1.v1`，主指标 `read_mb_s`）：`read_mb_s`、`write_mb_s`、`read_iops`、`write_iops`、`p99_read_lat_us`、`p99_write_lat_us`<br>• 存储随机 4 KiB 高并发（`storage.rnd4k_q32t16.v1`，主指标 `read_iops`）：`read_iops`、`write_iops`、`read_mb_s`、`write_mb_s`、`p50_lat_us`、`p95_lat_us`、`p99_lat_us`<br>• 存储随机 4 KiB 低延迟（`storage.rnd4k_q1t1.v1`，主指标 `read_iops`）：`read_iops`、`write_iops`、`read_mb_s`、`write_mb_s`、`avg_lat_us`、`p50_lat_us`、`p95_lat_us`、`p99_lat_us`（`series_points` 含 `P50/P90/P95/P99/P99.9` 延迟 μs）<br>• 存储 70R/30W 混合 4 KiB（`storage.mixed_70r30w_4k.v1`，主指标 `total_iops`）：`total_iops`、`read_iops`、`write_iops`、`total_mb_s`、`p99_read_lat_us`、`p99_write_lat_us` |
+
+### 2.4 `TelemetrySummary`（单项遥测聚合摘要）
+
+所有新增字段均标记 `#[serde(default, skip_serializing_if = "Option::is_none")]`，确保 v1 历史 JSON 无损反序列化：
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `avg_cpu_temp_c` / `peak_cpu_temp_c` | `Option<f64>` | CPU 窗口平均 / 峰值温度（°C） |
+| `avg_cpu_power_w` / `peak_cpu_power_w` | `Option<f64>` | CPU 窗口平均 / 峰值功耗（W） |
+| `avg_cpu_clock_mhz` | `Option<f64>` | CPU 表显平均频率（MHz，Windows PDH `Processor Frequency × % Processor Performance / 100`） |
+| `avg_effective_clock_mhz` | `Option<f64>` | CPU 有效平均频率（MHz，供时钟拉伸比值判定与 WP-303 外部日志对齐） |
+| `avg_cpu_util_pct` | `Option<f64>` | CPU 窗口平均利用率（0–100%） |
+| `avg_mem_used_gib` | `Option<f64>` | 窗口平均物理内存已用量（GiB） |
+| `clock_stretch_ratio` | `Option<f64>` | 有效频率 / 表显频率比值（`avg_effective_clock_mhz / avg_cpu_clock_mhz`） |
+| `clock_stretching_detected` | `Option<bool>` | 高负载（利用率 ≥ 50% 或未知）下 `clock_stretch_ratio < 0.94` 时为 `true` 并自动追加批次警告 |
+| `avg_gpu_temp_c` / `peak_gpu_temp_c` | `Option<f64>` | GPU 窗口平均 / 峰值温度（°C，M3 WP-302/303 填充） |
+| `avg_gpu_power_w` / `peak_gpu_power_w` | `Option<f64>` | GPU 窗口平均 / 峰值功耗（W） |
+| `avg_gpu_clock_mhz` | `Option<f64>` | GPU 平均核心频率（MHz） |
+| `peak_gpu_mem_used_mib` | `Option<f64>` | GPU 峰值显存占用（MiB） |
+| `avg_gpu_fan_pct` | `Option<f64>` | GPU 平均风扇转速占比（%） |
+| `ccd_temp_delta_c` | `Option<f64>` | 双 CCD 温差（°C，由 WP-303 外部传感器日志填充） |
+| `sample_count` | `Option<u32>` | 参与聚合的遥测采样点数量 |
+| `source` | `Option<String>` | 遥测数据源标识（如 `"windows_pdh_cpu"`、`"nvml"`、`"argus_hist"`、`"hwinfo_csv"`） |
+
+### 2.5 `TelemetrySample`（`<batch_id>.tel.jsonl` 时序流单行格式）
+
+以 JSON Lines 原子落盘（先写 `.tel.jsonl.tmp` 再 rename），每行对应一个 500 ms 步长采样点：
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `timestamp_utc` | `String` | 采样时刻 RFC 3339 UTC 时间戳 |
+| `elapsed_ms` | `u64` | 距当前工作负载采样窗口启动的毫秒数 |
+| `workload_id` | `Option<String>` | 所属工作负载 ID（探针模式可为空） |
+| `cpu_util_pct` | `Option<f64>` | 系统总 CPU 利用率（0–100%） |
+| `cpu_clock_mhz` | `Option<f64>` | 系统平均 CPU 表显频率（MHz） |
+| `cpu_effective_clock_mhz` | `Option<f64>` | CPU 有效频率（MHz，若传感器支持） |
+| `cpu_temp_c` | `Option<f64>` | CPU 温度（°C，缺失时省略） |
+| `cpu_power_w` | `Option<f64>` | CPU 功耗（W，缺失时省略） |
+| `mem_used_gib` | `Option<f64>` | 实时已用物理内存（GiB） |
+| `gpu_temp_c` / `gpu_power_w` / `gpu_clock_mhz` / `gpu_mem_used_mib` / `gpu_fan_pct` | `Option<f64>` | GPU 实时传感字段（缺失时省略） |
+| `per_core_util_pct` | `Vec<f64>` | 按 `(processor_group, logical_index)` 排序的逐逻辑核利用率（空时省略） |
+| `per_core_clock_mhz` | `Vec<f64>` | 按 `(processor_group, logical_index)` 排序的逐逻辑核频率 MHz（空时省略） |
 
 ---
 
