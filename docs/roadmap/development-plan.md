@@ -44,7 +44,7 @@
 ---
 
 ### M2：存储 Direct I/O 与 GPU 计算引擎
-- [ ] **WP-201** `feat(workloads): add Windows unbuffered direct I/O storage engine`
+- [x] **WP-201** `feat(workloads): add Windows unbuffered direct I/O storage engine`
   - 使用 Windows `CreateFileW`（`FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH`）与扇区对齐缓冲，实现 `Seq1M Q8T1`、`Seq1M Q1T1`、`Rnd4K Q32T16`、`Rnd4K Q1T1`、70/30 混合读写；支持读取吞吐 MB/s、IOPS、P99 延迟（μs），并确保异常退出时自动清理临时测试文件。
 - [ ] **WP-202** `feat(workloads): add wgpu compute backend for GPU benchmarks`
   - 引入 `wgpu`（优先 DX12，回退 Vulkan）实现跨厂商（NVIDIA / AMD / Intel）GPU 原生计算基准：
