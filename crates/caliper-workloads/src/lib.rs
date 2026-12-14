@@ -3,6 +3,7 @@ pub mod cpu_fft;
 pub mod cpu_gemm;
 pub mod cpu_scaling;
 pub mod memory;
+pub mod memory_ladder;
 pub mod simd;
 
 use caliper_core::{
@@ -82,6 +83,7 @@ pub fn builtin_workloads() -> Vec<Box<dyn Workload>> {
         Box::new(cpu_scaling::CpuThreadScalingWorkload),
         Box::new(memory::StreamTriadWorkload),
         Box::new(memory::PointerChaseLatencyWorkload),
+        Box::new(memory_ladder::CacheLatencyLadderWorkload),
     ]
 }
 
@@ -482,14 +484,32 @@ mod tests {
         assert!(fft.attributes.contains_key("simd_isa"));
         assert!(fft.extra_metrics["ifft_max_rel_err"] < 1e-11);
         assert!(fft.extra_metrics["parseval_rel_err"] < 1e-11);
+
+        let ladder = batch
+            .results
+            .iter()
+            .find(|r| r.workload_id == "mem.cache_latency_ladder.v1")
+            .expect("cache latency ladder v1 present");
+        assert!(matches!(
+            ladder.verification,
+            VerificationStatus::Passed { .. }
+        ));
+        assert_eq!(ladder.series_points.len(), 8);
+        assert!(ladder.extra_metrics["l1_16kib_ns"] > 0.0);
+        assert!(ladder.extra_metrics["l2_256kib_ns"] > 0.0);
+        assert!(ladder.extra_metrics["l3_32mib_ns"] > 0.0);
+        assert!(ladder.extra_metrics["dram_256mib_ns"] > 0.0);
+        assert!(ladder.extra_metrics["dram_to_l1_ratio"] > 1.0);
     }
 
     #[test]
-    fn builtin_workloads_retains_v1_and_registers_v2_fft_and_scaling() {
+    fn builtin_workloads_retains_legacy_and_registers_m1_kernels() {
         assert!(find_workload("cpu.fp64_gemm_mt.v1").is_some());
         assert!(find_workload("cpu.fp64_gemm_mt.v2").is_some());
         assert!(find_workload("cpu.fft_fp64_mt.v1").is_some());
         assert!(find_workload("cpu.thread_scaling.v1").is_some());
+        assert!(find_workload("mem.pointer_chase_latency.v1").is_some());
+        assert!(find_workload("mem.cache_latency_ladder.v1").is_some());
     }
 
     #[test]

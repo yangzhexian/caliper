@@ -610,4 +610,91 @@ mod tests {
         assert!((chart.y_max - 1540.0).abs() < 1e-9);
         assert_eq!(chart.series[0].extra_metrics.get("mp_ratio"), Some(&14.0));
     }
+
+    #[test]
+    fn builds_multi_batch_cache_latency_ladder_line_chart() {
+        let mut batches = sample_tuning_batches();
+        assert!(build_series_line_chart(&batches, "mem.cache_latency_ladder.v1").is_none());
+
+        let mk_ladder = |latencies: [f64; 8]| -> WorkloadResult {
+            let specs = [
+                ("16 KiB", 16.0),
+                ("64 KiB", 64.0),
+                ("256 KiB", 256.0),
+                ("1 MiB", 1_024.0),
+                ("8 MiB", 8_192.0),
+                ("32 MiB", 32_768.0),
+                ("128 MiB", 131_072.0),
+                ("256 MiB", 262_144.0),
+            ];
+            let points: Vec<SeriesPoint> = specs
+                .iter()
+                .zip(latencies.iter())
+                .map(|(&(lbl, kib), &ns)| SeriesPoint {
+                    x_label: lbl.into(),
+                    x_value: kib,
+                    y_value: ns,
+                })
+                .collect();
+            let dram = latencies[7];
+            let mut extra = BTreeMap::new();
+            extra.insert("l1_16kib_ns".into(), latencies[0]);
+            extra.insert("l2_256kib_ns".into(), latencies[2]);
+            extra.insert("l3_32mib_ns".into(), latencies[5]);
+            extra.insert("dram_256mib_ns".into(), dram);
+            extra.insert("dram_to_l1_ratio".into(), dram / latencies[0]);
+
+            WorkloadResult {
+                workload_id: "mem.cache_latency_ladder.v1".into(),
+                display_name: "Cache & Memory Latency Ladder (16K-256M)".into(),
+                subsystem: Subsystem::Memory,
+                unit: MetricUnit::Nanoseconds,
+                direction: ScoreDirection::LowerIsBetter,
+                samples: vec![dram],
+                summary: compute_sample_stats(&[dram]),
+                normalized_score: normalized_score(dram, 75.0, ScoreDirection::LowerIsBetter),
+                duration_ms: 2100,
+                verification: VerificationStatus::Passed {
+                    checksum: "tiers=8, closed=8/8, hash=0123456789abcdef".into(),
+                },
+                telemetry: None,
+                series_points: points,
+                attributes: BTreeMap::new(),
+                extra_metrics: extra,
+            }
+        };
+
+        // Attach to Stock 4800 (batch 0) and EXPO 6000 + CO -15 (batch 2).
+        batches[0]
+            .results
+            .push(mk_ladder([0.85, 2.85, 2.95, 3.20, 10.6, 16.2, 80.5, 81.8]));
+        batches[2]
+            .results
+            .push(mk_ladder([0.80, 2.75, 2.82, 3.05, 10.2, 15.1, 64.9, 65.8]));
+
+        let chart = build_series_line_chart(&batches, "mem.cache_latency_ladder.v1")
+            .expect("latency ladder chart present");
+        assert_eq!(chart.workload_id, "mem.cache_latency_ladder.v1");
+        assert_eq!(chart.subsystem, Subsystem::Memory);
+        assert_eq!(chart.unit_symbol, "ns");
+        assert_eq!(chart.direction, ScoreDirection::LowerIsBetter);
+        assert_eq!(
+            chart.x_labels,
+            vec![
+                "16 KiB", "64 KiB", "256 KiB", "1 MiB", "8 MiB", "32 MiB", "128 MiB", "256 MiB"
+            ]
+        );
+        assert!((chart.x_min - 16.0).abs() < 1e-9);
+        assert!((chart.x_max - 262_144.0).abs() < 1e-9);
+        assert!((chart.y_min - 0.80).abs() < 1e-9);
+        assert!((chart.y_max - 81.8).abs() < 1e-9);
+        assert_eq!(chart.series.len(), 2);
+        assert_eq!(chart.series[0].batch_id, "sample-01");
+        assert_eq!(chart.series[0].color_hex, BATCH_PALETTE_HEX[0]);
+        assert_eq!(chart.series[1].batch_id, "sample-03");
+        assert_eq!(chart.series[1].color_hex, BATCH_PALETTE_HEX[2]);
+        assert!((chart.series[0].extra_metrics["dram_256mib_ns"] - 81.8).abs() < 1e-9);
+        assert!((chart.series[1].extra_metrics["dram_256mib_ns"] - 65.8).abs() < 1e-9);
+        assert!(chart.series[1].extra_metrics["dram_to_l1_ratio"] > 80.0);
+    }
 }
