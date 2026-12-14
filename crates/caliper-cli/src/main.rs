@@ -43,7 +43,7 @@ fn print_usage() {
          USAGE:\n\
          \x20 caliper-cli scenarios\n\
          \x20 caliper-cli inspect\n\
-         \x20 caliper-cli run [--scenario <id> | --workload <id1,id2>] [--subsystem <list>] [--storage-dir <dir>] --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--threads N] [--soak-secs N] [--quick] [--data-dir <dir>]\n\
+         \x20 caliper-cli run [--scenario <id> | --workload <id1,id2>] [--subsystem <list>] [--storage-dir <dir>] [--gpu <name>] --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--threads N] [--soak-secs N] [--quick] [--data-dir <dir>]\n\
          \x20 caliper-cli list [--data-dir <dir>]\n\
          \x20 caliper-cli compare [--baseline <id>] [--all | <id1> <id2> ...] [--data-dir <dir>]\n\
          \n\
@@ -113,6 +113,7 @@ struct RunOptions {
     workloads: Vec<String>,
     subsystems: Vec<Subsystem>,
     storage_dir: Option<PathBuf>,
+    gpu: Option<String>,
     label: String,
     tags: Vec<String>,
     notes: String,
@@ -152,6 +153,7 @@ fn parse_run_options(args: &[String]) -> Result<RunOptions, String> {
         workloads: Vec::new(),
         subsystems: Vec::new(),
         storage_dir: None,
+        gpu: None,
         label: "Unnamed Batch".to_string(),
         tags: Vec::new(),
         notes: String::new(),
@@ -194,6 +196,14 @@ fn parse_run_options(args: &[String]) -> Result<RunOptions, String> {
                     return Err("empty value for --storage-dir".into());
                 }
                 opts.storage_dir = Some(PathBuf::from(raw));
+            }
+            "--gpu" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --gpu")?;
+                if raw.trim().is_empty() {
+                    return Err("empty value for --gpu".into());
+                }
+                opts.gpu = Some(raw.trim().to_string());
             }
             "--label" | "-l" => {
                 i += 1;
@@ -359,6 +369,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         threads_override: opts.threads,
         soak_duration_secs: opts.soak_secs,
         storage_dir: opts.storage_dir,
+        gpu_adapter_filter: opts.gpu,
     };
 
     let batch = match target {
@@ -433,6 +444,12 @@ fn print_workload_result_line(res: &WorkloadResult) {
     }
     if let Some(io_mode) = res.attributes.get("io_mode") {
         attr_parts.push_str(&format!(", io={io_mode}"));
+    }
+    if let Some(gpu_adapter) = res.attributes.get("gpu_adapter") {
+        attr_parts.push_str(&format!(", gpu={gpu_adapter}"));
+    }
+    if let Some(gpu_backend) = res.attributes.get("gpu_backend") {
+        attr_parts.push_str(&format!(", backend={gpu_backend}"));
     }
     let metrics_part = if res.extra_metrics.is_empty() {
         String::new()
@@ -700,5 +717,36 @@ mod tests {
         assert!(parse_run_options(&["--subsystem".into()]).is_err());
         assert!(parse_run_options(&["--storage-dir".into(), "   ".into()]).is_err());
         assert!(parse_run_options(&["--storage-dir".into()]).is_err());
+    }
+
+    #[test]
+    fn parses_gpu_filter_option_and_resolves_gpu_subsystem() {
+        let args: Vec<String> = vec![
+            "--subsystem".into(),
+            "gpu".into(),
+            "--gpu".into(),
+            " RTX 5070 ".into(),
+            "--label".into(),
+            "gpu-test".into(),
+        ];
+        let opts = parse_run_options(&args).expect("valid gpu options");
+        assert_eq!(opts.subsystems, vec![Subsystem::Gpu]);
+        assert_eq!(opts.gpu.as_deref(), Some("RTX 5070"));
+
+        let target = resolve_run_target(&opts).expect("resolve gpu subsystem");
+        assert_eq!(
+            target,
+            RunTarget::Workloads(vec![
+                "gpu.fp32_compute.v1".into(),
+                "gpu.fp16_gemm.v1".into(),
+                "gpu.vram_bandwidth.v1".into(),
+                "gpu.pcie_transfer.v1".into(),
+                "gpu.frame_pacing_sim.v1".into(),
+            ])
+        );
+
+        assert!(parse_run_options(&["--gpu".into(), "".into()]).is_err());
+        assert!(parse_run_options(&["--gpu".into(), "   ".into()]).is_err());
+        assert!(parse_run_options(&["--gpu".into()]).is_err());
     }
 }

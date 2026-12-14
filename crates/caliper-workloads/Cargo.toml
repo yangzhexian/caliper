@@ -10,6 +10,9 @@ authors.workspace = true
 [dependencies]
 caliper-core.workspace = true
 time.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

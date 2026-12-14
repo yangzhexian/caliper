@@ -907,8 +907,11 @@ dependencies = [
 name = "caliper-workloads"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "caliper-core",
+ "pollster 1.0.3",
  "time",
+ "wgpu 31.0.1",
  "windows-sys 0.61.2",
 ]
 

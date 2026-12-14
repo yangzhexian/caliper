@@ -3,6 +3,9 @@ pub mod cpu;
 pub mod cpu_fft;
 pub mod cpu_gemm;
 pub mod cpu_scaling;
+pub mod gpu;
+pub mod gpu_context;
+pub mod gpu_shaders;
 pub mod memory;
 pub mod memory_ladder;
 pub mod simd;
@@ -30,6 +33,7 @@ pub struct RunConfig {
     pub threads_override: Option<usize>,
     pub soak_duration_secs: Option<u64>,
     pub storage_dir: Option<PathBuf>,
+    pub gpu_adapter_filter: Option<String>,
 }
 
 impl Default for RunConfig {
@@ -41,6 +45,7 @@ impl Default for RunConfig {
             threads_override: None,
             soak_duration_secs: None,
             storage_dir: None,
+            gpu_adapter_filter: None,
         }
     }
 }
@@ -118,6 +123,11 @@ pub fn builtin_workloads() -> Vec<Box<dyn Workload>> {
         Box::new(memory::StreamTriadWorkload),
         Box::new(memory::PointerChaseLatencyWorkload),
         Box::new(memory_ladder::CacheLatencyLadderWorkload),
+        Box::new(gpu::GpuFp32ComputeWorkload),
+        Box::new(gpu::GpuFp16GemmWorkload),
+        Box::new(gpu::GpuVramBandwidthWorkload),
+        Box::new(gpu::GpuPcieTransferWorkload),
+        Box::new(gpu::GpuFramePacingSimWorkload),
         Box::new(storage::Seq1mQ8T1Workload),
         Box::new(storage::Seq1mQ1T1Workload),
         Box::new(storage::Rnd4kQ32T16Workload),
@@ -398,9 +408,21 @@ fn run_workload_plan(
 }
 
 fn collect_result_warnings(res: &WorkloadResult, warnings: &mut Vec<String>) {
+    if res.attributes.get("gpu_status").map(String::as_str) == Some("unavailable") {
+        let reason = res
+            .attributes
+            .get("gpu_error")
+            .map(String::as_str)
+            .unwrap_or("no compatible GPU adapter found");
+        warnings.push(format!(
+            "GPU unavailable for {} — {reason}; skipped GPU execution.",
+            res.workload_id
+        ));
+    }
     if matches!(res.verification, VerificationStatus::Failed { .. }) {
         let hint = match res.subsystem {
             Subsystem::Storage => "check storage integrity, drive health, or controller stability!",
+            Subsystem::Gpu => "check GPU core/VRAM overclock, power limit, or driver stability!",
             _ => "check CPU CO undervolt or RAM stability!",
         };
         warnings.push(format!(
@@ -531,13 +553,30 @@ mod tests {
             &cfg,
             |_, _, _| {},
         );
-        assert_eq!(batch.results.len(), 5);
+        assert_eq!(batch.results.len(), 7);
         assert!(batch.composite_score.unwrap_or(0.0) > 0.0);
         for res in &batch.results {
-            assert!(!matches!(
-                res.verification,
-                VerificationStatus::Failed { .. }
-            ));
+            if res.subsystem == Subsystem::Gpu
+                && res.attributes.get("gpu_status").map(String::as_str) == Some("unavailable")
+            {
+                assert!(matches!(
+                    res.verification,
+                    VerificationStatus::NotApplicable
+                ));
+                continue;
+            }
+            assert!(
+                !matches!(res.verification, VerificationStatus::Failed { .. }),
+                "workload {} failed verification: {:?}",
+                res.workload_id,
+                res.verification
+            );
+            if res.subsystem == Subsystem::Gpu {
+                assert!(matches!(
+                    res.verification,
+                    VerificationStatus::Passed { .. }
+                ));
+            }
             assert!(res.summary.primary() > 0.0);
         }
 
@@ -585,12 +624,29 @@ mod tests {
         assert!(find_workload("cpu.thermal_soak.v1").is_some());
         assert!(find_workload("mem.pointer_chase_latency.v1").is_some());
         assert!(find_workload("mem.cache_latency_ladder.v1").is_some());
+        assert!(find_workload("gpu.fp32_compute.v1").is_some());
+        assert!(find_workload("gpu.fp16_gemm.v1").is_some());
+        assert!(find_workload("gpu.vram_bandwidth.v1").is_some());
+        assert!(find_workload("gpu.pcie_transfer.v1").is_some());
+        assert!(find_workload("gpu.frame_pacing_sim.v1").is_some());
         assert!(find_workload("storage.seq1m_q8t1.v1").is_some());
         assert!(find_workload("storage.seq1m_q1t1.v1").is_some());
         assert!(find_workload("storage.rnd4k_q32t16.v1").is_some());
         assert!(find_workload("storage.rnd4k_q1t1.v1").is_some());
         assert!(find_workload("storage.mixed_70r30w_4k.v1").is_some());
-        assert_eq!(builtin_workloads().len(), 15);
+        assert_eq!(builtin_workloads().len(), 20);
+
+        let gpu_ids = active_workloads_for_subsystems(&[Subsystem::Gpu]);
+        assert_eq!(
+            gpu_ids,
+            vec![
+                "gpu.fp32_compute.v1",
+                "gpu.fp16_gemm.v1",
+                "gpu.vram_bandwidth.v1",
+                "gpu.pcie_transfer.v1",
+                "gpu.frame_pacing_sim.v1",
+            ]
+        );
 
         let storage_ids = active_workloads_for_subsystems(&[Subsystem::Storage]);
         assert_eq!(
@@ -859,6 +915,74 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("Thermal throttling detected")),
             "unexpected thermal warning for TTI=2.5%: {warnings2:?}"
+        );
+    }
+
+    #[test]
+    fn gpu_unavailable_and_failed_verification_emit_expected_warnings() {
+        struct UnavailableGpuMock;
+        impl Workload for UnavailableGpuMock {
+            fn id(&self) -> &'static str {
+                "gpu.unavailable_mock.v1"
+            }
+            fn display_name(&self) -> &'static str {
+                "Unavailable GPU Mock"
+            }
+            fn subsystem(&self) -> Subsystem {
+                Subsystem::Gpu
+            }
+            fn unit(&self) -> MetricUnit {
+                MetricUnit::Gflops
+            }
+            fn direction(&self) -> ScoreDirection {
+                ScoreDirection::HigherIsBetter
+            }
+            fn reference_value(&self) -> f64 {
+                1000.0
+            }
+            fn run_iteration(&self, _config: &RunConfig) -> IterationMeasurement {
+                gpu_context::unavailable_gpu_measurement("headless test environment")
+            }
+        }
+
+        let cfg = RunConfig {
+            iterations: 1,
+            quick: true,
+            cooldown_ms: 0,
+            ..RunConfig::default()
+        };
+        let res = execute_workload(&UnavailableGpuMock, &cfg);
+        assert!(matches!(
+            res.verification,
+            VerificationStatus::NotApplicable
+        ));
+        assert_eq!(
+            res.attributes.get("gpu_status").map(String::as_str),
+            Some("unavailable")
+        );
+
+        let mut warnings = Vec::new();
+        collect_result_warnings(&res, &mut warnings);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("GPU unavailable") && w.contains("headless test environment")),
+            "expected unavailable GPU warning, got {warnings:?}"
+        );
+
+        let mut failed_res = res;
+        failed_res.attributes.clear();
+        failed_res.verification = VerificationStatus::Failed {
+            expected: "rel_err<1e-5".into(),
+            actual: "rel_err=1e-2".into(),
+        };
+        let mut fail_warnings = Vec::new();
+        collect_result_warnings(&failed_res, &mut fail_warnings);
+        assert!(
+            fail_warnings
+                .iter()
+                .any(|w| w.contains("GPU core/VRAM overclock")),
+            "expected GPU verification failure hint, got {fail_warnings:?}"
         );
     }
 }
