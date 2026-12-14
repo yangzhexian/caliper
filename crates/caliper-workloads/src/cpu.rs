@@ -1,5 +1,6 @@
 use crate::{IterationMeasurement, RunConfig, Workload};
 use caliper_core::{MetricUnit, ScoreDirection, Subsystem};
+use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::thread;
 use std::time::Instant;
@@ -61,6 +62,8 @@ impl Workload for ScalarBoostWorkload {
             checksum: Some(format!("{final_hash:016x}")),
             verification_ok: true,
             expected_checksum: None,
+            attributes: BTreeMap::new(),
+            extra_metrics: BTreeMap::new(),
         }
     }
 }
@@ -163,6 +166,8 @@ impl Workload for Fp64GemmMtWorkload {
             checksum: Some(format!("sum={last_sum:.4} (rel_err={rel_err:.2e})")),
             verification_ok,
             expected_checksum: Some(format!("sum={expected_sum:.4}")),
+            attributes: BTreeMap::new(),
+            extra_metrics: BTreeMap::new(),
         }
     }
 }

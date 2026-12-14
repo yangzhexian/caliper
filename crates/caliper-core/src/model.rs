@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Current persisted schema version. Additive changes must keep compatibility with v1.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -185,6 +186,10 @@ pub struct WorkloadResult {
     pub telemetry: Option<TelemetrySummary>,
     #[serde(default)]
     pub series_points: Vec<SeriesPoint>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attributes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_metrics: BTreeMap<String, f64>,
 }
 
 impl WorkloadResult {
@@ -222,4 +227,29 @@ pub struct BenchmarkBatch {
     pub composite_score: Option<f64>,
     #[serde(default)]
     pub warnings: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_legacy_v1_workload_result_without_attributes_or_extra_metrics() {
+        let legacy_json = r#"{
+            "workload_id": "cpu.fp64_gemm_mt.v1",
+            "display_name": "CPU Multi-Core FP64 GEMM (Verified)",
+            "subsystem": "cpu",
+            "unit": "gflops",
+            "direction": "higher_is_better",
+            "samples": [120.0],
+            "summary": { "count": 1, "mean": 120.0, "median": 120.0, "trimmed_mean": 120.0, "min": 120.0, "max": 120.0, "std_dev": 0.0, "cv_percent": 0.0, "p95": 120.0 },
+            "normalized_score": 1000.0,
+            "duration_ms": 500,
+            "verification": { "status": "passed", "checksum": "ok" }
+        }"#;
+
+        let res: WorkloadResult = serde_json::from_str(legacy_json).expect("legacy v1 json");
+        assert!(res.attributes.is_empty());
+        assert!(res.extra_metrics.is_empty());
+    }
 }

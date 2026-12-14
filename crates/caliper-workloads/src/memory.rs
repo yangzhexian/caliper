@@ -1,5 +1,6 @@
 use crate::{IterationMeasurement, RunConfig, Workload};
 use caliper_core::{MetricUnit, ScoreDirection, Subsystem};
+use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::thread;
 use std::time::Instant;
@@ -86,6 +87,8 @@ impl Workload for StreamTriadWorkload {
             checksum: Some(format!("a[mid]={:.2}", a[elems / 2])),
             verification_ok: ok,
             expected_checksum: Some("a[mid]=9.00".into()),
+            attributes: BTreeMap::new(),
+            extra_metrics: BTreeMap::new(),
         }
     }
 }
@@ -156,6 +159,8 @@ impl Workload for PointerChaseLatencyWorkload {
             checksum: Some(format!("end_idx={idx}")),
             verification_ok: true,
             expected_checksum: None,
+            attributes: BTreeMap::new(),
+            extra_metrics: BTreeMap::new(),
         }
     }
 }

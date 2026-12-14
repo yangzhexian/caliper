@@ -39,10 +39,11 @@ pub fn builtin_scenarios() -> Vec<ScenarioProfile> {
             id: ScenarioId::VideoRendering,
             name: "Video Rendering".to_string(),
             title_zh: "视频渲染与内容创作".to_string(),
-            description: "模拟全核持续渲染/编解码吞吐、大内存流带宽，后续扩展大文件顺序读写与 GPU 滤镜计算。".to_string(),
+            description: "模拟全核持续渲染/编解码与频域滤波吞吐、大内存流带宽，后续扩展大文件顺序读写与 GPU 滤镜计算。".to_string(),
             focus_subsystems: vec![Subsystem::Cpu, Subsystem::Memory, Subsystem::Gpu, Subsystem::Storage],
             workloads: vec![
-                ScenarioWorkloadWeight { workload_id: "cpu.fp64_gemm_mt.v1".into(), weight: 0.60 },
+                ScenarioWorkloadWeight { workload_id: "cpu.fp64_gemm_mt.v2".into(), weight: 0.40 },
+                ScenarioWorkloadWeight { workload_id: "cpu.fft_fp64_mt.v1".into(), weight: 0.20 },
                 ScenarioWorkloadWeight { workload_id: "mem.stream_triad.v1".into(), weight: 0.40 },
             ],
             default_iterations: 3,
@@ -52,11 +53,12 @@ pub fn builtin_scenarios() -> Vec<ScenarioProfile> {
             id: ScenarioId::ScientificComputing,
             name: "Scientific Computing".to_string(),
             title_zh: "科学计算与并行仿真".to_string(),
-            description: "聚焦双精度 FP64 矩阵算力 + 确定性数值校验（防静默算错）、多核并行扩展与持续主存带宽。".to_string(),
+            description: "聚焦双精度 FP64 SIMD 矩阵算力与批量 FFT + 确定性残差校验（防静默算错）、多核并行扩展与持续主存带宽。".to_string(),
             focus_subsystems: vec![Subsystem::Cpu, Subsystem::Memory],
             workloads: vec![
-                ScenarioWorkloadWeight { workload_id: "cpu.fp64_gemm_mt.v1".into(), weight: 0.50 },
-                ScenarioWorkloadWeight { workload_id: "mem.stream_triad.v1".into(), weight: 0.35 },
+                ScenarioWorkloadWeight { workload_id: "cpu.fp64_gemm_mt.v2".into(), weight: 0.35 },
+                ScenarioWorkloadWeight { workload_id: "cpu.fft_fp64_mt.v1".into(), weight: 0.25 },
+                ScenarioWorkloadWeight { workload_id: "mem.stream_triad.v1".into(), weight: 0.25 },
                 ScenarioWorkloadWeight { workload_id: "mem.pointer_chase_latency.v1".into(), weight: 0.15 },
             ],
             default_iterations: 3,
@@ -69,7 +71,7 @@ pub fn builtin_scenarios() -> Vec<ScenarioProfile> {
             description: "覆盖矩阵乘算力（Prefill 模拟）与主存带宽受限阶段（Decode 模拟），M2 阶段接入 wgpu FP16 与显存/PCIe 基准。".to_string(),
             focus_subsystems: vec![Subsystem::Gpu, Subsystem::Memory, Subsystem::Cpu, Subsystem::Storage],
             workloads: vec![
-                ScenarioWorkloadWeight { workload_id: "cpu.fp64_gemm_mt.v1".into(), weight: 0.45 },
+                ScenarioWorkloadWeight { workload_id: "cpu.fp64_gemm_mt.v2".into(), weight: 0.45 },
                 ScenarioWorkloadWeight { workload_id: "mem.stream_triad.v1".into(), weight: 0.55 },
             ],
             default_iterations: 3,
@@ -79,13 +81,14 @@ pub fn builtin_scenarios() -> Vec<ScenarioProfile> {
             id: ScenarioId::OverclockTuning,
             name: "Overclock & Tuning".to_string(),
             title_zh: "超频与散热调优对比".to_string(),
-            description: "专为 BIOS / EXPO / PBO 负压 / 换硅脂前后 A/B/C 多批次对比设计，全覆盖单核、全核校验、内存带宽与延迟。".to_string(),
+            description: "专为 BIOS / EXPO / PBO 负压 / 换硅脂前后 A/B/C 多批次对比设计，全覆盖单核、SIMD 矩阵与 FFT 残差校验、内存带宽与延迟。".to_string(),
             focus_subsystems: vec![Subsystem::Cpu, Subsystem::Memory, Subsystem::Gpu, Subsystem::Storage],
             workloads: vec![
-                ScenarioWorkloadWeight { workload_id: "cpu.scalar_boost.v1".into(), weight: 0.25 },
-                ScenarioWorkloadWeight { workload_id: "cpu.fp64_gemm_mt.v1".into(), weight: 0.35 },
+                ScenarioWorkloadWeight { workload_id: "cpu.scalar_boost.v1".into(), weight: 0.20 },
+                ScenarioWorkloadWeight { workload_id: "cpu.fp64_gemm_mt.v2".into(), weight: 0.25 },
+                ScenarioWorkloadWeight { workload_id: "cpu.fft_fp64_mt.v1".into(), weight: 0.20 },
                 ScenarioWorkloadWeight { workload_id: "mem.stream_triad.v1".into(), weight: 0.20 },
-                ScenarioWorkloadWeight { workload_id: "mem.pointer_chase_latency.v1".into(), weight: 0.20 },
+                ScenarioWorkloadWeight { workload_id: "mem.pointer_chase_latency.v1".into(), weight: 0.15 },
             ],
             default_iterations: 3,
             cooldown_ms: 500,
@@ -95,4 +98,21 @@ pub fn builtin_scenarios() -> Vec<ScenarioProfile> {
 
 pub fn find_scenario(id: ScenarioId) -> Option<ScenarioProfile> {
     builtin_scenarios().into_iter().find(|s| s.id == id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_scenario_weights_sum_to_one() {
+        for profile in builtin_scenarios() {
+            let sum: f64 = profile.workloads.iter().map(|w| w.weight).sum();
+            assert!(
+                (sum - 1.0).abs() < 1e-9,
+                "scenario {} weights sum to {sum}, expected 1.0",
+                profile.id.as_str()
+            );
+        }
+    }
 }

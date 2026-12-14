@@ -1,11 +1,15 @@
 pub mod cpu;
+pub mod cpu_fft;
+pub mod cpu_gemm;
 pub mod memory;
+pub mod simd;
 
 use caliper_core::{
     BenchmarkBatch, HardwareFingerprint, MetricUnit, SCHEMA_VERSION, ScenarioId, ScoreDirection,
     Subsystem, VerificationStatus, WorkloadResult, compute_sample_stats, find_scenario,
     normalized_score, weighted_geometric_mean,
 };
+use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,6 +41,8 @@ pub struct IterationMeasurement {
     pub checksum: Option<String>,
     pub verification_ok: bool,
     pub expected_checksum: Option<String>,
+    pub attributes: BTreeMap<String, String>,
+    pub extra_metrics: BTreeMap<String, f64>,
 }
 
 pub trait Workload: Send + Sync {
@@ -54,6 +60,8 @@ pub fn builtin_workloads() -> Vec<Box<dyn Workload>> {
     vec![
         Box::new(cpu::ScalarBoostWorkload),
         Box::new(cpu::Fp64GemmMtWorkload),
+        Box::new(cpu_gemm::Fp64GemmSimdWorkload),
+        Box::new(cpu_fft::Fp64FftMtWorkload),
         Box::new(memory::StreamTriadWorkload),
         Box::new(memory::PointerChaseLatencyWorkload),
     ]
@@ -74,20 +82,24 @@ pub fn execute_workload(workload: &dyn Workload, config: &RunConfig) -> Workload
 
     let mut samples = Vec::with_capacity(iters);
     let mut verification = VerificationStatus::NotApplicable;
+    let mut attributes = BTreeMap::new();
+    let mut extra_metrics = BTreeMap::new();
 
     for _ in 0..iters {
         let m = workload.run_iteration(config);
         samples.push(m.value);
-        if let Some(actual) = m.checksum {
-            if !m.verification_ok {
-                verification = VerificationStatus::Failed {
-                    expected: m.expected_checksum.unwrap_or_else(|| "expected".into()),
-                    actual,
-                };
-            } else if !matches!(verification, VerificationStatus::Failed { .. }) {
-                verification = VerificationStatus::Passed { checksum: actual };
-            }
-        }
+        update_verification(
+            &mut verification,
+            m.checksum,
+            m.expected_checksum,
+            m.verification_ok,
+        );
+        merge_iteration_metadata(
+            &mut attributes,
+            &mut extra_metrics,
+            m.attributes,
+            m.extra_metrics,
+        );
     }
 
     let summary = compute_sample_stats(&samples);
@@ -110,6 +122,58 @@ pub fn execute_workload(workload: &dyn Workload, config: &RunConfig) -> Workload
         verification,
         telemetry: None,
         series_points: vec![],
+        attributes,
+        extra_metrics,
+    }
+}
+
+fn update_verification(
+    verification: &mut VerificationStatus,
+    checksum: Option<String>,
+    expected_checksum: Option<String>,
+    verification_ok: bool,
+) {
+    if let Some(actual) = checksum {
+        if !verification_ok {
+            *verification = VerificationStatus::Failed {
+                expected: expected_checksum.unwrap_or_else(|| "expected".into()),
+                actual,
+            };
+        } else if !matches!(verification, VerificationStatus::Failed { .. }) {
+            *verification = VerificationStatus::Passed { checksum: actual };
+        }
+    } else if !verification_ok {
+        *verification = VerificationStatus::Failed {
+            expected: expected_checksum.unwrap_or_else(|| "expected".into()),
+            actual: "verification failed".into(),
+        };
+    }
+}
+
+fn merge_iteration_metadata(
+    attributes: &mut BTreeMap<String, String>,
+    extra_metrics: &mut BTreeMap<String, f64>,
+    iter_attrs: BTreeMap<String, String>,
+    iter_metrics: BTreeMap<String, f64>,
+) {
+    for (k, v) in iter_attrs {
+        attributes.insert(k, v);
+    }
+    for (k, v) in iter_metrics {
+        if k.ends_with("_err") {
+            extra_metrics
+                .entry(k)
+                .and_modify(|prev| {
+                    if !prev.is_finite() || !v.is_finite() {
+                        *prev = f64::NAN;
+                    } else if v > *prev {
+                        *prev = v;
+                    }
+                })
+                .or_insert(v);
+        } else {
+            extra_metrics.insert(k, v);
+        }
     }
 }
 
@@ -121,40 +185,125 @@ pub fn run_scenario(
     notes: impl Into<String>,
     hardware: HardwareFingerprint,
     config: &RunConfig,
-    mut on_progress: impl FnMut(&str, usize, usize),
+    on_progress: impl FnMut(&str, usize, usize),
 ) -> BenchmarkBatch {
     let profile = find_scenario(scenario_id)
         .unwrap_or_else(|| find_scenario(ScenarioId::OverclockTuning).expect("builtin scenario"));
-    let total = profile.workloads.len();
+    let plan: Vec<(String, f64)> = profile
+        .workloads
+        .iter()
+        .map(|w| (w.workload_id.clone(), w.weight))
+        .collect();
+    run_workload_plan(
+        profile.id,
+        &plan,
+        label,
+        tags,
+        notes,
+        hardware,
+        config,
+        on_progress,
+    )
+}
+
+/// Runs an explicit list of workload IDs with equal weights as a `ScenarioId::Custom` batch.
+pub fn run_workloads(
+    workload_ids: &[String],
+    label: impl Into<String>,
+    tags: Vec<String>,
+    notes: impl Into<String>,
+    hardware: HardwareFingerprint,
+    config: &RunConfig,
+    on_progress: impl FnMut(&str, usize, usize),
+) -> BenchmarkBatch {
+    let weight = if workload_ids.is_empty() {
+        1.0
+    } else {
+        1.0 / (workload_ids.len() as f64)
+    };
+    let plan: Vec<(String, f64)> = workload_ids.iter().map(|id| (id.clone(), weight)).collect();
+    run_workload_plan(
+        ScenarioId::Custom,
+        &plan,
+        label,
+        tags,
+        notes,
+        hardware,
+        config,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_workload_plan(
+    scenario_id: ScenarioId,
+    plan: &[(String, f64)],
+    label: impl Into<String>,
+    tags: Vec<String>,
+    notes: impl Into<String>,
+    hardware: HardwareFingerprint,
+    config: &RunConfig,
+    mut on_progress: impl FnMut(&str, usize, usize),
+) -> BenchmarkBatch {
+    let total = plan.len();
     let mut results = Vec::with_capacity(total);
     let mut weighted_scores = Vec::with_capacity(total);
     let mut warnings = Vec::new();
 
-    for (idx, item) in profile.workloads.iter().enumerate() {
-        on_progress(&item.workload_id, idx + 1, total);
-        if let Some(workload) = find_workload(&item.workload_id) {
+    for (idx, (workload_id, weight)) in plan.iter().enumerate() {
+        on_progress(workload_id, idx + 1, total);
+        if let Some(workload) = find_workload(workload_id) {
             let res = execute_workload(workload.as_ref(), config);
-            if matches!(res.verification, VerificationStatus::Failed { .. }) {
-                warnings.push(format!(
-                    "Verification failed on {} — check CPU CO undervolt or RAM stability!",
-                    res.workload_id
-                ));
-            }
-            if res.summary.count > 1 && res.summary.cv_percent >= 3.5 {
-                warnings.push(format!(
-                    "High run variance on {} (CV = {:.2}%) — possible thermal throttling or background load.",
-                    res.workload_id, res.summary.cv_percent
-                ));
-            }
-            weighted_scores.push((res.normalized_score, item.weight));
+            collect_result_warnings(&res, &mut warnings);
+            weighted_scores.push((res.normalized_score, *weight));
             results.push(res);
 
             if idx + 1 < total && config.cooldown_ms > 0 && !config.quick {
                 thread::sleep(Duration::from_millis(config.cooldown_ms));
             }
+        } else {
+            warnings.push(format!("Requested workload '{workload_id}' was not found."));
         }
     }
 
+    build_batch(
+        scenario_id,
+        label.into(),
+        tags,
+        notes.into(),
+        hardware,
+        results,
+        weighted_geometric_mean(&weighted_scores),
+        warnings,
+    )
+}
+
+fn collect_result_warnings(res: &WorkloadResult, warnings: &mut Vec<String>) {
+    if matches!(res.verification, VerificationStatus::Failed { .. }) {
+        warnings.push(format!(
+            "Verification failed on {} — check CPU CO undervolt or RAM stability!",
+            res.workload_id
+        ));
+    }
+    if res.summary.count > 1 && res.summary.cv_percent >= 3.5 {
+        warnings.push(format!(
+            "High run variance on {} (CV = {:.2}%) — possible thermal throttling or background load.",
+            res.workload_id, res.summary.cv_percent
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_batch(
+    scenario_id: ScenarioId,
+    label: String,
+    tags: Vec<String>,
+    notes: String,
+    hardware: HardwareFingerprint,
+    results: Vec<WorkloadResult>,
+    composite_score: Option<f64>,
+    warnings: Vec<String>,
+) -> BenchmarkBatch {
     let now = OffsetDateTime::now_utc();
     let created_at_utc = now
         .format(&Rfc3339)
@@ -174,15 +323,15 @@ pub fn run_scenario(
     BenchmarkBatch {
         schema_version: SCHEMA_VERSION,
         id,
-        label: label.into(),
+        label,
         tags,
-        notes: notes.into(),
-        scenario_id: profile.id,
+        notes,
+        scenario_id,
         created_at_utc,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         hardware,
         results,
-        composite_score: weighted_geometric_mean(&weighted_scores),
+        composite_score,
         warnings,
     }
 }
@@ -190,6 +339,47 @@ pub fn run_scenario(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FailingMockWorkload;
+
+    impl Workload for FailingMockWorkload {
+        fn id(&self) -> &'static str {
+            "test.failing_mock.v1"
+        }
+
+        fn display_name(&self) -> &'static str {
+            "Failing Mock"
+        }
+
+        fn subsystem(&self) -> Subsystem {
+            Subsystem::Cpu
+        }
+
+        fn unit(&self) -> MetricUnit {
+            MetricUnit::Gflops
+        }
+
+        fn direction(&self) -> ScoreDirection {
+            ScoreDirection::HigherIsBetter
+        }
+
+        fn reference_value(&self) -> f64 {
+            100.0
+        }
+
+        fn run_iteration(&self, _config: &RunConfig) -> IterationMeasurement {
+            let mut extra = BTreeMap::new();
+            extra.insert("residual_rel_err".into(), 1e-6);
+            IterationMeasurement {
+                value: 100.0,
+                checksum: Some("rel_err=1.00e-6".into()),
+                verification_ok: false,
+                expected_checksum: Some("rel_err<1e-12".into()),
+                attributes: BTreeMap::new(),
+                extra_metrics: extra,
+            }
+        }
+    }
 
     #[test]
     fn executes_overclock_tuning_quick_scenario_with_valid_checksums() {
@@ -208,7 +398,7 @@ mod tests {
             &cfg,
             |_, _, _| {},
         );
-        assert_eq!(batch.results.len(), 4);
+        assert_eq!(batch.results.len(), 5);
         assert!(batch.composite_score.unwrap_or(0.0) > 0.0);
         for res in &batch.results {
             assert!(!matches!(
@@ -217,5 +407,45 @@ mod tests {
             ));
             assert!(res.summary.primary() > 0.0);
         }
+
+        let gemm = batch
+            .results
+            .iter()
+            .find(|r| r.workload_id == "cpu.fp64_gemm_mt.v2")
+            .expect("gemm v2 present");
+        assert!(gemm.attributes.contains_key("simd_isa"));
+        assert!(gemm.extra_metrics["residual_rel_err"] < 1e-12);
+
+        let fft = batch
+            .results
+            .iter()
+            .find(|r| r.workload_id == "cpu.fft_fp64_mt.v1")
+            .expect("fft v1 present");
+        assert!(fft.attributes.contains_key("simd_isa"));
+        assert!(fft.extra_metrics["ifft_max_rel_err"] < 1e-11);
+        assert!(fft.extra_metrics["parseval_rel_err"] < 1e-11);
+    }
+
+    #[test]
+    fn builtin_workloads_retains_v1_and_registers_v2_and_fft() {
+        assert!(find_workload("cpu.fp64_gemm_mt.v1").is_some());
+        assert!(find_workload("cpu.fp64_gemm_mt.v2").is_some());
+        assert!(find_workload("cpu.fft_fp64_mt.v1").is_some());
+    }
+
+    #[test]
+    fn execute_workload_marks_failed_verification() {
+        let cfg = RunConfig {
+            iterations: 1,
+            quick: true,
+            cooldown_ms: 0,
+            threads_override: Some(1),
+        };
+        let res = execute_workload(&FailingMockWorkload, &cfg);
+        assert!(matches!(
+            res.verification,
+            VerificationStatus::Failed { .. }
+        ));
+        assert_eq!(res.extra_metrics.get("residual_rel_err"), Some(&1e-6));
     }
 }

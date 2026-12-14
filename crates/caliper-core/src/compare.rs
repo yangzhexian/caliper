@@ -291,6 +291,8 @@ mod tests {
                     },
                     telemetry: None,
                     series_points: vec![],
+                    attributes: BTreeMap::new(),
+                    extra_metrics: BTreeMap::new(),
                 },
                 WorkloadResult {
                     workload_id: "mem.pointer_chase_latency.v1".into(),
@@ -305,6 +307,8 @@ mod tests {
                     verification: VerificationStatus::NotApplicable,
                     telemetry: None,
                     series_points: vec![],
+                    attributes: BTreeMap::new(),
+                    extra_metrics: BTreeMap::new(),
                 },
             ],
             composite_score: Some(1000.0 + gemm),

@@ -275,6 +275,8 @@ pub fn sample_tuning_batches() -> Vec<BenchmarkBatch> {
                     ..Default::default()
                 }),
                 series_points: vec![],
+                attributes: BTreeMap::new(),
+                extra_metrics: BTreeMap::new(),
             }
         };
 

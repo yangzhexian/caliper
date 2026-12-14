@@ -1,7 +1,10 @@
-use caliper_core::{BatchStore, ScenarioId, builtin_scenarios, compare_batches, default_data_dir};
+use caliper_core::{
+    BatchStore, ScenarioId, VerificationStatus, WorkloadResult, builtin_scenarios, compare_batches,
+    default_data_dir,
+};
 use caliper_telemetry::collect_hardware_fingerprint;
 use caliper_view_logic::render_comparison_text;
-use caliper_workloads::{RunConfig, run_scenario};
+use caliper_workloads::{RunConfig, find_workload, run_scenario, run_workloads};
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -38,7 +41,7 @@ fn print_usage() {
          USAGE:\n\
          \x20 caliper-cli scenarios\n\
          \x20 caliper-cli inspect\n\
-         \x20 caliper-cli run --scenario <id> --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--quick] [--data-dir <dir>]\n\
+         \x20 caliper-cli run [--scenario <id> | --workload <id1,id2>] --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--quick] [--data-dir <dir>]\n\
          \x20 caliper-cli list [--data-dir <dir>]\n\
          \x20 caliper-cli compare [--baseline <id>] [--all | <id1> <id2> ...] [--data-dir <dir>]\n\
          \n\
@@ -100,14 +103,28 @@ fn cmd_inspect() -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_run(args: &[String]) -> Result<(), String> {
-    let mut scenario = ScenarioId::OverclockTuning;
-    let mut label = "Unnamed Batch".to_string();
-    let mut tags: Vec<String> = Vec::new();
-    let mut notes = String::new();
-    let mut iterations: usize = 3;
-    let mut quick = false;
-    let mut data_dir: Option<PathBuf> = None;
+struct RunOptions {
+    scenario: ScenarioId,
+    workloads: Vec<String>,
+    label: String,
+    tags: Vec<String>,
+    notes: String,
+    iterations: usize,
+    quick: bool,
+    data_dir: Option<PathBuf>,
+}
+
+fn parse_run_options(args: &[String]) -> Result<RunOptions, String> {
+    let mut opts = RunOptions {
+        scenario: ScenarioId::OverclockTuning,
+        workloads: Vec::new(),
+        label: "Unnamed Batch".to_string(),
+        tags: Vec::new(),
+        notes: String::new(),
+        iterations: 3,
+        quick: false,
+        data_dir: None,
+    };
 
     let mut i = 0;
     while i < args.len() {
@@ -115,17 +132,27 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             "--scenario" | "-s" => {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value for --scenario")?;
-                scenario =
+                opts.scenario =
                     ScenarioId::parse(raw).ok_or_else(|| format!("unknown scenario '{raw}'"))?;
+            }
+            "--workload" | "-w" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --workload")?;
+                for id in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if find_workload(id).is_none() {
+                        return Err(format!("unknown workload '{id}'"));
+                    }
+                    opts.workloads.push(id.to_string());
+                }
             }
             "--label" | "-l" => {
                 i += 1;
-                label = args.get(i).ok_or("missing value for --label")?.clone();
+                opts.label = args.get(i).ok_or("missing value for --label")?.clone();
             }
             "--tags" => {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value for --tags")?;
-                tags = raw
+                opts.tags = raw
                     .split(',')
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
@@ -133,19 +160,19 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             }
             "--notes" => {
                 i += 1;
-                notes = args.get(i).ok_or("missing value for --notes")?.clone();
+                opts.notes = args.get(i).ok_or("missing value for --notes")?.clone();
             }
             "--iterations" | "-n" => {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value for --iterations")?;
-                iterations = raw
+                opts.iterations = raw
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --iterations '{raw}'"))?;
             }
-            "--quick" => quick = true,
+            "--quick" => opts.quick = true,
             "--data-dir" => {
                 i += 1;
-                data_dir = Some(PathBuf::from(
+                opts.data_dir = Some(PathBuf::from(
                     args.get(i).ok_or("missing value for --data-dir")?,
                 ));
             }
@@ -154,40 +181,67 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    Ok(opts)
+}
+
+fn cmd_run(args: &[String]) -> Result<(), String> {
+    let opts = parse_run_options(args)?;
+
     println!("Collecting hardware fingerprint...");
     let hardware = collect_hardware_fingerprint();
     let cfg = RunConfig {
-        iterations: if quick {
-            iterations.clamp(1, 2)
+        iterations: if opts.quick {
+            opts.iterations.clamp(1, 2)
         } else {
-            iterations
+            opts.iterations
         },
-        quick,
-        cooldown_ms: if quick { 0 } else { 500 },
+        quick: opts.quick,
+        cooldown_ms: if opts.quick { 0 } else { 500 },
         threads_override: None,
     };
 
-    println!(
-        "Running scenario '{}' (label='{}', iterations={}, quick={})...",
-        scenario.as_str(),
-        label,
-        cfg.iterations,
-        cfg.quick
-    );
-    let batch = run_scenario(
-        scenario,
-        label,
-        tags,
-        notes,
-        hardware,
-        &cfg,
-        |wid, step, total| {
-            println!("  [{step}/{total}] Executing {wid}...");
-        },
-    );
+    let batch = if opts.workloads.is_empty() {
+        println!(
+            "Running scenario '{}' (label='{}', iterations={}, quick={})...",
+            opts.scenario.as_str(),
+            opts.label,
+            cfg.iterations,
+            cfg.quick
+        );
+        run_scenario(
+            opts.scenario,
+            opts.label,
+            opts.tags,
+            opts.notes,
+            hardware,
+            &cfg,
+            |wid, step, total| {
+                println!("  [{step}/{total}] Executing {wid}...");
+            },
+        )
+    } else {
+        println!(
+            "Running workloads [{}] (label='{}', iterations={}, quick={})...",
+            opts.workloads.join(", "),
+            opts.label,
+            cfg.iterations,
+            cfg.quick
+        );
+        run_workloads(
+            &opts.workloads,
+            opts.label,
+            opts.tags,
+            opts.notes,
+            hardware,
+            &cfg,
+            |wid, step, total| {
+                println!("  [{step}/{total}] Executing {wid}...");
+            },
+        )
+    };
 
-    let store =
-        BatchStore::open(data_dir.unwrap_or_else(default_data_dir)).map_err(|e| e.to_string())?;
+    let store = BatchStore::open(opts.data_dir.unwrap_or_else(default_data_dir))
+        .map_err(|e| e.to_string())?;
     let path = store.save(&batch).map_err(|e| e.to_string())?;
 
     println!("\nBatch Saved: {} -> {}", batch.id, path.display());
@@ -195,20 +249,45 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         println!("Composite Score: {comp:.1} pts");
     }
     for res in &batch.results {
-        println!(
-            "  - {:<36} {:>10.2} {:<8} (score {:>6.1}, CV {:.2}%, {}ms)",
-            res.display_name,
-            res.summary.primary(),
-            res.unit.symbol(),
-            res.normalized_score,
-            res.summary.cv_percent,
-            res.duration_ms
-        );
+        print_workload_result_line(res);
     }
     for w in &batch.warnings {
         println!("  [WARN] {w}");
     }
     Ok(())
+}
+
+fn print_workload_result_line(res: &WorkloadResult) {
+    let verify = match &res.verification {
+        VerificationStatus::Passed { .. } => "PASS",
+        VerificationStatus::Failed { .. } => "FAIL",
+        VerificationStatus::NotApplicable => "N/A",
+    };
+    let isa_part = res
+        .attributes
+        .get("simd_isa")
+        .map(|isa| format!(", isa={isa}"))
+        .unwrap_or_default();
+    let metrics_part = if res.extra_metrics.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = res
+            .extra_metrics
+            .iter()
+            .map(|(k, v)| format!("{k}={v:.2e}"))
+            .collect();
+        format!(" [{}]", items.join(", "))
+    };
+    println!(
+        "  - {:<40} {:>10.2} {:<8} (score {:>6.1}, CV {:.2}%, {}ms{}, verify={verify}){metrics_part}",
+        res.display_name,
+        res.summary.primary(),
+        res.unit.symbol(),
+        res.normalized_score,
+        res.summary.cv_percent,
+        res.duration_ms,
+        isa_part,
+    );
 }
 
 fn cmd_list(args: &[String]) -> Result<(), String> {
