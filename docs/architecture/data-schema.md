@@ -1,0 +1,75 @@
+# Caliper 数据模型与持久化格式规范（Schema v1）
+
+本文档定义 `caliper-core` 的版本化数据模型，所有持久化 JSON 必须携带 `schema_version`，确保未来迭代向后兼容。
+
+---
+
+## 1. 目录布局
+
+默认数据根目录：`%LOCALAPPDATA%\dev.caliper.bench\`（可通过 `--data-dir` 或设置项自定义）。
+
+```text
+dev.caliper.bench/
+├── batches/
+│   ├── 20261214-160800-a1b2c3.json       # 单批次完整结果快照（原子写入）
+│   └── 20261214-160800-a1b2c3.tel.jsonl  # 可选：高精度遥测时序流（按需加载）
+├── presets/
+│   └── custom-scenarios.json             # 用户自定义测试套装
+└── config.json                           # 应用首选项与主题配置
+```
+
+---
+
+## 2. 核心实体定义
+
+### 2.1 `BenchmarkBatch`（批次根对象）
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `schema_version` | `u32` | 固定为 `1`（破坏性变更须递增并提供迁移函数） |
+| `id` | `String` | 全局唯一批次 ID（时间前缀 + 短随机后缀，按字典序即时间序） |
+| `label` | `String` | 人类可读批次名称（如 `"BIOS 1402 / Stock 4800"`） |
+| `tags` | `Vec<String>` | 结构化标签（如 `["bios:1402", "ram:expo6000", "pbo:co-15"]`） |
+| `notes` | `String` | 自由备注（如更换硅脂、风扇曲线改动等） |
+| `scenario_id` | `String` | 所属场景 ID（`gaming` / `video_rendering` / `scientific_computing` / `deep_learning` / `overclock_tuning` / `custom`） |
+| `created_at_utc` | `String` | RFC 3339 时间戳 |
+| `app_version` | `String` | 运行该批次的 Caliper 版本号 |
+| `hardware` | `HardwareFingerprint` | 运行时刻固化的整机硬件与系统配置快照 |
+| `results` | `Vec<WorkloadResult>` | 本批次执行的全部子测试结果 |
+| `composite_score` | `Option<f64>` | 场景加权几何均值综合分（以内置参照基线 = 1000 归一化） |
+| `warnings` | `Vec<String>` | 运行期环境警告（如高后台占用、CV 超标、校验失败等） |
+
+### 2.2 `HardwareFingerprint`（硬件指纹快照）
+
+用于多批次对比时自动生成 **Environment Diff**，防止把“其实改了内存频率或电源计划”的测试误判为散热收益：
+
+- `cpu_model`, `physical_cores`, `logical_processors`, `ccd_count_estimate`
+- `motherboard_vendor`, `motherboard_product`, `bios_version`
+- `memory_total_gib`, `memory_configured_mt_s`, `memory_dimm_count`
+- `gpu_adapters`: `Vec<String>`
+- `storage_devices`: `Vec<String>`
+- `os_version`, `power_plan`
+
+### 2.3 `WorkloadResult`（单项基准结果）
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `workload_id` | `String` | 唯一工作负载标识（如 `cpu.fp64_gemm_mt`、`mem.stream_triad`） |
+| `display_name` | `String` | 展示名称 |
+| `subsystem` | `Subsystem` | `Cpu \| Memory \| Gpu \| Storage \| System` |
+| `unit` | `MetricUnit` | `Gflops \| GbPerSec \| MbPerSec \| Nanoseconds \| Iops \| TokensPerSec \| Fps \| Points \| Seconds` |
+| `direction` | `ScoreDirection` | `HigherIsBetter \| LowerIsBetter` |
+| `samples` | `Vec<f64>` | 全部正式迭代的原始测量值（已剔除 Warm-up） |
+| `summary` | `SampleStats` | `mean`、`median`、`trimmed_mean`、`min`、`max`、`std_dev`、`cv_percent`、`p95` |
+| `normalized_score` | `f64` | 相对参照基线（`reference_value`）换算出的无量纲分值（基线 = 1000.0） |
+| `duration_ms` | `u64` | 该单项总耗时（毫秒） |
+| `verification` | `VerificationStatus` | `Passed { checksum }` / `Failed { expected, actual }` / `NotApplicable` |
+| `telemetry` | `Option<TelemetrySummary>` | 该单项执行窗口内的 `avg/peak_cpu_temp_c`、`avg/peak_cpu_power_w`、`avg_cpu_clock_mhz`、`avg_effective_clock_mhz`、`avg_gpu_temp_c`、`avg_gpu_power_w` |
+| `series_points` | `Vec<SeriesPoint>` | 可选内部曲线点（例如线程扩展曲线 `(threads, gflops)`、缓存延迟阶梯 `(working_set_kb, ns)`） |
+
+---
+
+## 3. 版本演进与兼容性约束
+
+1. **只增不删（Additive-only）**：v1 内新增字段必须标记 `#[serde(default)]`，保证旧批次 JSON 永远可被新版 Caliper 无损打开。
+2. **基准算法变更必须升 workload 版本号**：如果修改了某个测试内核的算法导致同硬件得分变化，必须将 `workload_id` 升级（如 `cpu.fp64_gemm_mt.v2`），绝不允许用新算法得分直接和旧算法批次画在同一条柱状图上产生虚假增幅。

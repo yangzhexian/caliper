@@ -1,0 +1,98 @@
+# Caliper 分阶段迭代开发计划（Roadmap）
+
+本开发计划采用 **Milestone → Work Package（WP）** 两级拆解，每个 WP 均设计为可在单次 AI 辅助开发会话（1–3 小时）内闭环完成、独立验证并按 Conventional Commits 提交。
+
+---
+
+## 里程碑总览
+
+| 阶段 | 名称 | 核心产出 | 状态 |
+| :---: | :--- | :--- | :---: |
+| **M0** | 项目初始化与骨架闭环 | Cargo Workspace、调研与架构文档、AI 工作流与 Git 钩子、核心领域模型、首批真实 CPU/内存基准、CLI 执行对比器、GPUI Kit 桌面壳 | ✅ 已完成 |
+| **M1** | CPU 与内存基准引擎完善 | 全套 CPU 单/多核/线程扩展/科学计算校验核、缓存层级指针追逐延迟阶梯、跨 CCD 延迟矩阵 | 🔜 下一阶段 |
+| **M2** | 存储 Direct I/O 与 GPU 计算引擎 | Windows 无缓存直通 SSD 测试、基于 `wgpu`（DX12/Vulkan）的 GPU Compute 基准（FP32/FP16 GEMM、显存带宽、PCIe 传输、模拟帧时间） | ⏳ 规划中 |
+| **M3** | 原生遥测与日志生态融合 | Windows PDH/PCW 逐核频率与功耗采集、NVML/DXGI GPU 传感、时钟拉伸检测、**Argus `.hist` & HWiNFO `.csv` 一键导入关联** | ⏳ 规划中 |
+| **M4** | GPUI Kit 现代桌面 UI 与多批次图表 | 完整 4 页现代原生界面（Run / Compare / Batches / Settings）、交互式分组柱状图/折线图/雷达图/能效散点图、硬件差异高亮 | ⏳ 规划中 |
+| **M5** | 五大场景化套装与报告中心 | 游戏 / 视频渲染 / 科学计算 / 深度学习 / 超频调优完整权重校准、自定义场景编排、Markdown/HTML/PNG 对比报告导出 | ⏳ 规划中 |
+| **M6** | 稳定性工程与 Windows 发布 | 自动化 UI 回归探针、Benchmark 可重复性基准门禁（CV < 2%）、NSIS/MSI 安装包、CI 自动化构建与签名 | ⏳ 规划中 |
+
+---
+
+## 详细工作包拆解（Work Packages）
+
+### M0：项目初始化与最小闭环（已完成）
+- [x] **WP-001**：创建 `caliper` Rust Workspace、编译 Profile（`dev` / `quick` / `release`）、`rustfmt.toml`、`clippy.toml`。
+- [x] **WP-002**：完成主流性能测试平台深度调研（`docs/research/benchmark-methodology.md`）与架构/数据模型设计。
+- [x] **WP-003**：建立 AI 辅助迭代工作流（`AGENTS.md`、`docs/workflow/`）与 Conventional Commits 本地钩子自动校验。
+- [x] **WP-004**：实现 `caliper-core`（五大场景注册表、统计聚合、多批次 Delta/显著性/Perf-per-Watt 对比引擎、原子 JSON 批次存储）。
+- [x] **WP-005**：实现 `caliper-workloads` 首批真实原生内核（CPU FP64 矩阵计算 + CRC 确定性校验、CPU 单核响应、内存 STREAM Triad 持续带宽、随机指针追逐内存延迟）。
+- [x] **WP-006**：实现 `caliper-telemetry`（Windows 硬件环境指纹采集）、`caliper-view-logic`（多批次柱状/折线/雷达/散点数据投影）、`caliper-cli` 完整闭环命令及 `caliper-desktop` GPUI Kit 桌面应用壳。
+
+---
+
+### M1：CPU 与内存深度测试引擎（针对超频/科学计算/双 CCD 深度优化）
+- [ ] **WP-101** `feat(workloads): add CPU thread-scaling sweep workload`
+  - 实现 1 → 2 → 4 → 8 → 16 → LogicalMax 阶梯线程扩展测试（输出 `series_points` 供折线图绘制），自动计算单核/全核加速比与跨 CCD 扩展效率。
+- [ ] **WP-102** `feat(workloads): add SIMD AVX2/AVX-512 FP64 GEMM and FFT kernels`
+  - 通过运行时特性检测（`is_x86_feature_detected!`）提供标量回退 + AVX2/FMA + AVX-512 分发路径，附带解析解/残差校验，直接检测 PBO CO 负压静默算错。
+- [ ] **WP-103** `feat(workloads): add multi-level cache and memory latency ladder`
+  - 扫描工作集 `16 KiB → 64 KiB → 256 KiB → 1 MiB → 8 MiB → 32 MiB → 128 MiB → 256 MiB`（Sattolo 随机环链破除硬件预取），输出 L1/L2/L3/DRAM 延迟阶梯曲线。
+- [ ] **WP-104** `feat(workloads): add sustained thermal soak mode and compression workload`
+  - 新增模拟视频编码/压缩混合多线程负载（LZ4/ZSTD + 整数哈希），支持固定时长（如 3 分钟 / 10 分钟）热稳态循环并计算首尾分钟性能衰减率（Thermal Throttle Index）。
+- **M1 验收标准**：在测试机上连续运行 3 批次，单轮 `CV < 2%`，`cargo test --workspace` 100% 通过，CLI 可导出包含线程扩展与缓存延迟曲线的批次 JSON。
+
+---
+
+### M2：存储 Direct I/O 与 GPU 计算引擎
+- [ ] **WP-201** `feat(workloads): add Windows unbuffered direct I/O storage engine`
+  - 使用 Windows `CreateFileW`（`FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH`）与扇区对齐缓冲，实现 `Seq1M Q8T1`、`Seq1M Q1T1`、`Rnd4K Q32T16`、`Rnd4K Q1T1`、70/30 混合读写；支持读取吞吐 MB/s、IOPS、P99 延迟（μs），并确保异常退出时自动清理临时测试文件。
+- [ ] **WP-202** `feat(workloads): add wgpu compute backend for GPU benchmarks`
+  - 引入 `wgpu`（优先 DX12，回退 Vulkan）实现跨厂商（NVIDIA / AMD / Intel）GPU 原生计算基准：
+    - `gpu.fp32_compute` / `gpu.fp16_gemm`（模拟游戏着色器与 AI Prefill 算力）
+    - `gpu.vram_bandwidth`（显存拷贝与 Triad 带宽）
+    - `gpu.pcie_transfer`（Host ↔ Device 传输带宽）
+    - `gpu.frame_pacing_sim`（多帧渲染时间分布，输出 Avg FPS、1% Low、P99 帧时间）
+- [ ] **WP-203** `feat(workloads): add simulated LLM decode memory-bound kernel`
+  - 模拟本地大模型（如 8B Q4 权重）在 CPU 内存与 GPU 显存上的 Decode 阶段矩阵-向量乘（GEMV），输出可直觉理解的等效 `tok/s`。
+- **M2 验收标准**：覆盖 CPU / Memory / GPU / Storage 全部 4 大子系统；GPU 与 SSD 测试均具防缓存/回读校验机制；CLI 支持 `--subsystem` 与 `--storage-dir` 参数。
+
+---
+
+### M3：硬件遥测闭环与 Argus / HWiNFO 生态打通
+- [ ] **WP-301** `feat(telemetry): add live Windows PDH and per-core clock sampler`
+  - 运行基准期间以 500 ms 步长采样逻辑核利用率、PCW 频率、RAPL 整包功耗与内存占用，自动检测 **Clock Stretching**（表显频率 vs 真实吞吐比异常）。
+- [ ] **WP-302** `feat(telemetry): add NVML and ADL/DXGI GPU telemetry collector`
+  - 采集 NVIDIA（NVML）与 AMD/Intel GPU 实时温度、功耗（TBP）、核心频率、显存占用与风扇转速。
+- [ ] **WP-303** `feat(telemetry): add Argus .hist and HWiNFO .csv importer`
+  - 解析 `%LOCALAPPDATA%\dev.argus.taskmanager\history\*.hist`（ARGH v3）与 HWiNFO 导出的 `.CSV` 传感器日志，按时间窗口自动关联到 Caliper 批次，使零特权模式下也能获得完整 CPU 温度/CCD 温差/风扇曲线。
+- **M3 验收标准**：每个批次自动附带 `TelemetrySummary` 与可选 `.tel.jsonl`；对比引擎自动计算并展示 **Perf/Watt 能效比**与温差 Delta。
+
+---
+
+### M4：GPUI Kit 现代桌面 UI 与多批次可视化对比
+- [ ] **WP-401** `feat(desktop): build minimalist navigation shell and scenario runner page`
+  - 采用 `gpui-kit` 实现现代暗/亮自适应四栏导航（Run / Compare / Batches / Settings）、五大场景卡片、批次标签/备注编辑、实时执行进度与测试期低开销渲染节流。
+- [ ] **WP-402** `feat(desktop): implement interactive multi-batch comparison charts`
+  - 接入 `caliper-view-logic` 数据投影，基于 `gpui-kit` 图表原语实现：
+    - 多批次分组柱状图（含 Baseline 锚定与 Delta% 悬浮 Tooltip）
+    - 线程扩展 / 缓存延迟阶梯 / 温频时序多批次叠加折线图
+    - 六维硬件能力归一化雷达图
+    - 性能 vs 功耗 / 温度能效散点图
+- [ ] **WP-403** `feat(desktop): add batch library and hardware fingerprint diff drawer`
+  - 实现历史批次搜索/标签过滤/重命名/删除，以及选中两批次时的 **Hardware Diff 面板**（红色/琥珀色自动标出 BIOS、内存频率、电源计划等变量差异）。
+- **M4 验收标准**：应用在 120 FPS 下流畅响应，静止时内存占用 < 80 MB、CPU 占用 < 0.5%；图表交互无卡顿，支持暗/亮主题切换。
+
+---
+
+### M5：场景化权重校准与报告分享中心
+- [ ] **WP-501** `feat(core): calibrate reference baselines and scenario composite scoring`
+  - 建立公开透明的参照基线表与五大场景加权几何均值模型，支持用户自定义测试组合预设（Custom Presets）。
+- [ ] **WP-502** `feat(view-logic): add Markdown, CSV, and SVG/PNG comparison report exporter`
+  - 一键导出多批次对比报告（含硬件差异表、分数 Delta 表、能效表与内嵌图表），便于贴入超频记录笔记或论坛分享。
+
+---
+
+### M6：工程化质量门禁与发布交付
+- [ ] **WP-601** `ci: add GitHub Actions workflow for fmt, clippy, test, and commitlint`
+- [ ] **WP-602** `build: package portable ZIP and Windows NSIS installer with release profile`
+- [ ] **WP-603** `test: add repeatable benchmark variance regression harness`
