@@ -1,0 +1,15 @@
+[package]
+name = "caliper-desktop"
+description = "Caliper native Windows desktop application built with Rust and GPUI Kit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+caliper-core.workspace = true
+caliper-telemetry.workspace = true
+caliper-view-logic.workspace = true
+caliper-workloads.workspace = true
+gpui-kit.workspace = true
