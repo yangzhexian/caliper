@@ -63,7 +63,7 @@ flowchart TD
    - 测试期间由 `TelemetrySampler` 后台线程独立以固定步长（500 ms–1000 ms）记录 CPU/GPU 温度、功耗、有效频率与内存占用，并在该 workload 结束时聚合为 `TelemetrySummary`。
    - 轮次间可选插入 `cooldown_ms` 冷却窗口，避免前一项高热污染后一项分数。
 3. **Persistence（原子落盘）**：
-   - 以 `batch-<timestamp>-<shortid>.json`（附带可选 `telemetry.jsonl`）原子写入本地数据目录（默认 `%LOCALAPPDATA%\dev.caliper.bench\batches`，CLI 支持 `--data-dir` 覆盖）。
+   - 以 `<batch_id>.json`（附带可选 `<batch_id>.tel.jsonl`）原子写入本地数据目录（默认便携目录 `<exe_dir>/data`，开发环境共享 `<workspace>/data`，只读目录回退 `%LOCALAPPDATA%\dev.caliper.bench`，CLI 与桌面端均支持 `--data-dir` 与 `CALIPER_DATA_DIR` 覆盖）。
 
 ### 3.2 多批次对比算法（Comparison Engine）
 - 用户任选 `2..=8` 个批次，并指定其中 1 个作为 **Baseline（基线批次，默认最早或标记为 Stock）**。
@@ -78,7 +78,7 @@ flowchart TD
 
 ## 4. UI 信息架构与视觉规范（对标 Argus 现代原生美学）
 
-- **视觉语言**：极简暗/亮双主题（跟随 Windows 系统主题），高对比等宽数字排版（Tabular Numerals），拒绝游戏风花哨装饰与多余阴影；用语义色彩区分批次（最多 6 组高辨识度色板，色盲友好）与涨跌（绿升 / 红降 / 灰噪声）。
+- **视觉语言**：极简暗/亮双主题（跟随 Windows 系统主题）、自绘窗口标题栏（保留原生拖拽/双击最大化/Snap Layouts 与系统控制区）、严格单语一致（简体中文 / English 独立切换且即时生效）、高对比等宽数字与整数分数显示；拒绝游戏风花哨装饰与信息冗余，用语义色彩区分批次（最多 6 组色盲友好色板）与涨跌（绿升 / 红降 / 灰噪声）。
 - **四栏式简约主导航**：
   1. **Run（性能测试）**：场景卡片选择（游戏 / 视频渲染 / 科学计算 / 深度学习 / 超频调优 / 自定义）+ 批次标签/调优参数备注输入框（如 `BIOS 1402 | EXPO 6000 | CO -15`）+ 实时进度与单条紧凑遥测状态栏。
   2. **Compare（多批次对比核心页）**：顶部批次多选与 Baseline 切换器；下方支持切换 4 种核心对比图表：

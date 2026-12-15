@@ -6,16 +6,22 @@
 
 ## 1. 目录布局
 
-默认数据根目录：`%LOCALAPPDATA%\dev.caliper.bench\`（可通过 `--data-dir` 或设置项自定义）。
+默认数据根目录按以下优先级解析（便携目录优先，不默认写入 C 盘用户目录）：
+
+1. 启动参数 `--data-dir <path>`（CLI 与桌面端均支持，优先级最高）
+2. 环境变量 `CALIPER_DATA_DIR`
+3. 开发环境构建（可执行文件位于 `<workspace>/target/**`）：`<workspace>/data/`（已加入 `.gitignore`，供 debug / quick / release 及 CLI / 桌面端共享）
+4. 安装/便携目录：`<exe_dir>/data/`（先探测目录可写性）
+5. 只读安装目录兜底（如 `C:\Program Files`）：`%LOCALAPPDATA%\dev.caliper.bench\`，仍不可写时兜底至系统临时目录
 
 ```text
-dev.caliper.bench/
+<data_dir>/
 ├── batches/
 │   ├── 20261214-160800-a1b2c3.json       # 单批次完整结果快照（原子写入）
 │   └── 20261214-160800-a1b2c3.tel.jsonl  # 可选：高精度遥测时序流（按需加载）
 ├── presets/
 │   └── custom-scenarios.json             # 用户自定义测试套装
-└── config.json                           # 应用首选项与主题配置
+└── config.json                           # 应用首选项（主题、语言、测试策略与数据源）
 ```
 
 ---
@@ -127,6 +133,23 @@ dev.caliper.bench/
 | `peak_temp_delta_c` | `Option<f64>` | 相对基线批次的峰值温差（`target_peak_temp_c - baseline_peak_temp_c`，°C，负值表示降温） |
 | `ccd_temp_delta_c` | `Option<f64>` | 来自 `TelemetrySummary.ccd_temp_delta_c` 的双 CCD 温差（°C） |
 | `clock_stretching_suspect` | `bool` | 本批次内有效/表显频率比异常或跨批次同频掉分触发的时钟拉伸标记 |
+
+### 2.7 `AppConfig`（`<data_dir>/config.json` 应用首选项）
+
+采用 `#[serde(default)]` 与宽松反序列化，确保旧版本配置文件升级无损：
+
+| 字段 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `schema_version` | `u32` | `1` | Schema 版本号 |
+| `theme` | `ThemePreference` | `"system"` | 主题模式：`system` / `dark` / `light` |
+| `language` | `LanguagePreference` | `"system"` | 界面语言：`system`（跟随系统） / `zh_cn`（简体中文） / `en`（English），非法值自动回退至 `system` |
+| `default_iterations` | `usize` | `3` | 默认每项测试迭代次数（`1..=20`） |
+| `cooldown_ms` | `u64` | `500` | 测试项间冷却间隔毫秒（`0..=60000`） |
+| `quick_mode` | `bool` | `false` | 默认是否启用快速模式 |
+| `enable_telemetry` | `bool` | `true` | 默认是否启用实时遥测 |
+| `storage_dir` | `Option<String>` | `None` | 存储测试暂存目录覆盖 |
+| `gpu_adapter_filter` | `Option<String>` | `None` | GPU 适配器名称筛选关键词 |
+| `argus_history_dir` | `Option<String>` | `None` | Argus `.hist` 历史目录覆盖 |
 
 ---
 
