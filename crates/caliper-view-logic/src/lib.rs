@@ -1,15 +1,27 @@
+pub mod chart_helpers;
 pub mod runtime;
+pub mod sample_data;
+pub mod telemetry_timeline;
 
+pub use chart_helpers::{
+    LineHoverEntry, LineHoverSlice, RadarAxisLeader, ScatterXAxis, TooltipMetricRow, TooltipTone,
+    WorkloadOption, align_line_hover_slice, build_capability_radar, classify_capability_dimension,
+    direction_hint, format_axis_tick, format_bar_tooltip_rows, format_chart_value,
+    format_scatter_tooltip_rows, list_curve_workloads, list_scatter_workloads,
+    padded_linear_domain, summarize_radar_leaders,
+};
 pub use runtime::{
     RunProgressView, compute_run_progress, format_compact_telemetry, format_compact_telemetry_bar,
     format_tags, normalize_optional_setting, parse_cooldown_ms, parse_tags, resolve_batch_label,
 };
+pub use sample_data::{sample_comparison_report, sample_telemetry_streams, sample_tuning_batches};
+pub use telemetry_timeline::{
+    TelemetryTimelineMetric, build_telemetry_timeline_chart, list_available_telemetry_metrics,
+};
 
 use caliper_core::{
-    BenchmarkBatch, ComparisonReport, HardwareFingerprint, MetricUnit, SCHEMA_VERSION, ScenarioId,
-    ScoreDirection, SeriesPoint, Significance, Subsystem, TelemetrySummary, VerificationStatus,
-    WorkloadResult, compare_batches, compute_sample_stats, normalized_score,
-    weighted_geometric_mean,
+    BenchmarkBatch, ComparisonReport, MetricUnit, ScoreDirection, SeriesPoint, Significance,
+    Subsystem,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -31,6 +43,12 @@ pub struct BarSeriesItem {
     pub color_hex: u32,
     pub raw_value: f64,
     pub display_value: String,
+    #[serde(default)]
+    pub normalized_score: f64,
+    #[serde(default)]
+    pub cv_percent: f64,
+    #[serde(default)]
+    pub delta_percent: f64,
     /// Relative bar length in `0.0..=1.0` where max score in this row = 1.0.
     pub fill_ratio: f64,
     pub delta_label: String,
@@ -162,6 +180,9 @@ pub fn build_grouped_bar_chart(report: &ComparisonReport) -> GroupedBarChartMode
                         color_hex: BATCH_PALETTE_HEX[idx % BATCH_PALETTE_HEX.len()],
                         raw_value: e.value,
                         display_value: format_metric(e.value, row.unit),
+                        normalized_score: e.normalized_score,
+                        cv_percent: e.cv_percent,
+                        delta_percent: e.delta_percent,
                         fill_ratio: (e.normalized_score / max_score).clamp(0.02, 1.0),
                         delta_label,
                         significance: e.significance,
@@ -533,195 +554,62 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Illustrative multi-batch tuning dataset used by the desktop preview when no local runs exist yet.
-pub fn sample_tuning_batches() -> Vec<BenchmarkBatch> {
-    let make = |id: &str,
-                label: &str,
-                ram_mt: u32,
-                power_plan: &str,
-                sc: f64,
-                gemm: f64,
-                bw: f64,
-                lat: f64,
-                temp: f64,
-                watts: f64|
-     -> BenchmarkBatch {
-        let mk_res = |wid: &str,
-                      name: &str,
-                      sub: Subsystem,
-                      unit: MetricUnit,
-                      dir: ScoreDirection,
-                      val: f64,
-                      ref_v: f64| {
-            let samples = vec![val * 0.996, val, val * 1.004];
-            let summary = compute_sample_stats(&samples);
-            WorkloadResult {
-                workload_id: wid.into(),
-                display_name: name.into(),
-                subsystem: sub,
-                unit,
-                direction: dir,
-                samples,
-                summary,
-                normalized_score: normalized_score(val, ref_v, dir),
-                duration_ms: 1500,
-                verification: VerificationStatus::Passed {
-                    checksum: "verified".into(),
-                },
-                started_at_utc: None,
-                ended_at_utc: None,
-                telemetry: Some(TelemetrySummary {
-                    avg_cpu_temp_c: Some(temp - 4.0),
-                    peak_cpu_temp_c: Some(temp),
-                    avg_cpu_power_w: Some(watts),
-                    peak_cpu_power_w: Some(watts + 6.0),
-                    ..Default::default()
-                }),
-                series_points: vec![],
-                attributes: BTreeMap::new(),
-                extra_metrics: BTreeMap::new(),
-            }
-        };
-
-        let results = vec![
-            mk_res(
-                "cpu.scalar_boost.v1",
-                "CPU Single-Core Boost",
-                Subsystem::Cpu,
-                MetricUnit::Points,
-                ScoreDirection::HigherIsBetter,
-                sc,
-                1000.0,
-            ),
-            mk_res(
-                "cpu.fp64_gemm_mt.v1",
-                "CPU Multi-Core FP64 GEMM",
-                Subsystem::Cpu,
-                MetricUnit::Gflops,
-                ScoreDirection::HigherIsBetter,
-                gemm,
-                120.0,
-            ),
-            mk_res(
-                "mem.stream_triad.v1",
-                "Memory STREAM Triad",
-                Subsystem::Memory,
-                MetricUnit::GbPerSec,
-                ScoreDirection::HigherIsBetter,
-                bw,
-                50.0,
-            ),
-            mk_res(
-                "mem.pointer_chase_latency.v1",
-                "Memory Random Latency",
-                Subsystem::Memory,
-                MetricUnit::Nanoseconds,
-                ScoreDirection::LowerIsBetter,
-                lat,
-                75.0,
-            ),
-        ];
-
-        let composite = weighted_geometric_mean(&[
-            (results[0].normalized_score, 0.25),
-            (results[1].normalized_score, 0.35),
-            (results[2].normalized_score, 0.20),
-            (results[3].normalized_score, 0.20),
-        ]);
-
-        BenchmarkBatch {
-            schema_version: SCHEMA_VERSION,
-            id: id.into(),
-            label: label.into(),
-            tags: vec!["demo".into()],
-            notes: "Sample tuning comparison batch".into(),
-            scenario_id: ScenarioId::OverclockTuning,
-            created_at_utc: "2026-12-14T08:00:00Z".into(),
-            app_version: env!("CARGO_PKG_VERSION").into(),
-            hardware: HardwareFingerprint {
-                cpu_model: "AMD Ryzen 9 9950X 16-Core Processor".into(),
-                physical_cores: 16,
-                logical_processors: 32,
-                motherboard_vendor: "ASUSTeK COMPUTER INC.".into(),
-                motherboard_product: "TUF GAMING B850M-PLUS WIFI".into(),
-                bios_version: "1402".into(),
-                memory_total_gib: 64.0,
-                memory_configured_mt_s: Some(ram_mt),
-                memory_dimm_count: Some(2),
-                gpu_adapters: vec!["NVIDIA GeForce RTX 5070".into()],
-                storage_devices: vec!["Samsung SSD 9100 PRO 1TB".into()],
-                os_version: "Windows 11".into(),
-                power_plan: power_plan.into(),
-            },
-            results,
-            composite_score: composite,
-            warnings: vec![],
-        }
-    };
-
-    vec![
-        make(
-            "sample-01",
-            "BIOS 1402 | Stock 4800",
-            4800,
-            "High Performance",
-            1180.0,
-            192.0,
-            56.2,
-            81.5,
-            95.5,
-            196.0,
-        ),
-        make(
-            "sample-02",
-            "BIOS 1402 | EXPO 6000 + PTM7950",
-            6000,
-            "Balanced",
-            1205.0,
-            201.0,
-            71.4,
-            66.8,
-            86.2,
-            195.0,
-        ),
-        make(
-            "sample-03",
-            "BIOS 1402 | EXPO 6000 + CO -15",
-            6000,
-            "Balanced",
-            1242.0,
-            214.5,
-            72.1,
-            65.4,
-            81.4,
-            182.0,
-        ),
-    ]
-}
-
-pub fn sample_comparison_report() -> ComparisonReport {
-    let batches = sample_tuning_batches();
-    compare_batches(&batches, "sample-01").expect("sample batches always compare")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use caliper_core::{
+        TelemetrySample, VerificationStatus, WorkloadResult, compare_batches, compute_sample_stats,
+        normalized_score,
+    };
 
     #[test]
     fn builds_grouped_bar_and_radar_models_from_sample_batches() {
         let report = sample_comparison_report();
         let bars = build_grouped_bar_chart(&report);
-        assert_eq!(bars.rows.len(), 4);
+        assert_eq!(bars.rows.len(), 9);
         assert_eq!(bars.rows[0].bars.len(), 3);
         assert_eq!(bars.rows[0].bars[0].delta_label, "BASE");
+        assert!(bars.rows[0].bars[0].normalized_score > 0.0);
 
-        let radar = build_subsystem_radar(&report);
-        assert_eq!(radar.axes.len(), 2); // CPU + Memory
-        for axis in &radar.axes {
+        let sub_radar = build_subsystem_radar(&report);
+        assert_eq!(sub_radar.axes.len(), 4); // CPU + GPU + Memory + Storage
+        for axis in &sub_radar.axes {
             assert_eq!(axis.batch_values.len(), 3);
             assert!(axis.batch_values.iter().any(|v| (*v - 100.0).abs() < 1e-6));
         }
+
+        let cap_radar = build_capability_radar(&report);
+        assert_eq!(cap_radar.axes.len(), 6);
+        let cap_labels: Vec<&str> = cap_radar
+            .axes
+            .iter()
+            .map(|a| a.axis_label.as_str())
+            .collect();
+        assert_eq!(
+            cap_labels,
+            vec![
+                "CPU Single-Core",
+                "CPU Multi-Core",
+                "Memory Bandwidth",
+                "Memory Latency",
+                "GPU Compute",
+                "Storage I/O"
+            ]
+        );
+        for axis in &cap_radar.axes {
+            assert_eq!(axis.batch_values.len(), 3);
+            let max_v = axis
+                .batch_values
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert!((max_v - 100.0).abs() < 1e-6);
+            assert!(axis.batch_values.iter().all(|v| *v > 0.0 && *v <= 100.0));
+        }
+
+        let leaders = summarize_radar_leaders(&cap_radar);
+        assert_eq!(leaders.len(), 6);
+        assert_eq!(leaders[0].leader_label, "BIOS 1402 | EXPO 6000 + CO -15");
 
         let txt = render_comparison_text(&report);
         assert!(txt.contains("BIOS 1402 | EXPO 6000 + CO -15"));
@@ -731,6 +619,10 @@ mod tests {
     #[test]
     fn builds_multi_batch_series_line_chart_and_returns_none_when_absent() {
         let mut batches = sample_tuning_batches();
+        for b in &mut batches {
+            b.results
+                .retain(|r| r.workload_id != "cpu.thread_scaling.v1");
+        }
         assert!(build_series_line_chart(&batches, "cpu.thread_scaling.v1").is_none());
 
         let mk_scaling_result = |scale: f64| -> WorkloadResult {
@@ -803,6 +695,10 @@ mod tests {
     #[test]
     fn builds_multi_batch_cache_latency_ladder_line_chart() {
         let mut batches = sample_tuning_batches();
+        for b in &mut batches {
+            b.results
+                .retain(|r| r.workload_id != "mem.cache_latency_ladder.v1");
+        }
         assert!(build_series_line_chart(&batches, "mem.cache_latency_ladder.v1").is_none());
 
         let mk_ladder = |latencies: [f64; 8]| -> WorkloadResult {
@@ -1124,5 +1020,229 @@ mod tests {
         assert!(scatter.score_max > scatter.score_min);
 
         assert!(build_efficiency_scatter(&batches, "nonexistent.workload").is_none());
+    }
+
+    #[test]
+    fn capability_radar_omits_missing_dimensions_and_classifies_all_six_buckets() {
+        assert_eq!(
+            classify_capability_dimension("cpu.scalar_boost.v1"),
+            Some("CPU Single-Core")
+        );
+        assert_eq!(
+            classify_capability_dimension("cpu.fp64_gemm_mt.v2"),
+            Some("CPU Multi-Core")
+        );
+        assert_eq!(
+            classify_capability_dimension("cpu.fft_mt.v1"),
+            Some("CPU Multi-Core")
+        );
+        assert_eq!(
+            classify_capability_dimension("cpu.compression_mix.v1"),
+            Some("CPU Multi-Core")
+        );
+        assert_eq!(
+            classify_capability_dimension("llm.decode_q4_cpu.v1"),
+            Some("Memory Bandwidth")
+        );
+        assert_eq!(
+            classify_capability_dimension("mem.cache_latency_ladder.v1"),
+            Some("Memory Latency")
+        );
+        assert_eq!(
+            classify_capability_dimension("llm.decode_q4_gpu.v1"),
+            Some("GPU Compute")
+        );
+        assert_eq!(
+            classify_capability_dimension("storage.seq1m_q8t1.v1"),
+            Some("Storage I/O")
+        );
+        assert_eq!(classify_capability_dimension("unknown.custom.v1"), None);
+
+        // Strip GPU and Storage workloads -> capability radar should gracefully output 4 axes.
+        let mut batches = sample_tuning_batches();
+        for b in &mut batches {
+            b.results
+                .retain(|r| r.subsystem != Subsystem::Gpu && r.subsystem != Subsystem::Storage);
+        }
+        let report = compare_batches(&batches, "sample-01").expect("partial report");
+        let radar = build_capability_radar(&report);
+        let labels: Vec<&str> = radar.axes.iter().map(|a| a.axis_label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "CPU Single-Core",
+                "CPU Multi-Core",
+                "Memory Bandwidth",
+                "Memory Latency"
+            ]
+        );
+    }
+
+    #[test]
+    fn builds_telemetry_timeline_aligned_by_relative_seconds_with_missing_sensor_tolerance() {
+        let batches = sample_tuning_batches();
+        let stream_a = vec![
+            TelemetrySample {
+                elapsed_ms: 10_000,
+                workload_id: Some("cpu.fp64_gemm_mt.v1".into()),
+                cpu_temp_c: Some(70.0),
+                cpu_clock_mhz: Some(5000.0),
+                cpu_power_w: Some(180.0),
+                ..Default::default()
+            },
+            TelemetrySample {
+                elapsed_ms: 11_000,
+                workload_id: Some("cpu.fp64_gemm_mt.v1".into()),
+                cpu_temp_c: Some(82.0),
+                cpu_clock_mhz: Some(4950.0),
+                cpu_power_w: Some(192.0),
+                ..Default::default()
+            },
+            TelemetrySample {
+                elapsed_ms: 12_000,
+                workload_id: Some("other.workload".into()),
+                cpu_temp_c: Some(45.0),
+                ..Default::default()
+            },
+        ];
+        // Batch 1 lacks CPU temp sensor completely -> should be skipped while preserving palette index for batch 2.
+        let stream_b = vec![TelemetrySample {
+            elapsed_ms: 500,
+            workload_id: Some("cpu.fp64_gemm_mt.v1".into()),
+            cpu_temp_c: None,
+            cpu_power_w: Some(185.0),
+            ..Default::default()
+        }];
+        let stream_c = vec![
+            TelemetrySample {
+                elapsed_ms: 2_500,
+                workload_id: Some("cpu.fp64_gemm_mt.v1".into()),
+                cpu_temp_c: Some(64.0),
+                cpu_effective_clock_mhz: Some(5220.0),
+                cpu_power_w: Some(170.0),
+                ..Default::default()
+            },
+            TelemetrySample {
+                elapsed_ms: 3_500,
+                workload_id: Some("cpu.fp64_gemm_mt.v1".into()),
+                cpu_temp_c: Some(76.0),
+                cpu_effective_clock_mhz: Some(5210.0),
+                cpu_power_w: Some(175.0),
+                ..Default::default()
+            },
+        ];
+
+        let refs: Vec<(&BenchmarkBatch, &[TelemetrySample])> = vec![
+            (&batches[0], &stream_a),
+            (&batches[1], &stream_b),
+            (&batches[2], &stream_c),
+        ];
+
+        let chart = build_telemetry_timeline_chart(
+            &refs,
+            Some("cpu.fp64_gemm_mt.v1"),
+            TelemetryTimelineMetric::CpuTempC,
+        )
+        .expect("telemetry temp timeline");
+
+        assert_eq!(chart.unit_symbol, "°C");
+        assert_eq!(chart.direction, ScoreDirection::LowerIsBetter);
+        assert_eq!(chart.x_labels, vec!["0s", "1s"]);
+        assert_eq!(chart.series.len(), 2);
+        assert_eq!(chart.series[0].batch_id, "sample-01");
+        assert_eq!(chart.series[0].color_hex, BATCH_PALETTE_HEX[0]);
+        assert_eq!(chart.series[1].batch_id, "sample-03");
+        assert_eq!(chart.series[1].color_hex, BATCH_PALETTE_HEX[2]);
+        assert!((chart.y_min - 64.0).abs() < 1e-6);
+        assert!((chart.y_max - 82.0).abs() < 1e-6);
+
+        // GPU temp absent across all streams -> returns None without panicking.
+        assert!(
+            build_telemetry_timeline_chart(
+                &refs,
+                Some("cpu.fp64_gemm_mt.v1"),
+                TelemetryTimelineMetric::GpuTempC,
+            )
+            .is_none()
+        );
+
+        let avail = list_available_telemetry_metrics(&refs, Some("cpu.fp64_gemm_mt.v1"));
+        assert_eq!(
+            avail,
+            vec![
+                TelemetryTimelineMetric::CpuTempC,
+                TelemetryTimelineMetric::CpuClockMhz,
+                TelemetryTimelineMetric::CpuPowerW,
+            ]
+        );
+    }
+
+    #[test]
+    fn selectors_hover_alignment_and_upgraded_sample_dataset_cover_all_four_charts() {
+        let batches = sample_tuning_batches();
+        let report = sample_comparison_report();
+        let sample_streams = sample_telemetry_streams();
+
+        // 1. Grouped bar + tooltip formatting
+        let bar_model = build_grouped_bar_chart(&report);
+        assert!(bar_model.rows.len() >= 8);
+        let gemm_bar = &bar_model.rows[1].bars[2];
+        let bar_tooltip = format_bar_tooltip_rows(gemm_bar);
+        assert!(bar_tooltip.iter().any(|r| r.label == "Raw Value"));
+        assert!(bar_tooltip.iter().any(|r| r.label == "Normalized Score"));
+        assert!(bar_tooltip.iter().any(|r| r.label == "Perf / Watt"));
+        assert!(bar_tooltip.iter().any(|r| r.label == "Peak Temp"));
+        assert!(bar_tooltip.iter().any(|r| r.label == "CCD Delta"));
+
+        // 2. Curve workloads + multi-line hover alignment + telemetry timelines
+        let curve_opts = list_curve_workloads(&batches);
+        assert_eq!(curve_opts.len(), 2);
+        assert_eq!(curve_opts[0].workload_id, "cpu.thread_scaling.v1");
+        assert_eq!(curve_opts[1].workload_id, "mem.cache_latency_ladder.v1");
+
+        let scaling_chart =
+            build_series_line_chart(&batches, "cpu.thread_scaling.v1").expect("thread scaling");
+        assert_eq!(scaling_chart.series.len(), 3);
+        let hover_slice = align_line_hover_slice(&scaling_chart, 5, Some("sample-01"))
+            .expect("hover slice at 32T");
+        assert_eq!(hover_slice.x_label, "32T");
+        assert_eq!(hover_slice.entries.len(), 3);
+        assert_eq!(hover_slice.entries[0].delta_text.as_deref(), Some("BASE"));
+        assert!(
+            hover_slice.entries[2]
+                .delta_text
+                .as_deref()
+                .unwrap()
+                .starts_with('+')
+        );
+
+        let stream_refs: Vec<(&BenchmarkBatch, &[TelemetrySample])> = batches
+            .iter()
+            .map(|b| {
+                let s = sample_streams.get(&b.id).map(Vec::as_slice).unwrap_or(&[]);
+                (b, s)
+            })
+            .collect();
+        for metric in TelemetryTimelineMetric::ALL {
+            let timeline = build_telemetry_timeline_chart(&stream_refs, None, metric)
+                .unwrap_or_else(|| panic!("sample telemetry missing {metric:?}"));
+            assert_eq!(timeline.series.len(), 3);
+            assert!(timeline.x_labels.len() >= 10);
+        }
+
+        // 3. Six-dimension capability radar
+        let radar = build_capability_radar(&report);
+        assert_eq!(radar.axes.len(), 6);
+
+        // 4. Scatter workloads + efficiency scatter + tooltip formatting
+        let scatter_opts = list_scatter_workloads(&batches);
+        assert!(scatter_opts.len() >= 6);
+        let scatter =
+            build_efficiency_scatter(&batches, "gpu.fp32_compute.v1").expect("gpu scatter");
+        assert_eq!(scatter.points.len(), 3);
+        let scatter_rows = format_scatter_tooltip_rows(&scatter.points[2]);
+        assert!(scatter_rows.iter().any(|r| r.label == "Perf / Watt"));
+        assert!(scatter_rows.iter().any(|r| r.label == "Avg Power"));
+        assert!(scatter_rows.iter().any(|r| r.label == "Peak Temp"));
     }
 }

@@ -3,6 +3,7 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod charts;
 mod pages;
 mod runner;
 
@@ -10,6 +11,7 @@ use app::CaliperApp;
 use gpui_kit::*;
 
 fn main() {
+    let smoke_compare = std::env::args().any(|arg| arg == "--smoke-compare");
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -23,9 +25,12 @@ fn main() {
                 }),
                 ..Default::default()
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
+            let (_, app_entity) = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| CaliperApp::new(window, cx))
             })
             .expect("failed to open Caliper window");
+            if smoke_compare {
+                app_entity.update(cx, |app, cx| app.start_smoke_compare_walkthrough(cx));
+            }
         });
 }

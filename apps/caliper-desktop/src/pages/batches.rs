@@ -148,19 +148,16 @@ fn render_batch_row(
                         .font_semibold()
                         .text_color(theme.foreground),
                 )
-                .child(
+                .child({
+                    let batch_id = batch.id.clone();
                     Button::new(("batch-compare-btn", idx))
                         .outline()
                         .small()
                         .label("Compare")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.persisted_batches.len() >= 2 {
-                                this.baseline_idx = idx;
-                            }
-                            this.active_tab = ActiveTab::Compare;
-                            cx.notify();
-                        })),
-                ),
+                            this.focus_batch_in_compare(batch_id.clone(), cx);
+                        }))
+                }),
         )
 }
 

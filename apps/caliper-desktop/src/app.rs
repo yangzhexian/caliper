@@ -2,13 +2,13 @@ use crate::pages;
 use crate::runner::{RunEvent, RunRequest, spawn_scenario_run};
 use caliper_core::{
     AppConfig, BatchStore, BenchmarkBatch, ComparisonReport, HardwareFingerprint, ScenarioId,
-    TelemetrySummary, ThemePreference, compare_batches, default_data_dir, find_scenario,
-    load_app_config, save_app_config,
+    TelemetrySample, TelemetrySummary, ThemePreference, compare_batches, default_data_dir,
+    find_scenario, load_app_config, save_app_config,
 };
 use caliper_telemetry::collect_hardware_fingerprint;
 use caliper_view_logic::{
-    normalize_optional_setting, parse_cooldown_ms, parse_tags, resolve_batch_label,
-    sample_tuning_batches,
+    ScatterXAxis, TelemetryTimelineMetric, normalize_optional_setting, parse_cooldown_ms,
+    parse_tags, resolve_batch_label, sample_telemetry_streams, sample_tuning_batches,
 };
 use caliper_workloads::RunConfig;
 use gpui_kit::component::button::*;
@@ -18,8 +18,13 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::*;
 use gpui_kit::*;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+
+pub const MIN_COMPARE_BATCHES: usize = 2;
+pub const MAX_COMPARE_BATCHES: usize = 6;
+const DEFAULT_COMPARE_COUNT: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -27,6 +32,20 @@ pub enum ActiveTab {
     Compare,
     Batches,
     Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CompareChartMode {
+    GroupedBar,
+    MultiLine,
+    Radar,
+    Scatter,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum LineChartSource {
+    Workload(String),
+    Telemetry(TelemetryTimelineMetric),
 }
 
 pub struct CaliperApp {
@@ -37,7 +56,15 @@ pub struct CaliperApp {
     pub hardware_ready: bool,
     pub persisted_batches: Vec<BenchmarkBatch>,
     sample_batches: Vec<BenchmarkBatch>,
-    pub baseline_idx: usize,
+    sample_telemetry_cache: BTreeMap<String, Vec<TelemetrySample>>,
+    pub telemetry_stream_cache: HashMap<String, Vec<TelemetrySample>>,
+    pub selected_compare_ids: Vec<String>,
+    pub baseline_batch_id: Option<String>,
+    pub force_sample_preview: bool,
+    pub compare_chart_mode: CompareChartMode,
+    pub selected_line_source: Option<LineChartSource>,
+    pub selected_scatter_workload: Option<String>,
+    pub scatter_x_axis: ScatterXAxis,
 
     pub selected_scenario: ScenarioId,
     pub label_input: Entity<InputState>,
@@ -76,6 +103,7 @@ impl CaliperApp {
             .and_then(|s| s.load_all())
             .unwrap_or_default();
         let sample_batches = sample_tuning_batches();
+        let sample_telemetry_cache = sample_telemetry_streams();
 
         let label_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("BIOS 1402 | EXPO 6000 | CO -15"));
@@ -147,7 +175,7 @@ impl CaliperApp {
             ..Default::default()
         };
 
-        Self {
+        let mut app = Self {
             active_tab: ActiveTab::Run,
             data_dir,
             run_quick_mode: config.quick_mode,
@@ -157,7 +185,15 @@ impl CaliperApp {
             hardware_ready: false,
             persisted_batches,
             sample_batches,
-            baseline_idx: 0,
+            sample_telemetry_cache,
+            telemetry_stream_cache: HashMap::new(),
+            selected_compare_ids: Vec::new(),
+            baseline_batch_id: None,
+            force_sample_preview: false,
+            compare_chart_mode: CompareChartMode::GroupedBar,
+            selected_line_source: None,
+            selected_scatter_workload: None,
+            scatter_x_axis: ScatterXAxis::AvgPowerW,
             selected_scenario: ScenarioId::OverclockTuning,
             label_input,
             tags_input,
@@ -179,33 +215,314 @@ impl CaliperApp {
             settings_notice: None,
             _appearance_sub: appearance_sub,
             _hardware_task: Some(hardware_task),
-        }
+        };
+        app.sync_compare_selection();
+        app
     }
 
-    pub fn compare_batches_slice(&self) -> (&[BenchmarkBatch], bool) {
-        if self.persisted_batches.len() >= 2 {
+    /// Returns the active batch pool (persisted vs sample preview) and whether sample mode is active.
+    pub fn compare_pool(&self) -> (&[BenchmarkBatch], bool) {
+        if !self.force_sample_preview && self.persisted_batches.len() >= MIN_COMPARE_BATCHES {
             (&self.persisted_batches, false)
         } else {
             (&self.sample_batches, true)
         }
     }
 
+    /// Returns the currently selected `2..=6` batches in deterministic pool order.
+    pub fn selected_compare_batches(&self) -> (Vec<BenchmarkBatch>, bool) {
+        let (pool, using_sample) = self.compare_pool();
+        let selected: Vec<BenchmarkBatch> = pool
+            .iter()
+            .filter(|b| self.selected_compare_ids.iter().any(|id| id == &b.id))
+            .cloned()
+            .collect();
+        if selected.len() >= MIN_COMPARE_BATCHES {
+            (selected, using_sample)
+        } else {
+            let take = pool.len().min(DEFAULT_COMPARE_COUNT);
+            let start = pool.len().saturating_sub(take);
+            (pool[start..].to_vec(), using_sample)
+        }
+    }
+
+    pub fn active_baseline_id<'a>(&self, selected: &'a [BenchmarkBatch]) -> Option<&'a str> {
+        if let Some(ref bid) = self.baseline_batch_id
+            && let Some(found) = selected.iter().find(|b| &b.id == bid)
+        {
+            return Some(found.id.as_str());
+        }
+        selected.first().map(|b| b.id.as_str())
+    }
+
     pub fn current_report(&self) -> Option<ComparisonReport> {
-        let (batches, _) = self.compare_batches_slice();
-        let idx = self.baseline_idx.min(batches.len().saturating_sub(1));
-        let base = batches.get(idx)?;
-        compare_batches(batches, &base.id)
+        let (selected, _) = self.selected_compare_batches();
+        let base_id = self.active_baseline_id(&selected)?;
+        compare_batches(&selected, base_id)
+    }
+
+    /// Returns cached in-memory telemetry streams for `selected` batches.
+    /// Never performs disk I/O (safe to call from `Render::render`).
+    pub fn cached_telemetry_streams<'a>(
+        &'a self,
+        selected: &'a [BenchmarkBatch],
+        using_sample: bool,
+    ) -> Vec<(&'a BenchmarkBatch, &'a [TelemetrySample])> {
+        selected
+            .iter()
+            .map(|batch| {
+                let slice = if using_sample {
+                    self.sample_telemetry_cache
+                        .get(&batch.id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                } else {
+                    self.telemetry_stream_cache
+                        .get(&batch.id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                };
+                (batch, slice)
+            })
+            .collect()
+    }
+
+    fn sync_compare_selection(&mut self) {
+        let (pool, using_sample) = self.compare_pool();
+        let valid_ids: Vec<String> = pool.iter().map(|b| b.id.clone()).collect();
+        self.selected_compare_ids
+            .retain(|id| valid_ids.iter().any(|v| v == id));
+
+        if self.selected_compare_ids.len() < MIN_COMPARE_BATCHES {
+            let take = valid_ids.len().min(DEFAULT_COMPARE_COUNT);
+            let start = valid_ids.len().saturating_sub(take);
+            self.selected_compare_ids = valid_ids[start..].to_vec();
+        } else if self.selected_compare_ids.len() > MAX_COMPARE_BATCHES {
+            self.selected_compare_ids.truncate(MAX_COMPARE_BATCHES);
+        }
+
+        let base_valid = self
+            .baseline_batch_id
+            .as_ref()
+            .is_some_and(|bid| self.selected_compare_ids.iter().any(|id| id == bid));
+        if !base_valid {
+            self.baseline_batch_id = self.selected_compare_ids.first().cloned();
+        }
+
+        if !using_sample {
+            let ids = self.selected_compare_ids.clone();
+            self.ensure_telemetry_cached_for(&ids);
+        }
+    }
+
+    fn ensure_telemetry_cached_for(&mut self, batch_ids: &[String]) {
+        let missing: Vec<String> = batch_ids
+            .iter()
+            .filter(|id| !self.telemetry_stream_cache.contains_key(*id))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let Ok(store) = BatchStore::open(&self.data_dir) else {
+            return;
+        };
+        for id in missing {
+            let samples = store.load_telemetry_stream(&id).unwrap_or_default();
+            self.telemetry_stream_cache.insert(id, samples);
+        }
+    }
+
+    pub fn toggle_compare_batch(&mut self, batch_id: String, cx: &mut Context<Self>) {
+        if let Some(pos) = self
+            .selected_compare_ids
+            .iter()
+            .position(|id| id == &batch_id)
+        {
+            if self.selected_compare_ids.len() <= MIN_COMPARE_BATCHES {
+                return;
+            }
+            self.selected_compare_ids.remove(pos);
+            if self.baseline_batch_id.as_deref() == Some(batch_id.as_str()) {
+                self.baseline_batch_id = self.selected_compare_ids.first().cloned();
+            }
+        } else {
+            if self.selected_compare_ids.len() >= MAX_COMPARE_BATCHES {
+                return;
+            }
+            self.selected_compare_ids.push(batch_id.clone());
+            if !self.compare_pool().1 {
+                self.ensure_telemetry_cached_for(&[batch_id]);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_baseline_batch(&mut self, batch_id: String, cx: &mut Context<Self>) {
+        if !self.selected_compare_ids.iter().any(|id| id == &batch_id) {
+            if self.selected_compare_ids.len() >= MAX_COMPARE_BATCHES {
+                if let Some(drop_pos) = self
+                    .selected_compare_ids
+                    .iter()
+                    .rposition(|id| self.baseline_batch_id.as_deref() != Some(id.as_str()))
+                {
+                    self.selected_compare_ids.remove(drop_pos);
+                } else {
+                    self.selected_compare_ids.pop();
+                }
+            }
+            self.selected_compare_ids.push(batch_id.clone());
+        }
+        self.baseline_batch_id = Some(batch_id.clone());
+        if !self.compare_pool().1 {
+            self.ensure_telemetry_cached_for(&[batch_id]);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_sample_preview(&mut self, cx: &mut Context<Self>) {
+        self.force_sample_preview = !self.force_sample_preview;
+        self.selected_compare_ids.clear();
+        self.baseline_batch_id = None;
+        self.selected_line_source = None;
+        self.selected_scatter_workload = None;
+        self.sync_compare_selection();
+        cx.notify();
+    }
+
+    pub fn focus_batch_in_compare(&mut self, batch_id: String, cx: &mut Context<Self>) {
+        if self.persisted_batches.len() >= MIN_COMPARE_BATCHES {
+            self.force_sample_preview = false;
+            self.sync_compare_selection();
+            self.set_baseline_batch(batch_id, cx);
+        }
+        self.active_tab = ActiveTab::Compare;
+        cx.notify();
     }
 
     pub fn reload_batches(&mut self, cx: &mut Context<Self>) {
         if let Ok(loaded) = BatchStore::open(&self.data_dir).and_then(|s| s.load_all()) {
             self.persisted_batches = loaded;
-            let (batches, _) = self.compare_batches_slice();
-            if self.baseline_idx >= batches.len() {
-                self.baseline_idx = 0;
-            }
+            self.telemetry_stream_cache.clear();
+            self.sync_compare_selection();
             cx.notify();
         }
+    }
+
+    /// Automated smoke walkthrough (`--smoke-compare`): cycles all 4 Compare chart modes
+    /// across Dark and Light themes on the real GPU renderer, then exits cleanly.
+    pub fn start_smoke_compare_walkthrough(&mut self, cx: &mut Context<Self>) {
+        let steps: Vec<(
+            ThemePreference,
+            CompareChartMode,
+            Option<LineChartSource>,
+            ScatterXAxis,
+        )> = vec![
+            (
+                ThemePreference::Dark,
+                CompareChartMode::GroupedBar,
+                None,
+                ScatterXAxis::AvgPowerW,
+            ),
+            (
+                ThemePreference::Dark,
+                CompareChartMode::MultiLine,
+                Some(LineChartSource::Workload("cpu.thread_scaling.v1".into())),
+                ScatterXAxis::AvgPowerW,
+            ),
+            (
+                ThemePreference::Dark,
+                CompareChartMode::MultiLine,
+                Some(LineChartSource::Workload(
+                    "mem.cache_latency_ladder.v1".into(),
+                )),
+                ScatterXAxis::AvgPowerW,
+            ),
+            (
+                ThemePreference::Dark,
+                CompareChartMode::MultiLine,
+                Some(LineChartSource::Telemetry(
+                    TelemetryTimelineMetric::CpuTempC,
+                )),
+                ScatterXAxis::AvgPowerW,
+            ),
+            (
+                ThemePreference::Dark,
+                CompareChartMode::Radar,
+                None,
+                ScatterXAxis::AvgPowerW,
+            ),
+            (
+                ThemePreference::Dark,
+                CompareChartMode::Scatter,
+                None,
+                ScatterXAxis::AvgPowerW,
+            ),
+            (
+                ThemePreference::Dark,
+                CompareChartMode::Scatter,
+                None,
+                ScatterXAxis::PeakTempC,
+            ),
+            (
+                ThemePreference::Light,
+                CompareChartMode::GroupedBar,
+                None,
+                ScatterXAxis::AvgPowerW,
+            ),
+            (
+                ThemePreference::Light,
+                CompareChartMode::MultiLine,
+                Some(LineChartSource::Telemetry(
+                    TelemetryTimelineMetric::CpuPowerW,
+                )),
+                ScatterXAxis::AvgPowerW,
+            ),
+            (
+                ThemePreference::Light,
+                CompareChartMode::Radar,
+                None,
+                ScatterXAxis::AvgPowerW,
+            ),
+            (
+                ThemePreference::Light,
+                CompareChartMode::Scatter,
+                None,
+                ScatterXAxis::AvgPowerW,
+            ),
+            (
+                ThemePreference::Light,
+                CompareChartMode::Scatter,
+                None,
+                ScatterXAxis::PeakTempC,
+            ),
+        ];
+
+        let task = cx.spawn(async move |this, cx| {
+            for (theme, mode, line_src, x_axis) in steps {
+                let _ = this.update(cx, |app, cx| {
+                    app.active_tab = ActiveTab::Compare;
+                    if !app.compare_pool().1 {
+                        app.force_sample_preview = true;
+                        app.sync_compare_selection();
+                    }
+                    app.compare_chart_mode = mode;
+                    app.selected_line_source = line_src;
+                    app.scatter_x_axis = x_axis;
+                    let target_mode = match theme {
+                        ThemePreference::Light => ThemeMode::Light,
+                        _ => ThemeMode::Dark,
+                    };
+                    Theme::change(target_mode, None, cx);
+                    cx.notify();
+                });
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+            }
+            cx.update(|cx| cx.quit());
+        });
+        task.detach();
     }
 
     pub fn set_theme_preference(
@@ -450,6 +767,11 @@ impl CaliperApp {
                 }
                 if let Ok(all) = store.load_all() {
                     self.persisted_batches = all;
+                    if !output.telemetry_samples.is_empty() {
+                        self.telemetry_stream_cache
+                            .insert(output.batch.id.clone(), output.telemetry_samples);
+                    }
+                    self.sync_compare_selection();
                 }
             }
             Err(err) => {
