@@ -32,12 +32,59 @@ impl ThemePreference {
     }
 }
 
+/// Preferred UI language persisted in `config.json`.
+///
+/// Deserialization is lenient: unknown or malformed values fall back to [`LanguagePreference::System`]
+/// so that a hand-edited config never discards the rest of the user's preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanguagePreference {
+    /// Follow the operating system UI locale (`zh*` -> Simplified Chinese, otherwise English).
+    #[default]
+    System,
+    ZhCn,
+    En,
+}
+
+impl LanguagePreference {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::ZhCn => "zh_cn",
+            Self::En => "en",
+        }
+    }
+
+    /// Parses a persisted/CLI language token leniently (case-insensitive, `-`/`_` agnostic).
+    pub fn parse_lenient(raw: &str) -> Self {
+        let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+        match norm.as_str() {
+            "zh" | "zh_cn" | "zh_hans" | "zh_hans_cn" | "chinese" => Self::ZhCn,
+            "en" | "en_us" | "en_gb" | "english" => Self::En,
+            _ => Self::System,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LanguagePreference {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+        Ok(match raw {
+            Some(serde_json::Value::String(s)) => Self::parse_lenient(&s),
+            _ => Self::System,
+        })
+    }
+}
+
 /// Application preferences persisted at `<data_dir>/config.json` (Schema v1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub schema_version: u32,
     pub theme: ThemePreference,
+    /// UI language preference (added in WP-404; absent in older configs -> `system`).
+    #[serde(default)]
+    pub language: LanguagePreference,
     pub default_iterations: usize,
     pub cooldown_ms: u64,
     pub quick_mode: bool,
@@ -52,6 +99,7 @@ impl Default for AppConfig {
         Self {
             schema_version: SCHEMA_VERSION,
             theme: ThemePreference::System,
+            language: LanguagePreference::System,
             default_iterations: 3,
             cooldown_ms: 500,
             quick_mode: false,
@@ -69,6 +117,7 @@ impl AppConfig {
         Self {
             schema_version: SCHEMA_VERSION,
             theme: self.theme,
+            language: self.language,
             default_iterations: self.default_iterations.clamp(1, 20),
             cooldown_ms: self.cooldown_ms.min(60_000),
             quick_mode: self.quick_mode,
@@ -162,6 +211,7 @@ mod tests {
         let cfg = AppConfig {
             schema_version: SCHEMA_VERSION,
             theme: ThemePreference::Dark,
+            language: LanguagePreference::ZhCn,
             default_iterations: 5,
             cooldown_ms: 1000,
             quick_mode: true,
@@ -178,6 +228,7 @@ mod tests {
 
         let loaded = load_app_config(&dir).unwrap();
         assert_eq!(loaded.theme, ThemePreference::Dark);
+        assert_eq!(loaded.language, LanguagePreference::ZhCn);
         assert_eq!(loaded.default_iterations, 5);
         assert_eq!(loaded.cooldown_ms, 1000);
         assert!(loaded.quick_mode);
@@ -204,11 +255,50 @@ mod tests {
         let loaded = load_app_config(&dir).unwrap();
         assert_eq!(loaded.schema_version, SCHEMA_VERSION);
         assert_eq!(loaded.theme, ThemePreference::Light);
+        assert_eq!(loaded.language, LanguagePreference::System);
         assert!(loaded.quick_mode);
         assert_eq!(loaded.default_iterations, 3);
         assert_eq!(loaded.cooldown_ms, 500);
         assert!(loaded.enable_telemetry);
         assert_eq!(loaded.storage_dir, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn language_preference_serializes_snake_case_and_parses_leniently() {
+        let json = serde_json::to_string(&LanguagePreference::ZhCn).unwrap();
+        assert_eq!(json, "\"zh_cn\"");
+        assert_eq!(
+            serde_json::to_string(&LanguagePreference::En).unwrap(),
+            "\"en\""
+        );
+
+        let parse = |raw: &str| serde_json::from_str::<LanguagePreference>(raw).unwrap();
+        assert_eq!(parse("\"zh_cn\""), LanguagePreference::ZhCn);
+        assert_eq!(parse("\"zh-CN\""), LanguagePreference::ZhCn);
+        assert_eq!(parse("\"EN\""), LanguagePreference::En);
+        assert_eq!(parse("\"system\""), LanguagePreference::System);
+        assert_eq!(parse("\"klingon\""), LanguagePreference::System);
+        assert_eq!(parse("42"), LanguagePreference::System);
+        assert_eq!(parse("null"), LanguagePreference::System);
+    }
+
+    #[test]
+    fn malformed_language_value_preserves_other_preferences() {
+        let dir = unique_temp_dir("caliper-cfg-lang-bad");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            r#"{"theme":"dark","language":{"nested":true},"cooldown_ms":750}"#,
+        )
+        .unwrap();
+
+        let loaded = load_app_config(&dir).unwrap();
+        assert_eq!(loaded.theme, ThemePreference::Dark);
+        assert_eq!(loaded.language, LanguagePreference::System);
+        assert_eq!(loaded.cooldown_ms, 750);
 
         let _ = fs::remove_dir_all(&dir);
     }

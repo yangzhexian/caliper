@@ -14,14 +14,6 @@ pub enum StorageError {
     UnsupportedSchema { found: u32 },
 }
 
-/// Returns the default Caliper data directory (`%LOCALAPPDATA%\dev.caliper.bench` on Windows).
-pub fn default_data_dir() -> PathBuf {
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(local_app_data).join("dev.caliper.bench");
-    }
-    std::env::temp_dir().join("dev.caliper.bench")
-}
-
 #[derive(Debug, Clone)]
 pub struct BatchStore {
     batches_dir: PathBuf,
