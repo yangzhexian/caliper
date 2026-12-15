@@ -38,10 +38,15 @@ impl BatchStore {
         &self.batches_dir
     }
 
+    /// Returns the `<batch_id>.json` path for a given batch ID.
+    pub fn batch_path(&self, batch_id: &str) -> PathBuf {
+        self.batches_dir
+            .join(format!("{}.json", sanitize_id(batch_id)))
+    }
+
     /// Atomically persists a batch JSON file via a temporary file + rename.
     pub fn save(&self, batch: &BenchmarkBatch) -> Result<PathBuf, StorageError> {
-        let file_name = format!("{}.json", sanitize_id(&batch.id));
-        let final_path = self.batches_dir.join(file_name);
+        let final_path = self.batch_path(&batch.id);
         let tmp_path = self
             .batches_dir
             .join(format!("{}.tmp", sanitize_id(&batch.id)));
@@ -74,8 +79,62 @@ impl BatchStore {
     }
 
     pub fn load_by_id(&self, id: &str) -> Result<Option<BenchmarkBatch>, StorageError> {
+        if id.is_empty() {
+            return Ok(None);
+        }
         let all = self.load_all()?;
-        Ok(all.into_iter().find(|b| b.id == id || b.id.ends_with(id)))
+        if let Some(pos) = all.iter().position(|b| b.id == id) {
+            return Ok(Some(all.into_iter().nth(pos).expect("valid index")));
+        }
+        Ok(all.into_iter().find(|b| b.id.ends_with(id)))
+    }
+
+    /// Updates only a batch's editable metadata (`label`, `tags`, `notes`) and writes it back
+    /// atomically without touching results, hardware fingerprint, or telemetry fields.
+    pub fn update_metadata(
+        &self,
+        id: &str,
+        label: String,
+        tags: Vec<String>,
+        notes: String,
+    ) -> Result<Option<BenchmarkBatch>, StorageError> {
+        let Some(mut batch) = self.load_by_id(id)? else {
+            return Ok(None);
+        };
+        batch.label = label;
+        batch.tags = tags;
+        batch.notes = notes;
+        self.save(&batch)?;
+        Ok(Some(batch))
+    }
+
+    /// Deletes `<batch_id>.json` and synchronously removes any companion `<batch_id>.tel.jsonl`.
+    pub fn delete(&self, id: &str) -> Result<bool, StorageError> {
+        if id.is_empty() {
+            return Ok(false);
+        }
+        let resolved_id = if self.batch_path(id).exists() {
+            id.to_string()
+        } else if let Some(found) = self.load_by_id(id)? {
+            found.id
+        } else {
+            return Ok(false);
+        };
+
+        let json_path = self.batch_path(&resolved_id);
+        match fs::remove_file(&json_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(StorageError::Io(err)),
+        }
+
+        let tel_path = self.telemetry_path(&resolved_id);
+        match fs::remove_file(&tel_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(StorageError::Io(err)),
+        }
+        Ok(true)
     }
 
     /// Returns the `<batch_id>.tel.jsonl` path for a given batch ID.
@@ -219,6 +278,160 @@ mod tests {
 
         let loaded = store.load_telemetry_stream(batch_id).unwrap();
         assert_eq!(loaded, samples);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updates_batch_metadata_atomically_preserving_results_and_telemetry() {
+        use crate::model::{
+            MetricUnit, ScoreDirection, Subsystem, TelemetrySummary, VerificationStatus,
+            WorkloadResult,
+        };
+        use crate::stats::compute_sample_stats;
+        use std::collections::BTreeMap;
+
+        let dir =
+            std::env::temp_dir().join(format!("caliper-meta-update-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = BatchStore::open(&dir).unwrap();
+
+        let original = BenchmarkBatch {
+            schema_version: SCHEMA_VERSION,
+            id: "20261215-100000-meta01".into(),
+            label: "Initial Baseline".into(),
+            tags: vec!["bios:1402".into()],
+            notes: "Original note".into(),
+            scenario_id: ScenarioId::OverclockTuning,
+            created_at_utc: "2026-12-15T02:00:00Z".into(),
+            app_version: "0.1.0".into(),
+            hardware: HardwareFingerprint {
+                cpu_model: "AMD Ryzen 9 9950X".into(),
+                bios_version: "1402".into(),
+                memory_configured_mt_s: Some(6000),
+                ..Default::default()
+            },
+            results: vec![WorkloadResult {
+                workload_id: "cpu.fp64_gemm_mt.v2".into(),
+                display_name: "CPU FP64 GEMM".into(),
+                subsystem: Subsystem::Cpu,
+                unit: MetricUnit::Gflops,
+                direction: ScoreDirection::HigherIsBetter,
+                samples: vec![210.0, 211.0, 209.0],
+                summary: compute_sample_stats(&[210.0, 211.0, 209.0]),
+                normalized_score: 1750.0,
+                duration_ms: 1450,
+                verification: VerificationStatus::Passed {
+                    checksum: "deadbeef".into(),
+                },
+                started_at_utc: Some("2026-12-15T01:59:58Z".into()),
+                ended_at_utc: Some("2026-12-15T02:00:00Z".into()),
+                telemetry: Some(TelemetrySummary {
+                    avg_cpu_temp_c: Some(78.5),
+                    peak_cpu_temp_c: Some(82.0),
+                    avg_cpu_power_w: Some(185.0),
+                    source: Some("windows_pdh_nvml+argus_hist".into()),
+                    ..Default::default()
+                }),
+                series_points: vec![],
+                attributes: BTreeMap::from([("simd_isa".into(), "avx512f".into())]),
+                extra_metrics: BTreeMap::from([("residual_rel_err".into(), 1e-12)]),
+            }],
+            composite_score: Some(1750.0),
+            warnings: vec!["minor warning".into()],
+        };
+        store.save(&original).unwrap();
+
+        let updated = store
+            .update_metadata(
+                &original.id,
+                "BIOS 1402 | EXPO 6000 + CO -15".into(),
+                vec!["bios:1402".into(), "pbo:co-15".into()],
+                "Switched to PTM7950".into(),
+            )
+            .unwrap()
+            .expect("batch should exist");
+
+        assert_eq!(updated.label, "BIOS 1402 | EXPO 6000 + CO -15");
+        assert_eq!(updated.tags, vec!["bios:1402", "pbo:co-15"]);
+        assert_eq!(updated.notes, "Switched to PTM7950");
+        assert_eq!(updated.results, original.results);
+        assert_eq!(updated.hardware, original.hardware);
+        assert_eq!(updated.composite_score, original.composite_score);
+        assert_eq!(updated.warnings, original.warnings);
+
+        let reloaded = store.load_by_id(&original.id).unwrap().unwrap();
+        assert_eq!(reloaded, updated);
+        assert!(
+            !store
+                .batches_dir()
+                .join(format!("{}.tmp", original.id))
+                .exists()
+        );
+        assert!(
+            store
+                .update_metadata("missing-batch", "x".into(), vec![], String::new())
+                .unwrap()
+                .is_none()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deletes_batch_and_companion_telemetry_stream() {
+        let dir = std::env::temp_dir().join(format!("caliper-delete-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = BatchStore::open(&dir).unwrap();
+
+        let b1 = BenchmarkBatch {
+            schema_version: SCHEMA_VERSION,
+            id: "20261215-101000-del01".into(),
+            label: "With Telemetry".into(),
+            tags: vec![],
+            notes: String::new(),
+            scenario_id: ScenarioId::Gaming,
+            created_at_utc: "2026-12-15T02:10:00Z".into(),
+            app_version: "0.1.0".into(),
+            hardware: HardwareFingerprint::default(),
+            results: vec![],
+            composite_score: Some(1100.0),
+            warnings: vec![],
+        };
+        let b2 = BenchmarkBatch {
+            id: "20261215-101100-del02".into(),
+            label: "Without Telemetry".into(),
+            ..b1.clone()
+        };
+
+        let json1 = store.save(&b1).unwrap();
+        let tel1 = store
+            .save_telemetry_stream(
+                &b1.id,
+                &[TelemetrySample {
+                    timestamp_utc: "2026-12-15T02:10:00Z".into(),
+                    elapsed_ms: 0,
+                    cpu_temp_c: Some(74.0),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        let json2 = store.save(&b2).unwrap();
+
+        assert!(json1.exists() && tel1.exists() && json2.exists());
+        assert!(store.delete(&b1.id).unwrap());
+        assert!(!json1.exists());
+        assert!(!tel1.exists());
+        assert!(json2.exists());
+
+        // Deleting a second time or empty ID returns false cleanly.
+        assert!(!store.delete(&b1.id).unwrap());
+        assert!(!store.delete("").unwrap());
+
+        // Deleting a batch without telemetry sidecar succeeds cleanly.
+        assert!(store.delete(&b2.id).unwrap());
+        assert!(!json2.exists());
+        assert!(store.load_all().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

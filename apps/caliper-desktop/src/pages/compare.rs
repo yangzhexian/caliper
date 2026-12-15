@@ -40,7 +40,14 @@ pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElemen
         .w_full()
         .p_6()
         .gap_5()
-        .child(render_compare_header(app, subtitle, using_sample, cx))
+        .child(render_compare_header(
+            app,
+            &selected,
+            baseline_id,
+            subtitle,
+            using_sample,
+            cx,
+        ))
         .child(render_batch_selector(pool, &selected, baseline_id, cx));
 
     if !report.composite_deltas.is_empty() {
@@ -103,11 +110,35 @@ fn render_empty_state(cx: &mut Context<CaliperApp>) -> impl IntoElement {
 
 fn render_compare_header(
     app: &CaliperApp,
+    selected: &[BenchmarkBatch],
+    baseline_id: &str,
     subtitle: &'static str,
     using_sample: bool,
     cx: &mut Context<CaliperApp>,
 ) -> impl IntoElement {
-    let mut actions = div().h_flex().items_center().gap_2();
+    let mut actions = div().h_flex().items_center().gap_2().flex_wrap();
+    if let Some(target) = selected.iter().find(|b| b.id != baseline_id) {
+        let base_id = baseline_id.to_string();
+        let target_id = target.id.clone();
+        let diff_label = if app.diff_drawer_open {
+            "Hide Hardware Diff"
+        } else {
+            "Hardware Diff"
+        };
+        actions = actions.child(
+            Button::new("compare-header-hw-diff")
+                .outline()
+                .small()
+                .label(diff_label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.diff_drawer_open {
+                        this.close_hardware_diff_drawer(cx);
+                    } else {
+                        this.open_hardware_diff_drawer(base_id.clone(), target_id.clone(), cx);
+                    }
+                })),
+        );
+    }
     if app.persisted_batches.len() >= MIN_COMPARE_BATCHES {
         let toggle_label = if using_sample {
             "Back to Live Batches"
@@ -335,6 +366,20 @@ fn render_hardware_diff_banner(
         );
     }
 
+    let base_id = report.baseline_batch_id.clone();
+    let target_id = report
+        .hardware_diffs
+        .first()
+        .map(|d| d.target_batch_id.clone())
+        .or_else(|| {
+            report
+                .batch_ids
+                .iter()
+                .find(|id| **id != report.baseline_batch_id)
+                .cloned()
+        })
+        .unwrap_or_else(|| base_id.clone());
+
     surface_card(cx)
         .border_color(theme.warning)
         .child(
@@ -357,9 +402,8 @@ fn render_hardware_diff_banner(
                         .outline()
                         .small()
                         .label("Inspect Hardware Diff ->")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.active_tab = ActiveTab::Batches;
-                            cx.notify();
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_hardware_diff_drawer(base_id.clone(), target_id.clone(), cx);
                         })),
                 ),
         )

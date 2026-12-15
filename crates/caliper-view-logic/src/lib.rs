@@ -1,7 +1,13 @@
+pub mod batches;
 pub mod chart_helpers;
 pub mod runtime;
 pub mod sample_data;
 pub mod telemetry_timeline;
+
+pub use batches::{
+    BatchFilterQuery, DiffSeverity, HardwareDiffRow, HardwareDiffSummary, build_hardware_diff_rows,
+    collect_unique_tags, filter_batches, summarize_batch_telemetry_badge,
+};
 
 pub use chart_helpers::{
     LineHoverEntry, LineHoverSlice, RadarAxisLeader, ScatterXAxis, TooltipMetricRow, TooltipTone,

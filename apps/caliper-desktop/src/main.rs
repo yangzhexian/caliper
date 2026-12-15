@@ -4,6 +4,7 @@ extern crate gpui_kit as gpui;
 
 mod app;
 mod charts;
+mod components;
 mod pages;
 mod runner;
 

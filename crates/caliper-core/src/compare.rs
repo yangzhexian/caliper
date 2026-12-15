@@ -318,15 +318,48 @@ fn detect_cross_batch_clock_stretching(
     None
 }
 
-/// Identifies hardware/configuration changes between baseline and target batches.
+/// Extracts all 10 normalized hardware fingerprint fields in deterministic comparison order.
+pub fn hardware_fingerprint_entries(fp: &HardwareFingerprint) -> [(&'static str, String); 10] {
+    [
+        ("CPU", format_text_field(&fp.cpu_model)),
+        ("BIOS", format_text_field(&fp.bios_version)),
+        (
+            "RAM Speed (MT/s)",
+            fp.memory_configured_mt_s
+                .map_or_else(|| "unknown".into(), |v| v.to_string()),
+        ),
+        (
+            "RAM Capacity (GiB)",
+            format_ram_capacity_gib(fp.memory_total_gib),
+        ),
+        ("GPU", format_device_list(&fp.gpu_adapters)),
+        ("Power Plan", format_text_field(&fp.power_plan)),
+        (
+            "Motherboard",
+            format_motherboard(&fp.motherboard_vendor, &fp.motherboard_product),
+        ),
+        (
+            "RAM DIMMs",
+            fp.memory_dimm_count
+                .map_or_else(|| "unknown".into(), |v| v.to_string()),
+        ),
+        ("Storage", format_device_list(&fp.storage_devices)),
+        ("OS", format_text_field(&fp.os_version)),
+    ]
+}
+
+/// Identifies hardware/configuration changes between baseline and target batches across all 10
+/// core fingerprint dimensions.
 pub fn diff_hardware(
     base: &HardwareFingerprint,
     target: &HardwareFingerprint,
     target_batch_id: &str,
     target_label: &str,
 ) -> Vec<HardwareDiffItem> {
+    let base_entries = hardware_fingerprint_entries(base);
+    let target_entries = hardware_fingerprint_entries(target);
     let mut diffs = Vec::new();
-    let mut check = |field: &str, a: String, b: String| {
+    for ((field, a), (_, b)) in base_entries.into_iter().zip(target_entries) {
         if a != b {
             diffs.push(HardwareDiffItem {
                 field: field.to_string(),
@@ -336,33 +369,49 @@ pub fn diff_hardware(
                 target_value: b,
             });
         }
-    };
-
-    check("CPU", base.cpu_model.clone(), target.cpu_model.clone());
-    check(
-        "BIOS",
-        base.bios_version.clone(),
-        target.bios_version.clone(),
-    );
-    check(
-        "RAM Speed (MT/s)",
-        base.memory_configured_mt_s
-            .map_or_else(|| "unknown".into(), |v| v.to_string()),
-        target
-            .memory_configured_mt_s
-            .map_or_else(|| "unknown".into(), |v| v.to_string()),
-    );
-    check(
-        "Power Plan",
-        base.power_plan.clone(),
-        target.power_plan.clone(),
-    );
-    check(
-        "GPU",
-        base.gpu_adapters.join(", "),
-        target.gpu_adapters.join(", "),
-    );
+    }
     diffs
+}
+
+fn format_text_field(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "unknown".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn format_ram_capacity_gib(gib: f64) -> String {
+    if gib.is_finite() && gib > 0.0 {
+        format!("{gib:.2}")
+    } else {
+        "unknown".to_string()
+    }
+}
+
+fn format_motherboard(vendor: &str, product: &str) -> String {
+    let v = vendor.trim();
+    let p = product.trim();
+    match (v.is_empty(), p.is_empty()) {
+        (true, true) => "unknown".to_string(),
+        (false, true) => v.to_string(),
+        (true, false) => p.to_string(),
+        (false, false) => format!("{v} {p}"),
+    }
+}
+
+fn format_device_list(items: &[String]) -> String {
+    let cleaned: Vec<&str> = items
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        "n/a".to_string()
+    } else {
+        cleaned.join(", ")
+    }
 }
 
 #[cfg(test)]
@@ -593,5 +642,63 @@ mod tests {
         assert!(mem_tuned.avg_power_w.is_none());
         assert!(mem_tuned.peak_temp_c.is_none());
         assert!(mem_tuned.peak_temp_delta_c.is_none());
+    }
+
+    #[test]
+    fn diff_hardware_detects_all_ten_fingerprint_fields() {
+        let base = HardwareFingerprint {
+            cpu_model: "AMD Ryzen 9 9950X".into(),
+            physical_cores: 16,
+            logical_processors: 32,
+            motherboard_vendor: "ASUSTeK".into(),
+            motherboard_product: "TUF B850M-PLUS".into(),
+            bios_version: "1402".into(),
+            memory_total_gib: 64.0,
+            memory_configured_mt_s: Some(4800),
+            memory_dimm_count: Some(2),
+            gpu_adapters: vec!["NVIDIA GeForce RTX 5070".into()],
+            storage_devices: vec!["Samsung 990 PRO 2TB".into()],
+            os_version: "Windows 11 23H2".into(),
+            power_plan: "Balanced".into(),
+        };
+        assert!(diff_hardware(&base, &base, "b1", "Same").is_empty());
+
+        let target = HardwareFingerprint {
+            cpu_model: "AMD Ryzen 9 9950X3D".into(),
+            physical_cores: 16,
+            logical_processors: 32,
+            motherboard_vendor: "MSI".into(),
+            motherboard_product: "MAG X870E TOMAHAWK".into(),
+            bios_version: "1608".into(),
+            memory_total_gib: 96.0,
+            memory_configured_mt_s: Some(6000),
+            memory_dimm_count: Some(4),
+            gpu_adapters: vec!["NVIDIA GeForce RTX 5080".into()],
+            storage_devices: vec!["Samsung 9100 PRO 2TB".into()],
+            os_version: "Windows 11 24H2".into(),
+            power_plan: "High Performance".into(),
+        };
+        let diffs = diff_hardware(&base, &target, "b2", "Upgraded");
+        assert_eq!(diffs.len(), 10);
+        let fields: Vec<&str> = diffs.iter().map(|d| d.field.as_str()).collect();
+        assert_eq!(
+            fields,
+            vec![
+                "CPU",
+                "BIOS",
+                "RAM Speed (MT/s)",
+                "RAM Capacity (GiB)",
+                "GPU",
+                "Power Plan",
+                "Motherboard",
+                "RAM DIMMs",
+                "Storage",
+                "OS",
+            ]
+        );
+        assert_eq!(diffs[3].baseline_value, "64.00");
+        assert_eq!(diffs[3].target_value, "96.00");
+        assert_eq!(diffs[6].baseline_value, "ASUSTeK TUF B850M-PLUS");
+        assert_eq!(diffs[6].target_value, "MSI MAG X870E TOMAHAWK");
     }
 }

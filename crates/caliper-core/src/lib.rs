@@ -8,7 +8,7 @@ pub mod telemetry;
 
 pub use compare::{
     BatchDelta, ComparisonReport, HardwareDiffItem, Significance, WorkloadComparisonRow,
-    compare_batches, diff_hardware,
+    compare_batches, diff_hardware, hardware_fingerprint_entries,
 };
 pub use config::{AppConfig, ThemePreference, app_config_path, load_app_config, save_app_config};
 pub use model::{

@@ -1,3 +1,4 @@
+use crate::components;
 use crate::pages;
 use crate::runner::{RunEvent, RunRequest, spawn_scenario_run};
 use caliper_core::{
@@ -5,10 +6,15 @@ use caliper_core::{
     TelemetrySample, TelemetrySummary, ThemePreference, compare_batches, default_data_dir,
     find_scenario, load_app_config, save_app_config,
 };
-use caliper_telemetry::collect_hardware_fingerprint;
+use caliper_telemetry::{
+    ARGUS_HIST_SOURCE, CorrelateOptions, batch_time_window_utc, collect_hardware_fingerprint,
+    correlate_batch_telemetry, default_argus_history_dir, find_argus_hist_files_for_window,
+    merge_telemetry_streams, parse_argus_hist_file,
+};
 use caliper_view_logic::{
-    ScatterXAxis, TelemetryTimelineMetric, normalize_optional_setting, parse_cooldown_ms,
-    parse_tags, resolve_batch_label, sample_telemetry_streams, sample_tuning_batches,
+    ScatterXAxis, TelemetryTimelineMetric, collect_unique_tags, format_tags,
+    normalize_optional_setting, parse_cooldown_ms, parse_tags, resolve_batch_label,
+    sample_telemetry_streams, sample_tuning_batches,
 };
 use caliper_workloads::RunConfig;
 use gpui_kit::component::button::*;
@@ -46,6 +52,40 @@ pub enum CompareChartMode {
 pub enum LineChartSource {
     Workload(String),
     Telemetry(TelemetryTimelineMetric),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NoticeTone {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+enum ArgusImportOutcome {
+    Matched {
+        batch_id: String,
+        matched_samples: usize,
+        matched_workloads: usize,
+        total_workloads: usize,
+        file_count: usize,
+    },
+    NoMatch {
+        message: String,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+struct SmokeStep {
+    tab: ActiveTab,
+    theme: ThemePreference,
+    mode: CompareChartMode,
+    line_src: Option<LineChartSource>,
+    x_axis: ScatterXAxis,
+    diff_pair: Option<(&'static str, &'static str)>,
+    diff_only_changed: bool,
 }
 
 pub struct CaliperApp {
@@ -89,8 +129,26 @@ pub struct CaliperApp {
     pub argus_dir_input: Entity<InputState>,
     pub settings_notice: Option<String>,
 
+    pub batch_search_input: Entity<InputState>,
+    pub batch_filter_scenario: Option<ScenarioId>,
+    pub batch_filter_tag: Option<String>,
+    pub editing_batch_id: Option<String>,
+    pub edit_label_input: Entity<InputState>,
+    pub edit_tags_input: Entity<InputState>,
+    pub edit_notes_input: Entity<InputState>,
+    pub pending_delete_batch_id: Option<String>,
+    pub argus_importing_batch_id: Option<String>,
+    pub batches_notice: Option<(String, NoticeTone)>,
+
+    pub diff_baseline_id: Option<String>,
+    pub diff_target_id: Option<String>,
+    pub diff_drawer_open: bool,
+    pub diff_only_changed: bool,
+
     _appearance_sub: Subscription,
+    _batch_search_sub: Subscription,
     _hardware_task: Option<Task<()>>,
+    _argus_import_task: Option<Task<()>>,
 }
 
 impl CaliperApp {
@@ -140,6 +198,16 @@ impl CaliperApp {
                 .placeholder("%LOCALAPPDATA%\\dev.argus.taskmanager\\history")
                 .default_value(argus_default)
         });
+        let batch_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search label, notes, tag, ID, CPU, BIOS, RAM MT/s...")
+        });
+        let edit_label_input = cx.new(|cx| InputState::new(window, cx).placeholder("Batch label"));
+        let edit_tags_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("bios:1402, ram:expo6000"));
+        let edit_notes_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional tuning notes"));
+        let batch_search_sub = cx.observe(&batch_search_input, |_, _, cx| cx.notify());
 
         let weak_for_appearance = cx.entity().downgrade();
         let appearance_sub = window.observe_window_appearance(move |window, cx| {
@@ -213,8 +281,24 @@ impl CaliperApp {
             gpu_filter_input,
             argus_dir_input,
             settings_notice: None,
+            batch_search_input,
+            batch_filter_scenario: None,
+            batch_filter_tag: None,
+            editing_batch_id: None,
+            edit_label_input,
+            edit_tags_input,
+            edit_notes_input,
+            pending_delete_batch_id: None,
+            argus_importing_batch_id: None,
+            batches_notice: None,
+            diff_baseline_id: None,
+            diff_target_id: None,
+            diff_drawer_open: false,
+            diff_only_changed: false,
             _appearance_sub: appearance_sub,
+            _batch_search_sub: batch_search_sub,
             _hardware_task: Some(hardware_task),
+            _argus_import_task: None,
         };
         app.sync_compare_selection();
         app
@@ -404,112 +488,363 @@ impl CaliperApp {
         if let Ok(loaded) = BatchStore::open(&self.data_dir).and_then(|s| s.load_all()) {
             self.persisted_batches = loaded;
             self.telemetry_stream_cache.clear();
+            self.prune_stale_batch_ui_state();
             self.sync_compare_selection();
             cx.notify();
         }
     }
 
-    /// Automated smoke walkthrough (`--smoke-compare`): cycles all 4 Compare chart modes
-    /// across Dark and Light themes on the real GPU renderer, then exits cleanly.
-    pub fn start_smoke_compare_walkthrough(&mut self, cx: &mut Context<Self>) {
-        let steps: Vec<(
-            ThemePreference,
-            CompareChartMode,
-            Option<LineChartSource>,
-            ScatterXAxis,
-        )> = vec![
-            (
-                ThemePreference::Dark,
-                CompareChartMode::GroupedBar,
-                None,
-                ScatterXAxis::AvgPowerW,
-            ),
-            (
-                ThemePreference::Dark,
-                CompareChartMode::MultiLine,
-                Some(LineChartSource::Workload("cpu.thread_scaling.v1".into())),
-                ScatterXAxis::AvgPowerW,
-            ),
-            (
-                ThemePreference::Dark,
-                CompareChartMode::MultiLine,
-                Some(LineChartSource::Workload(
-                    "mem.cache_latency_ladder.v1".into(),
-                )),
-                ScatterXAxis::AvgPowerW,
-            ),
-            (
-                ThemePreference::Dark,
-                CompareChartMode::MultiLine,
-                Some(LineChartSource::Telemetry(
-                    TelemetryTimelineMetric::CpuTempC,
-                )),
-                ScatterXAxis::AvgPowerW,
-            ),
-            (
-                ThemePreference::Dark,
-                CompareChartMode::Radar,
-                None,
-                ScatterXAxis::AvgPowerW,
-            ),
-            (
-                ThemePreference::Dark,
-                CompareChartMode::Scatter,
-                None,
-                ScatterXAxis::AvgPowerW,
-            ),
-            (
-                ThemePreference::Dark,
-                CompareChartMode::Scatter,
-                None,
-                ScatterXAxis::PeakTempC,
-            ),
-            (
-                ThemePreference::Light,
-                CompareChartMode::GroupedBar,
-                None,
-                ScatterXAxis::AvgPowerW,
-            ),
-            (
-                ThemePreference::Light,
-                CompareChartMode::MultiLine,
-                Some(LineChartSource::Telemetry(
-                    TelemetryTimelineMetric::CpuPowerW,
-                )),
-                ScatterXAxis::AvgPowerW,
-            ),
-            (
-                ThemePreference::Light,
-                CompareChartMode::Radar,
-                None,
-                ScatterXAxis::AvgPowerW,
-            ),
-            (
-                ThemePreference::Light,
-                CompareChartMode::Scatter,
-                None,
-                ScatterXAxis::AvgPowerW,
-            ),
-            (
-                ThemePreference::Light,
-                CompareChartMode::Scatter,
-                None,
-                ScatterXAxis::PeakTempC,
-            ),
-        ];
+    /// Looks up a batch by ID across persisted batches first, then built-in sample batches.
+    pub fn find_batch_by_id(&self, id: &str) -> Option<&BenchmarkBatch> {
+        self.persisted_batches
+            .iter()
+            .find(|b| b.id == id)
+            .or_else(|| self.sample_batches.iter().find(|b| b.id == id))
+    }
+
+    pub fn open_hardware_diff_drawer(
+        &mut self,
+        baseline_id: String,
+        target_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.diff_baseline_id = Some(baseline_id);
+        self.diff_target_id = Some(target_id);
+        self.diff_drawer_open = true;
+        cx.notify();
+    }
+
+    pub fn close_hardware_diff_drawer(&mut self, cx: &mut Context<Self>) {
+        self.diff_drawer_open = false;
+        cx.notify();
+    }
+
+    pub fn swap_hardware_diff_pair(&mut self, cx: &mut Context<Self>) {
+        std::mem::swap(&mut self.diff_baseline_id, &mut self.diff_target_id);
+        cx.notify();
+    }
+
+    pub fn select_diff_baseline(&mut self, batch_id: String, cx: &mut Context<Self>) {
+        if self.diff_target_id.as_deref() == Some(batch_id.as_str()) {
+            self.diff_target_id = None;
+        }
+        self.diff_baseline_id = Some(batch_id);
+        if self.diff_baseline_id.is_some() && self.diff_target_id.is_some() {
+            self.diff_drawer_open = true;
+        }
+        cx.notify();
+    }
+
+    pub fn select_diff_target(&mut self, batch_id: String, cx: &mut Context<Self>) {
+        if self.diff_baseline_id.as_deref() == Some(batch_id.as_str()) {
+            self.diff_baseline_id = None;
+        }
+        self.diff_target_id = Some(batch_id);
+        if self.diff_baseline_id.is_some() && self.diff_target_id.is_some() {
+            self.diff_drawer_open = true;
+        }
+        cx.notify();
+    }
+
+    pub fn clear_diff_selection(&mut self, cx: &mut Context<Self>) {
+        self.diff_baseline_id = None;
+        self.diff_target_id = None;
+        self.diff_drawer_open = false;
+        cx.notify();
+    }
+
+    pub fn clear_batch_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.batch_search_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.batch_filter_scenario = None;
+        self.batch_filter_tag = None;
+        cx.notify();
+    }
+
+    pub fn begin_edit_batch(
+        &mut self,
+        batch_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(batch) = self.persisted_batches.iter().find(|b| b.id == batch_id) else {
+            return;
+        };
+        let label = batch.label.clone();
+        let tags = format_tags(&batch.tags);
+        let notes = batch.notes.clone();
+        self.edit_label_input
+            .update(cx, |state, cx| state.set_value(label, window, cx));
+        self.edit_tags_input
+            .update(cx, |state, cx| state.set_value(tags, window, cx));
+        self.edit_notes_input
+            .update(cx, |state, cx| state.set_value(notes, window, cx));
+        self.editing_batch_id = Some(batch_id);
+        self.pending_delete_batch_id = None;
+        cx.notify();
+    }
+
+    pub fn cancel_edit_batch(&mut self, cx: &mut Context<Self>) {
+        self.editing_batch_id = None;
+        cx.notify();
+    }
+
+    pub fn save_edit_batch(&mut self, cx: &mut Context<Self>) {
+        let Some(batch_id) = self.editing_batch_id.clone() else {
+            return;
+        };
+        let raw_label = self.edit_label_input.read(cx).value().trim().to_string();
+        let fallback_label = self
+            .persisted_batches
+            .iter()
+            .find(|b| b.id == batch_id)
+            .map(|b| b.label.clone())
+            .unwrap_or_else(|| batch_id.clone());
+        let label = if raw_label.is_empty() {
+            fallback_label
+        } else {
+            raw_label
+        };
+        let tags = parse_tags(&self.edit_tags_input.read(cx).value());
+        let notes = self.edit_notes_input.read(cx).value().trim().to_string();
+
+        match BatchStore::open(&self.data_dir)
+            .and_then(|store| store.update_metadata(&batch_id, label, tags, notes))
+        {
+            Ok(Some(updated)) => {
+                if let Some(slot) = self.persisted_batches.iter_mut().find(|b| b.id == batch_id) {
+                    *slot = updated.clone();
+                }
+                self.editing_batch_id = None;
+                self.prune_stale_batch_ui_state();
+                self.sync_compare_selection();
+                self.batches_notice = Some((
+                    format!("Updated metadata for '{}'.", updated.label),
+                    NoticeTone::Success,
+                ));
+            }
+            Ok(None) => {
+                self.editing_batch_id = None;
+                self.batches_notice = Some((
+                    format!("Batch '{batch_id}' no longer exists on disk."),
+                    NoticeTone::Warning,
+                ));
+            }
+            Err(err) => {
+                self.batches_notice = Some((
+                    format!("Failed to save batch metadata: {err}"),
+                    NoticeTone::Error,
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn request_delete_batch(&mut self, batch_id: String, cx: &mut Context<Self>) {
+        if self.editing_batch_id.as_deref() == Some(batch_id.as_str()) {
+            self.editing_batch_id = None;
+        }
+        self.pending_delete_batch_id = Some(batch_id);
+        cx.notify();
+    }
+
+    pub fn cancel_delete_batch(&mut self, cx: &mut Context<Self>) {
+        self.pending_delete_batch_id = None;
+        cx.notify();
+    }
+
+    pub fn confirm_delete_batch(&mut self, batch_id: String, cx: &mut Context<Self>) {
+        let deleted_label = self
+            .persisted_batches
+            .iter()
+            .find(|b| b.id == batch_id)
+            .map(|b| b.label.clone())
+            .unwrap_or_else(|| batch_id.clone());
+
+        match BatchStore::open(&self.data_dir).and_then(|store| store.delete(&batch_id)) {
+            Ok(true) => {
+                self.persisted_batches.retain(|b| b.id != batch_id);
+                self.telemetry_stream_cache.remove(&batch_id);
+                self.pending_delete_batch_id = None;
+                if self.editing_batch_id.as_deref() == Some(batch_id.as_str()) {
+                    self.editing_batch_id = None;
+                }
+                self.prune_stale_batch_ui_state();
+                self.sync_compare_selection();
+                self.batches_notice = Some((
+                    format!("Deleted '{deleted_label}' and cleaned up companion telemetry."),
+                    NoticeTone::Success,
+                ));
+            }
+            Ok(false) => {
+                self.pending_delete_batch_id = None;
+                self.batches_notice = Some((
+                    format!("Batch '{batch_id}' was already removed."),
+                    NoticeTone::Warning,
+                ));
+            }
+            Err(err) => {
+                self.pending_delete_batch_id = None;
+                self.batches_notice = Some((
+                    format!("Failed to delete batch '{batch_id}': {err}"),
+                    NoticeTone::Error,
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn open_batches_data_dir(&mut self, cx: &mut Context<Self>) {
+        let batches_dir = self.data_dir.join("batches");
+        let _ = std::fs::create_dir_all(&batches_dir);
+
+        #[cfg(target_os = "windows")]
+        let result = std::process::Command::new("explorer.exe")
+            .arg(&batches_dir)
+            .spawn();
+        #[cfg(not(target_os = "windows"))]
+        let result: std::io::Result<std::process::Child> = Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Opening data folder is only supported on Windows",
+        ));
+
+        match result {
+            Ok(_) => {
+                self.batches_notice = Some((
+                    format!("Opened {}", batches_dir.display()),
+                    NoticeTone::Info,
+                ));
+            }
+            Err(err) => {
+                self.batches_notice = Some((
+                    format!("Could not open {}: {err}", batches_dir.display()),
+                    NoticeTone::Error,
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn import_argus_for_batch(&mut self, batch_id: String, cx: &mut Context<Self>) {
+        if self.argus_importing_batch_id.is_some() {
+            return;
+        }
+        let argus_dir = self
+            .config
+            .argus_history_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_argus_history_dir);
+        let data_dir = self.data_dir.clone();
+
+        self.argus_importing_batch_id = Some(batch_id.clone());
+        self.batches_notice = Some((
+            format!("Scanning Argus .hist logs in {}...", argus_dir.display()),
+            NoticeTone::Info,
+        ));
+        cx.notify();
 
         let task = cx.spawn(async move |this, cx| {
-            for (theme, mode, line_src, x_axis) in steps {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { run_argus_import_job(data_dir, argus_dir, batch_id) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.apply_argus_import_outcome(outcome);
+                cx.notify();
+            });
+        });
+        self._argus_import_task = Some(task);
+    }
+
+    fn apply_argus_import_outcome(&mut self, outcome: ArgusImportOutcome) {
+        self.argus_importing_batch_id = None;
+        self._argus_import_task = None;
+
+        match outcome {
+            ArgusImportOutcome::Matched {
+                batch_id,
+                matched_samples,
+                matched_workloads,
+                total_workloads,
+                file_count,
+            } => {
+                if let Ok(loaded) = BatchStore::open(&self.data_dir).and_then(|s| s.load_all()) {
+                    self.persisted_batches = loaded;
+                }
+                self.telemetry_stream_cache.remove(&batch_id);
+                self.sync_compare_selection();
+                self.batches_notice = Some((
+                    format!(
+                        "Linked Argus telemetry: {matched_samples} sample(s) across {matched_workloads}/{total_workloads} workloads from {file_count} .hist file(s)."
+                    ),
+                    NoticeTone::Success,
+                ));
+            }
+            ArgusImportOutcome::NoMatch { message } => {
+                self.batches_notice = Some((message, NoticeTone::Warning));
+            }
+            ArgusImportOutcome::Failed { message } => {
+                self.batches_notice = Some((message, NoticeTone::Error));
+            }
+        }
+    }
+
+    fn prune_stale_batch_ui_state(&mut self) {
+        if let Some(ref tag) = self.batch_filter_tag {
+            let available = collect_unique_tags(&self.persisted_batches);
+            if !available.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                self.batch_filter_tag = None;
+            }
+        }
+        if self
+            .diff_baseline_id
+            .as_deref()
+            .is_some_and(|id| self.find_batch_by_id(id).is_none())
+        {
+            self.diff_baseline_id = None;
+        }
+        if self
+            .diff_target_id
+            .as_deref()
+            .is_some_and(|id| self.find_batch_by_id(id).is_none())
+        {
+            self.diff_target_id = None;
+        }
+        if self.diff_baseline_id.is_none() || self.diff_target_id.is_none() {
+            self.diff_drawer_open = false;
+        }
+    }
+
+    /// Automated smoke walkthrough (`--smoke-compare`): cycles all 4 pages, all 4 Compare chart
+    /// modes, and the Hardware Diff drawer (both diff & zero-diff) across Dark and Light themes
+    /// on the real GPU renderer, then exits cleanly.
+    pub fn start_smoke_compare_walkthrough(&mut self, cx: &mut Context<Self>) {
+        let steps = build_smoke_walkthrough_steps();
+        let task = cx.spawn(async move |this, cx| {
+            for step in steps {
                 let _ = this.update(cx, |app, cx| {
-                    app.active_tab = ActiveTab::Compare;
+                    app.active_tab = step.tab;
                     if !app.compare_pool().1 {
                         app.force_sample_preview = true;
                         app.sync_compare_selection();
                     }
-                    app.compare_chart_mode = mode;
-                    app.selected_line_source = line_src;
-                    app.scatter_x_axis = x_axis;
-                    let target_mode = match theme {
+                    app.compare_chart_mode = step.mode;
+                    app.selected_line_source = step.line_src;
+                    app.scatter_x_axis = step.x_axis;
+                    app.diff_only_changed = step.diff_only_changed;
+                    match step.diff_pair {
+                        Some((a, b)) => {
+                            app.diff_baseline_id = Some(a.to_string());
+                            app.diff_target_id = Some(b.to_string());
+                            app.diff_drawer_open = true;
+                        }
+                        None => {
+                            app.diff_drawer_open = false;
+                        }
+                    }
+                    let target_mode = match step.theme {
                         ThemePreference::Light => ThemeMode::Light,
                         _ => ThemeMode::Dark,
                     };
@@ -517,7 +852,7 @@ impl CaliperApp {
                     cx.notify();
                 });
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(120))
+                    .timer(std::time::Duration::from_millis(100))
                     .await;
             }
             cx.update(|cx| cx.quit());
@@ -893,7 +1228,7 @@ impl Render for CaliperApp {
         };
 
         let theme = cx.theme();
-        div()
+        let mut root = div()
             .h_flex()
             .size_full()
             .bg(theme.background)
@@ -906,8 +1241,316 @@ impl Render for CaliperApp {
                     .h_full()
                     .overflow_y_scrollbar()
                     .child(content),
-            )
+            );
+
+        if self.diff_drawer_open
+            && let Some(drawer) = components::hardware_diff_drawer::render(self, cx)
+        {
+            root = root.child(drawer);
+        }
+
+        root
     }
+}
+
+fn run_argus_import_job(
+    data_dir: PathBuf,
+    argus_path: PathBuf,
+    batch_id: String,
+) -> ArgusImportOutcome {
+    let store = match BatchStore::open(&data_dir) {
+        Ok(s) => s,
+        Err(err) => {
+            return ArgusImportOutcome::Failed {
+                message: format!("Failed to open batch store: {err}"),
+            };
+        }
+    };
+    let mut batch = match store.load_by_id(&batch_id) {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return ArgusImportOutcome::Failed {
+                message: format!("Batch '{batch_id}' not found on disk."),
+            };
+        }
+        Err(err) => {
+            return ArgusImportOutcome::Failed {
+                message: format!("Failed to load batch '{batch_id}': {err}"),
+            };
+        }
+    };
+
+    let Some((start_utc, end_utc)) = batch_time_window_utc(&batch) else {
+        return ArgusImportOutcome::Failed {
+            message: format!("Batch '{}' has no valid UTC timestamp window.", batch.id),
+        };
+    };
+
+    let files = if argus_path.is_dir() {
+        find_argus_hist_files_for_window(&argus_path, start_utc, end_utc)
+    } else if argus_path.is_file() {
+        vec![argus_path.clone()]
+    } else {
+        return ArgusImportOutcome::NoMatch {
+            message: format!(
+                "Argus history path not found: {} (configure it in Settings).",
+                argus_path.display()
+            ),
+        };
+    };
+
+    if files.is_empty() {
+        return ArgusImportOutcome::NoMatch {
+            message: format!(
+                "No Argus .hist files matched UTC window {}..{} in {}.",
+                start_utc.date(),
+                end_utc.date(),
+                argus_path.display()
+            ),
+        };
+    }
+
+    let mut imported = Vec::new();
+    for file in &files {
+        match parse_argus_hist_file(file) {
+            Ok(mut samples) => imported.append(&mut samples),
+            Err(err) => {
+                return ArgusImportOutcome::Failed {
+                    message: format!("Failed to parse {}: {err}", file.display()),
+                };
+            }
+        }
+    }
+
+    let (report, matched_samples) = correlate_batch_telemetry(
+        &mut batch,
+        &imported,
+        ARGUS_HIST_SOURCE,
+        CorrelateOptions::default(),
+    );
+    if report.matched_workloads == 0 {
+        return ArgusImportOutcome::NoMatch {
+            message: format!(
+                "Parsed {} Argus sample(s) from {} file(s), but none overlapped '{}' time windows.",
+                report.imported_total_samples,
+                files.len(),
+                batch.label
+            ),
+        };
+    }
+
+    let existing_stream = store.load_telemetry_stream(&batch.id).unwrap_or_default();
+    let merged_stream = merge_telemetry_streams(&existing_stream, &matched_samples, false);
+    if let Err(err) = store.save_telemetry_stream(&batch.id, &merged_stream) {
+        return ArgusImportOutcome::Failed {
+            message: format!("Failed to save merged telemetry stream: {err}"),
+        };
+    }
+    if let Err(err) = store.save(&batch) {
+        return ArgusImportOutcome::Failed {
+            message: format!("Failed to save correlated batch: {err}"),
+        };
+    }
+
+    ArgusImportOutcome::Matched {
+        batch_id: batch.id,
+        matched_samples: report.matched_samples,
+        matched_workloads: report.matched_workloads,
+        total_workloads: report.total_workloads,
+        file_count: files.len(),
+    }
+}
+
+fn build_smoke_walkthrough_steps() -> Vec<SmokeStep> {
+    let mk = |tab, theme, mode, line_src, x_axis, diff_pair, diff_only_changed| SmokeStep {
+        tab,
+        theme,
+        mode,
+        line_src,
+        x_axis,
+        diff_pair,
+        diff_only_changed,
+    };
+
+    vec![
+        mk(
+            ActiveTab::Run,
+            ThemePreference::Dark,
+            CompareChartMode::GroupedBar,
+            None,
+            ScatterXAxis::AvgPowerW,
+            None,
+            false,
+        ),
+        mk(
+            ActiveTab::Compare,
+            ThemePreference::Dark,
+            CompareChartMode::GroupedBar,
+            None,
+            ScatterXAxis::AvgPowerW,
+            None,
+            false,
+        ),
+        mk(
+            ActiveTab::Compare,
+            ThemePreference::Dark,
+            CompareChartMode::MultiLine,
+            Some(LineChartSource::Workload("cpu.thread_scaling.v1".into())),
+            ScatterXAxis::AvgPowerW,
+            None,
+            false,
+        ),
+        mk(
+            ActiveTab::Compare,
+            ThemePreference::Dark,
+            CompareChartMode::MultiLine,
+            Some(LineChartSource::Workload(
+                "mem.cache_latency_ladder.v1".into(),
+            )),
+            ScatterXAxis::AvgPowerW,
+            None,
+            false,
+        ),
+        mk(
+            ActiveTab::Compare,
+            ThemePreference::Dark,
+            CompareChartMode::MultiLine,
+            Some(LineChartSource::Telemetry(
+                TelemetryTimelineMetric::CpuTempC,
+            )),
+            ScatterXAxis::AvgPowerW,
+            None,
+            false,
+        ),
+        mk(
+            ActiveTab::Compare,
+            ThemePreference::Dark,
+            CompareChartMode::Radar,
+            None,
+            ScatterXAxis::AvgPowerW,
+            None,
+            false,
+        ),
+        mk(
+            ActiveTab::Compare,
+            ThemePreference::Dark,
+            CompareChartMode::Scatter,
+            None,
+            ScatterXAxis::AvgPowerW,
+            None,
+            false,
+        ),
+        mk(
+            ActiveTab::Compare,
+            ThemePreference::Dark,
+            CompareChartMode::Scatter,
+            None,
+            ScatterXAxis::PeakTempC,
+            Some(("sample-01", "sample-03")),
+            false,
+        ),
+        mk(
+            ActiveTab::Batches,
+            ThemePreference::Dark,
+            CompareChartMode::GroupedBar,
+            None,
+            ScatterXAxis::AvgPowerW,
+            Some(("sample-01", "sample-03")),
+            true,
+        ),
+        mk(
+            ActiveTab::Batches,
+            ThemePreference::Dark,
+            CompareChartMode::GroupedBar,
+            None,
+            ScatterXAxis::AvgPowerW,
+            Some(("sample-02", "sample-03")),
+            false,
+        ),
+        mk(
+            ActiveTab::Settings,
+            ThemePreference::Dark,
+            CompareChartMode::GroupedBar,
+            None,
+            ScatterXAxis::AvgPowerW,
+            None,
+            false,
+        ),
+        mk(
+            ActiveTab::Run,
+            ThemePreference::Light,
+            CompareChartMode::GroupedBar,
+            None,
+            ScatterXAxis::AvgPowerW,
+            None,
+            false,
+        ),
+        mk(
+            ActiveTab::Compare,
+            ThemePreference::Light,
+            CompareChartMode::GroupedBar,
+            None,
+            ScatterXAxis::AvgPowerW,
+            Some(("sample-01", "sample-03")),
+            false,
+        ),
+        mk(
+            ActiveTab::Compare,
+            ThemePreference::Light,
+            CompareChartMode::MultiLine,
+            Some(LineChartSource::Telemetry(
+                TelemetryTimelineMetric::CpuPowerW,
+            )),
+            ScatterXAxis::AvgPowerW,
+            None,
+            false,
+        ),
+        mk(
+            ActiveTab::Compare,
+            ThemePreference::Light,
+            CompareChartMode::Radar,
+            None,
+            ScatterXAxis::AvgPowerW,
+            None,
+            false,
+        ),
+        mk(
+            ActiveTab::Compare,
+            ThemePreference::Light,
+            CompareChartMode::Scatter,
+            None,
+            ScatterXAxis::AvgPowerW,
+            None,
+            false,
+        ),
+        mk(
+            ActiveTab::Compare,
+            ThemePreference::Light,
+            CompareChartMode::Scatter,
+            None,
+            ScatterXAxis::PeakTempC,
+            None,
+            false,
+        ),
+        mk(
+            ActiveTab::Batches,
+            ThemePreference::Light,
+            CompareChartMode::GroupedBar,
+            None,
+            ScatterXAxis::AvgPowerW,
+            Some(("sample-01", "sample-03")),
+            false,
+        ),
+        mk(
+            ActiveTab::Settings,
+            ThemePreference::Light,
+            CompareChartMode::GroupedBar,
+            None,
+            ScatterXAxis::AvgPowerW,
+            None,
+            false,
+        ),
+    ]
 }
 
 pub fn apply_theme_preference(pref: ThemePreference, window: &mut Window, cx: &mut App) {
