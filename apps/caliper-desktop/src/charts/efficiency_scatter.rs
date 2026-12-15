@@ -1,15 +1,13 @@
-use crate::charts::{hex_hsla, render_batch_legend, short_batch_label, tone_color};
-use crate::pages::surface_card;
+use crate::charts::{render_batch_legend, tone_color};
+use crate::ui::{Lang, caption, card, ellipsize, hex_hsla, t};
 use caliper_view_logic::{
-    EfficiencyScatterModel, ScatterXAxis, format_axis_tick, format_scatter_tooltip_rows,
-    padded_linear_domain,
+    EfficiencyScatterModel, ScatterXAxis, compute_plot_height, format_axis_tick,
+    format_scatter_tooltip_rows, padded_linear_domain, workload_name,
 };
-use gpui_kit::component::label::Label;
 use gpui_kit::component::plot::label::{PlotLabel, TEXT_SIZE, Text, measure_text_width};
 use gpui_kit::component::plot::scale::{Scale, ScaleLinear};
 use gpui_kit::component::plot::tooltip::{CrossLine, Dot, Tooltip, TooltipState};
 use gpui_kit::component::plot::{AxisLabelSide, AxisText, Grid, IntoPlot, Plot, PlotAxis};
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::*;
 use gpui_kit::*;
 
@@ -27,6 +25,7 @@ pub struct EfficiencyScatterPlot {
     model: EfficiencyScatterModel,
     x_axis: ScatterXAxis,
     y_axis_gutter: f32,
+    lang: Lang,
 }
 
 impl EfficiencyScatterPlot {
@@ -34,12 +33,14 @@ impl EfficiencyScatterPlot {
         id: impl Into<ElementId>,
         model: EfficiencyScatterModel,
         x_axis: ScatterXAxis,
+        lang: Lang,
     ) -> Self {
         Self {
             id: id.into(),
             model,
             x_axis,
             y_axis_gutter: MIN_Y_GUTTER,
+            lang,
         }
     }
 
@@ -214,7 +215,7 @@ impl Plot for EfficiencyScatterPlot {
         // Sweet spot hint + scatter point dots and labels
         let mut labels = vec![
             Text::new(
-                "Sweet Spot (Lower Power/Temp · Higher Score)",
+                t(self.lang, "Sweet spot"),
                 point(px(left + 8.0), px(top + 6.0)),
                 success,
             )
@@ -263,7 +264,7 @@ impl Plot for EfficiencyScatterPlot {
             };
             labels.push(
                 Text::new(
-                    short_batch_label(&pt.batch_label, 20),
+                    ellipsize(&pt.batch_label, 20),
                     point(px(label_x), px(px_y - 5.0)),
                     fg,
                 )
@@ -346,7 +347,7 @@ impl Plot for EfficiencyScatterPlot {
             ))
             .title(pt.batch_label.clone());
 
-        for row in format_scatter_tooltip_rows(pt) {
+        for row in format_scatter_tooltip_rows(pt, self.lang) {
             tooltip = tooltip
                 .plain_row(row.label, row.value)
                 .value_color(tone_color(row.tone, cx));
@@ -356,24 +357,30 @@ impl Plot for EfficiencyScatterPlot {
     }
 }
 
-/// Renders the Performance vs Power/Temperature Efficiency Scatter card.
+/// Renders the performance vs power/temperature efficiency scatter card.
 pub fn render_efficiency_scatter_card(
+    lang: Lang,
     model: EfficiencyScatterModel,
     x_axis: ScatterXAxis,
+    axis_toggle: Div,
+    pickers: Div,
+    viewport_h: f32,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
-    let legend_items: Vec<(String, u32)> = model
-        .points
-        .iter()
-        .map(|p| (p.batch_label.clone(), p.color_hex))
-        .collect();
     let has_x_data = model.points.iter().any(|p| x_axis.extract(p).is_some());
     let plot_id = SharedString::from(format!(
         "efficiency-scatter-{}-{}",
         model.workload_id,
         x_axis.unit_symbol()
     ));
+
+    let legend_items: Vec<(String, u32)> = model
+        .points
+        .iter()
+        .map(|p| (p.batch_label.clone(), p.color_hex))
+        .collect();
+    let legend = render_batch_legend(&legend_items, cx);
 
     let header = div()
         .h_flex()
@@ -383,53 +390,37 @@ pub fn render_efficiency_scatter_card(
         .child(
             div()
                 .h_flex()
-                .items_center()
+                .items_baseline()
                 .gap_2()
+                .min_w_0()
                 .child(
-                    Tag::secondary()
-                        .small()
-                        .outline()
-                        .child(model.subsystem.display_name()),
-                )
-                .child(
-                    Label::new(format!("{} — Score vs {}", model.title, x_axis.label()))
+                    div()
                         .text_sm()
-                        .font_semibold()
-                        .text_color(theme.foreground),
-                ),
+                        .font_medium()
+                        .text_color(theme.foreground)
+                        .truncate()
+                        .child(workload_name(lang, &model.workload_id, &model.title).to_string()),
+                )
+                .child(caption(t(lang, "Score vs power / temperature"), cx)),
         )
-        .child(
-            Label::new("Y: Normalized Score (pts) · Top-left is optimal efficiency")
-                .text_xs()
-                .text_color(theme.muted_foreground),
-        );
+        .child(axis_toggle);
 
+    let body = card(cx).child(pickers).child(header).child(legend);
     if !has_x_data {
-        return surface_card(cx)
-            .child(header)
-            .child(render_batch_legend(&legend_items, cx))
-            .child(
-                div()
-                    .p_4()
-                    .rounded_md()
-                    .bg(theme.background)
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(
-                        Label::new(format!(
-                            "Selected batches do not contain {} telemetry for this workload. Try switching the X-axis metric or selecting another workload.",
-                            x_axis.label()
-                        ))
-                        .text_xs()
-                        .text_color(theme.muted_foreground),
-                    ),
-            );
+        return body.child(caption(
+            t(
+                lang,
+                "No data for this axis. Try the other axis or another test.",
+            ),
+            cx,
+        ));
     }
 
-    let plot = EfficiencyScatterPlot::new(plot_id, model, x_axis);
-
-    surface_card(cx)
-        .child(header)
-        .child(render_batch_legend(&legend_items, cx))
-        .child(div().w_full().h(px(350.0)).child(plot))
+    let plot = EfficiencyScatterPlot::new(plot_id, model, x_axis, lang);
+    body.child(
+        div()
+            .w_full()
+            .h(px(compute_plot_height(viewport_h)))
+            .child(plot),
+    )
 }

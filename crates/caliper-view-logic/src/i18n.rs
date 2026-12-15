@@ -1,0 +1,775 @@
+//! UI-agnostic localization layer (WP-404).
+//!
+//! English source strings double as lookup keys: [`tr`] returns the key itself for
+//! [`Lang::En`] and the Simplified Chinese translation for [`Lang::Zh`] (falling back to the key
+//! when no translation exists). Domain vocabularies (workloads, subsystems, scenarios, hardware
+//! fingerprint fields, telemetry channels) have dedicated helpers so persisted English data never
+//! leaks into the Chinese UI.
+
+use caliper_core::{LanguagePreference, ScenarioId, Subsystem};
+use std::collections::HashMap;
+use std::fmt::Display;
+use std::sync::OnceLock;
+
+/// Resolved UI language actually used for rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Lang {
+    #[default]
+    En,
+    Zh,
+}
+
+impl Lang {
+    /// Resolves a persisted preference against the OS locale (e.g. `zh-CN`, `en-US`).
+    pub fn resolve(pref: LanguagePreference, system_locale: Option<&str>) -> Self {
+        match pref {
+            LanguagePreference::ZhCn => Self::Zh,
+            LanguagePreference::En => Self::En,
+            LanguagePreference::System => match system_locale {
+                Some(loc) if loc.trim().to_ascii_lowercase().starts_with("zh") => Self::Zh,
+                _ => Self::En,
+            },
+        }
+    }
+
+    pub fn is_zh(self) -> bool {
+        self == Self::Zh
+    }
+}
+
+/// Native display name of a selectable language (shown identically in both UIs).
+pub fn language_native_name(pref: LanguagePreference, lang: Lang) -> &'static str {
+    match pref {
+        LanguagePreference::System => tr(lang, "Follow System"),
+        LanguagePreference::ZhCn => "简体中文",
+        LanguagePreference::En => "English",
+    }
+}
+
+fn zh_table() -> &'static HashMap<&'static str, &'static str> {
+    static TABLE: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    TABLE.get_or_init(|| ZH_ENTRIES.iter().copied().collect())
+}
+
+/// Translates an English source string.
+pub fn tr(lang: Lang, key: &str) -> &str {
+    match lang {
+        Lang::En => key,
+        Lang::Zh => zh_table().get(key).copied().unwrap_or(key),
+    }
+}
+
+/// Returns `true` when `key` has a Simplified Chinese translation.
+pub fn has_zh_translation(key: &str) -> bool {
+    zh_table().contains_key(key)
+}
+
+/// Translates a template and substitutes positional `{0}`, `{1}`, ... placeholders.
+pub fn trf(lang: Lang, template: &str, args: &[&dyn Display]) -> String {
+    let mut out = tr(lang, template).to_string();
+    for (idx, arg) in args.iter().enumerate() {
+        out = out.replace(&format!("{{{idx}}}"), &arg.to_string());
+    }
+    out
+}
+
+/// Formats a points value for display: rounded to the nearest integer (half away from zero),
+/// with a localized unit suffix. Underlying data keeps full floating point precision.
+pub fn format_points(lang: Lang, value: f64) -> String {
+    format!("{} {}", format_points_number(value), tr(lang, "pts"))
+}
+
+/// Formats a points value as a bare rounded integer (`1234.6` -> `"1235"`); non-finite -> `"—"`.
+pub fn format_points_number(value: f64) -> String {
+    if !value.is_finite() {
+        return "—".to_string();
+    }
+    let rounded = value.round();
+    if rounded == 0.0 {
+        "0".to_string()
+    } else {
+        format!("{rounded:.0}")
+    }
+}
+
+/// Localized unit symbol (physical units pass through unchanged; `pts` is localized).
+pub fn unit_label(lang: Lang, unit_symbol: &str) -> String {
+    tr(lang, unit_symbol).to_string()
+}
+
+/// Localizes a pre-formatted metric string (replaces trailing `" pts"` with `" 分"` in Chinese
+/// while leaving standard physical units such as `GFLOP/s`, `GB/s`, `ns`, `IOPS` untouched).
+pub fn localize_display_value(lang: Lang, display_value: &str) -> String {
+    if lang == Lang::Zh
+        && let Some(prefix) = display_value.strip_suffix(" pts")
+    {
+        return format!("{prefix} {}", tr(lang, "pts"));
+    }
+    display_value.to_string()
+}
+
+/// Localized subsystem name.
+pub fn subsystem_name(lang: Lang, subsystem: Subsystem) -> &'static str {
+    tr(lang, subsystem.display_name())
+}
+
+/// Localized scenario title.
+pub fn scenario_title(lang: Lang, id: ScenarioId) -> &'static str {
+    let en = match id {
+        ScenarioId::Gaming => "Gaming",
+        ScenarioId::VideoRendering => "Video & Content Creation",
+        ScenarioId::ScientificComputing => "Scientific Computing",
+        ScenarioId::DeepLearning => "Deep Learning & Local AI",
+        ScenarioId::OverclockTuning => "Overclock & Tuning",
+        ScenarioId::Custom => "Custom",
+    };
+    tr(lang, en)
+}
+
+/// Localized one-line scenario description.
+pub fn scenario_description(lang: Lang, id: ScenarioId) -> &'static str {
+    let en = match id {
+        ScenarioId::Gaming => {
+            "Single-thread response, cache latency, GPU shading, frame pacing and SSD asset loading."
+        }
+        ScenarioId::VideoRendering => {
+            "All-core encode throughput, FP64 rendering, memory bandwidth and sequential SSD I/O."
+        }
+        ScenarioId::ScientificComputing => {
+            "FP64 SIMD GEMM and FFT with residual checks, thread scaling, cache and memory."
+        }
+        ScenarioId::DeepLearning => {
+            "GPU FP16 GEMM, LLM decode on GPU and CPU, VRAM and PCIe bandwidth, dataset I/O."
+        }
+        ScenarioId::OverclockTuning => {
+            "Multi-batch A/B for BIOS, EXPO, PBO and cooling changes across CPU, memory and GPU."
+        }
+        ScenarioId::Custom => "Hand-picked workloads.",
+    };
+    tr(lang, en)
+}
+
+/// Known workload families: `(id prefix without version, English short name)`.
+const WORKLOAD_NAMES: &[(&str, &str)] = &[
+    ("cpu.scalar_boost", "CPU Single-Core Boost"),
+    ("cpu.fp64_gemm_mt", "CPU FP64 GEMM"),
+    ("cpu.fft_fp64_mt", "CPU FP64 FFT"),
+    ("cpu.thread_scaling", "CPU Thread Scaling"),
+    ("cpu.compression_mix", "CPU Compression + Hash"),
+    ("cpu.thermal_soak", "CPU Thermal Soak"),
+    ("mem.stream_triad", "Memory Bandwidth (Triad)"),
+    ("mem.pointer_chase_latency", "Memory Latency"),
+    ("mem.cache_latency_ladder", "Cache & Memory Latency Ladder"),
+    ("gpu.fp32_compute", "GPU FP32 Compute"),
+    ("gpu.fp16_gemm", "GPU FP16 GEMM"),
+    ("gpu.vram_bandwidth", "GPU VRAM Bandwidth"),
+    ("gpu.pcie_transfer", "PCIe Transfer"),
+    ("gpu.frame_pacing_sim", "Frame Pacing Simulation"),
+    ("llm.decode_q4_cpu", "LLM Decode 8B Q4 (CPU)"),
+    ("llm.decode_q4_gpu", "LLM Decode 8B Q4 (GPU)"),
+    ("storage.seq1m_q8t1", "SSD Seq 1M Q8T1"),
+    ("storage.seq1m_q1t1", "SSD Seq 1M Q1T1"),
+    ("storage.rnd4k_q32t16", "SSD Random 4K Q32T16"),
+    ("storage.rnd4k_q1t1", "SSD Random 4K Q1T1"),
+    ("storage.mixed_70r30w_4k", "SSD Mixed 4K 70/30"),
+    ("telemetry.cpu_temp_c", "CPU Temperature"),
+    ("telemetry.cpu_clock_mhz", "CPU Clock"),
+    ("telemetry.cpu_power_w", "CPU Package Power"),
+    ("telemetry.gpu_temp_c", "GPU Temperature"),
+    ("telemetry.gpu_power_w", "GPU Board Power"),
+];
+
+fn workload_family(workload_id: &str) -> &str {
+    match workload_id.rsplit_once('.') {
+        Some((family, version))
+            if version.len() >= 2
+                && version.starts_with('v')
+                && version[1..].chars().all(|c| c.is_ascii_digit()) =>
+        {
+            family
+        }
+        _ => workload_id,
+    }
+}
+
+/// Localized concise workload name; unknown workloads fall back to `fallback` (persisted name).
+pub fn workload_name<'a>(lang: Lang, workload_id: &str, fallback: &'a str) -> &'a str {
+    let family = workload_family(workload_id);
+    match WORKLOAD_NAMES.iter().find(|(prefix, _)| *prefix == family) {
+        Some((_, en)) => tr(lang, en),
+        None => fallback,
+    }
+}
+
+/// Localized hardware fingerprint field name (from `caliper_core::hardware_fingerprint_entries`).
+pub fn hardware_field_name(lang: Lang, field: &str) -> &str {
+    tr(lang, field)
+}
+
+/// Localized hardware fingerprint value (`unknown` / `n/a` placeholders are translated).
+pub fn hardware_value(lang: Lang, value: &str) -> String {
+    match value.trim() {
+        "unknown" | "" => tr(lang, "unknown").to_string(),
+        "n/a" => tr(lang, "n/a").to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Simplified Chinese translations keyed by the English source string.
+static ZH_ENTRIES: &[(&str, &str)] = &[
+    // ── Units & generic vocabulary ───────────────────────────────────────────
+    ("pts", "分"),
+    ("unknown", "未知"),
+    ("n/a", "无"),
+    ("Baseline", "基准"),
+    ("Base", "基准"),
+    ("Follow System", "跟随系统"),
+    ("Higher is better", "越高越好"),
+    ("Lower is better", "越低越好"),
+    // ── Subsystems ────────────────────────────────────────────────────────────
+    ("CPU", "CPU"),
+    ("Memory", "内存"),
+    ("GPU", "GPU"),
+    ("Storage", "存储"),
+    ("System", "系统"),
+    // ── Scenarios ─────────────────────────────────────────────────────────────
+    ("Gaming", "游戏性能"),
+    ("Video & Content Creation", "视频渲染与内容创作"),
+    ("Scientific Computing", "科学计算"),
+    ("Deep Learning & Local AI", "深度学习与本地大模型"),
+    ("Overclock & Tuning", "超频与散热调优"),
+    ("Custom", "自定义"),
+    (
+        "Single-thread response, cache latency, GPU shading, frame pacing and SSD asset loading.",
+        "单核响应、缓存延迟、GPU 着色、帧时间与 SSD 资源加载。",
+    ),
+    (
+        "All-core encode throughput, FP64 rendering, memory bandwidth and sequential SSD I/O.",
+        "全核编码吞吐、FP64 渲染计算、内存带宽与 SSD 顺序读写。",
+    ),
+    (
+        "FP64 SIMD GEMM and FFT with residual checks, thread scaling, cache and memory.",
+        "FP64 SIMD 矩阵与 FFT（含残差校验）、线程扩展、缓存与内存。",
+    ),
+    (
+        "GPU FP16 GEMM, LLM decode on GPU and CPU, VRAM and PCIe bandwidth, dataset I/O.",
+        "GPU FP16 矩阵、大模型 GPU/CPU 解码、显存与 PCIe 带宽、数据集读取。",
+    ),
+    (
+        "Multi-batch A/B for BIOS, EXPO, PBO and cooling changes across CPU, memory and GPU.",
+        "面向 BIOS / EXPO / PBO 与散热改动的多批次对比，覆盖 CPU、内存与 GPU。",
+    ),
+    ("Hand-picked workloads.", "自选测试项。"),
+    // ── Workloads ─────────────────────────────────────────────────────────────
+    ("CPU Single-Core Boost", "CPU 单核睿频"),
+    ("CPU FP64 GEMM", "CPU FP64 矩阵乘"),
+    ("CPU FP64 FFT", "CPU FP64 FFT"),
+    ("CPU Thread Scaling", "CPU 线程扩展"),
+    ("CPU Compression + Hash", "CPU 压缩与哈希"),
+    ("CPU Thermal Soak", "CPU 持续热稳态"),
+    ("Memory Bandwidth (Triad)", "内存带宽（Triad）"),
+    ("Memory Latency", "内存延迟"),
+    ("Cache & Memory Latency Ladder", "缓存与内存延迟阶梯"),
+    ("GPU FP32 Compute", "GPU FP32 算力"),
+    ("GPU FP16 GEMM", "GPU FP16 矩阵乘"),
+    ("GPU VRAM Bandwidth", "GPU 显存带宽"),
+    ("PCIe Transfer", "PCIe 传输带宽"),
+    ("Frame Pacing Simulation", "帧时间模拟"),
+    ("LLM Decode 8B Q4 (CPU)", "大模型解码 8B Q4（CPU）"),
+    ("LLM Decode 8B Q4 (GPU)", "大模型解码 8B Q4（GPU）"),
+    ("SSD Seq 1M Q8T1", "SSD 顺序 1M Q8T1"),
+    ("SSD Seq 1M Q1T1", "SSD 顺序 1M Q1T1"),
+    ("SSD Random 4K Q32T16", "SSD 随机 4K Q32T16"),
+    ("SSD Random 4K Q1T1", "SSD 随机 4K Q1T1"),
+    ("SSD Mixed 4K 70/30", "SSD 4K 混合读写 70/30"),
+    ("CPU Temperature", "CPU 温度"),
+    ("CPU Clock", "CPU 频率"),
+    ("CPU Package Power", "CPU 封装功耗"),
+    ("GPU Temperature", "GPU 温度"),
+    ("GPU Board Power", "GPU 板卡功耗"),
+    // ── Capability radar axes ────────────────────────────────────────────────
+    ("CPU Single-Core", "CPU 单核"),
+    ("CPU Multi-Core", "CPU 多核"),
+    ("Memory Bandwidth", "内存带宽"),
+    ("GPU Compute", "GPU 算力"),
+    ("Storage I/O", "存储 I/O"),
+    // ── Hardware fingerprint fields ─────────────────────────────────────────
+    ("BIOS", "BIOS"),
+    ("RAM Speed (MT/s)", "内存频率（MT/s）"),
+    ("RAM Capacity (GiB)", "内存容量（GiB）"),
+    ("Power Plan", "电源计划"),
+    ("Motherboard", "主板"),
+    ("RAM DIMMs", "内存条数"),
+    ("OS", "操作系统"),
+    // ── Tooltips ──────────────────────────────────────────────────────────────
+    ("Raw Value", "原始值"),
+    ("Score", "得分"),
+    ("Delta vs Baseline", "相对基准"),
+    ("CV", "变异系数"),
+    ("Perf / Watt", "能效比"),
+    ("Avg Power", "平均功耗"),
+    ("Peak Temp", "峰值温度"),
+    ("CCD Delta", "CCD 温差"),
+    ("Clock Health", "频率健康"),
+    ("Clock stretching suspected", "疑似时钟拉伸"),
+    ("Avg Power (W)", "平均功耗（W）"),
+    ("Peak Temp (°C)", "峰值温度（°C）"),
+    // ── Run progress & telemetry bar ────────────────────────────────────────
+    ("Ready", "就绪"),
+    ("Preparing…", "准备中…"),
+    ("Completed", "已完成"),
+    ("Running {0}", "正在运行 {0}"),
+    ("Telemetry off", "遥测已关闭"),
+    ("Sampling sensors…", "正在采样传感器…"),
+    ("Telemetry captured during runs", "运行期间自动采集遥测"),
+    ("RAM", "内存"),
+    // ── Navigation & Shell ──────────────────────────────────────────────────
+    ("Run", "测试"),
+    ("Compare", "对比"),
+    ("Batches", "批次库"),
+    ("Settings", "设置"),
+    ("Switch to light theme", "切换浅色主题"),
+    ("Switch to dark theme", "切换深色主题"),
+    ("Detecting hardware…", "正在识别硬件…"),
+    (
+        "{0} cores / {1} threads · {2} batches",
+        "{0} 核 / {1} 线程 · {2} 个批次",
+    ),
+    ("{0} cores / {1} threads", "{0} 核 / {1} 线程"),
+    // ── Placeholders & Form Fields ──────────────────────────────────────────
+    (
+        "e.g. BIOS 1402 | EXPO 6000 | CO -15",
+        "例如 BIOS 1402 | EXPO 6000 | CO -15",
+    ),
+    (
+        "e.g. bios:1402, ram:expo6000",
+        "例如 bios:1402, ram:expo6000",
+    ),
+    (
+        "Cooling, fan curve, voltage…",
+        "散热方案、风扇曲线、电压备注…",
+    ),
+    ("Default: system temp directory", "默认：系统临时目录"),
+    ("e.g. RTX 5070 or Radeon", "例如 RTX 5070 或 Radeon"),
+    (
+        "Search name, notes, tags, CPU, BIOS…",
+        "搜索名称、备注、标签、CPU、BIOS…",
+    ),
+    ("Batch name", "批次名称"),
+    ("Tags", "标签"),
+    ("Tags, comma separated", "标签，以逗号分隔"),
+    ("Notes", "备注"),
+    // ── Run Page ────────────────────────────────────────────────────────────
+    ("Run Benchmark", "运行测试"),
+    ("Scenario", "测试场景"),
+    ("{0} tests", "{0} 项测试"),
+    ("Quick mode", "快速模式"),
+    ("1 iteration, no cooldown", "单轮迭代、无冷却间隔"),
+    ("Live telemetry", "实时遥测"),
+    ("Running…", "测试中…"),
+    ("Start", "开始测试"),
+    ("Composite score", "综合分"),
+    ("Test", "测试项"),
+    ("Result", "结果"),
+    ("Check", "校验"),
+    ("{0} run notes", "{0} 条运行提示"),
+    ("Compare results", "前往对比"),
+    ("{0} · Quick", "{0} · 快速"),
+    // ── Compare Page & Charts ───────────────────────────────────────────────
+    (
+        "Run at least two benchmarks to compare tuning results.",
+        "至少完成两次测试后即可进行多批次调优对比。",
+    ),
+    ("Go to Run", "前往测试"),
+    ("Sample data", "示例数据"),
+    ("Back to my batches", "返回实测批次"),
+    ("View sample data", "预览示例数据"),
+    ("Hardware diff", "硬件差异"),
+    ("Set base", "设为基准"),
+    ("{0} / {1} selected", "已选 {0} / {1}"),
+    ("Hardware matches the baseline", "硬件环境与基准一致"),
+    (
+        "{0} hardware fields differ from the baseline",
+        "有 {0} 项硬件配置与基准不同",
+    ),
+    ("{0} possible clock stretching", "检测到 {0} 处疑似时钟拉伸"),
+    ("View details", "查看详情"),
+    ("Scores", "分数对比"),
+    ("Curves", "扩展曲线"),
+    ("Radar", "能力雷达"),
+    ("Efficiency", "能效散点"),
+    (
+        "The selected batches share no tests.",
+        "所选批次没有共同的测试项。",
+    ),
+    (
+        "No curve or telemetry data in the selected batches.",
+        "所选批次暂无曲线或遥测时序数据。",
+    ),
+    (
+        "No power or temperature telemetry in the selected batches.",
+        "所选批次暂无功耗或温度遥测数据。",
+    ),
+    ("Not in baseline", "基准未包含"),
+    ("Scaling", "扩展比"),
+    ("Decay", "衰减"),
+    ("Peak", "峰值"),
+    ("Sweet spot", "甜点区间"),
+    ("Score vs power / temperature", "得分与功耗 / 温度关系"),
+    (
+        "No data for this axis. Try the other axis or another test.",
+        "该坐标轴暂无数据，请切换坐标轴或其他测试项。",
+    ),
+    ("Capability radar", "六维能力雷达"),
+    (
+        "100 = best selected batch per axis",
+        "100 = 该维度最高分批次",
+    ),
+    (
+        "At least 3 capability dimensions are needed. Run a broader scenario.",
+        "至少需要 3 个硬件能力维度才能绘制雷达图，请运行覆盖更广的测试场景。",
+    ),
+    ("Leader per axis", "各维度领先"),
+    // ── Batches Page ────────────────────────────────────────────────────────
+    ("Clear A/B", "清除 A/B"),
+    ("Open data folder", "打开数据目录"),
+    ("Reload", "刷新"),
+    ("Dismiss", "关闭"),
+    ("All", "全部"),
+    ("{0} of {1}", "显示 {0} / {1}"),
+    ("Clear", "清除"),
+    (
+        "No batches yet. Run a benchmark to capture your first baseline.",
+        "暂无本地批次，前往运行一次测试以建立首条基准记录。",
+    ),
+    ("Preview hardware diff", "预览硬件差异"),
+    (
+        "No batches match the current filters.",
+        "没有符合当前筛选条件的批次。",
+    ),
+    ("Telemetry", "遥测"),
+    ("Use as diff A", "设为差异对比 A"),
+    ("Use as diff B", "设为差异对比 B"),
+    ("Edit", "编辑"),
+    ("Link Argus", "关联 Argus"),
+    (
+        "Import matching Argus .hist telemetry",
+        "导入匹配时间窗的 Argus .hist 遥测",
+    ),
+    ("Delete", "删除"),
+    ("Cancel", "取消"),
+    ("Save", "保存"),
+    ("This computer", "本机硬件信息"),
+    // ── Hardware Diff Drawer ────────────────────────────────────────────────
+    ("Changed ({0})", "仅看差异 ({0})"),
+    ("All ({0})", "全部 ({0})"),
+    (
+        "Identical hardware — a controlled A/B comparison.",
+        "硬件与环境完全一致，属于受控 A/B 对比。",
+    ),
+    (
+        "{0} of {1} fields differ. Check them before attributing score changes.",
+        "{1} 项中有 {0} 项存在差异，归因分数变化前请先核对。",
+    ),
+    ("Swap A and B", "交换 A / B"),
+    ("Close", "关闭"),
+    ("No differences.", "无差异。"),
+    // ── Settings Page ───────────────────────────────────────────────────────
+    ("Dark", "深色"),
+    ("Light", "浅色"),
+    ("Appearance", "外观"),
+    ("Theme", "主题"),
+    ("Language", "语言"),
+    ("Applies immediately.", "切换后立即生效并自动保存。"),
+    ("{0}×", "{0} 轮"),
+    ("Benchmark policy", "测试策略"),
+    ("Iterations per test", "每项测试迭代次数"),
+    ("Cooldown between tests (ms)", "测试项冷却间隔（ms）"),
+    ("Quick mode by default", "默认启用快速模式"),
+    ("Live telemetry by default", "默认启用实时遥测"),
+    ("Data sources", "数据源"),
+    ("Storage test scratch folder", "磁盘测试暂存目录"),
+    ("GPU adapter filter", "GPU 适配器筛选关键词"),
+    ("Argus history folder", "Argus 历史遥测目录"),
+    ("Restore defaults", "恢复默认"),
+    (
+        "Set by the --data-dir launch option.",
+        "由启动参数 --data-dir 指定。",
+    ),
+    (
+        "Set by the CALIPER_DATA_DIR environment variable.",
+        "由环境变量 CALIPER_DATA_DIR 指定。",
+    ),
+    (
+        "Development build: shared data folder in the workspace.",
+        "开发构建：使用工作区共享数据目录。",
+    ),
+    (
+        "Portable: stored next to the application.",
+        "便携模式：保存在应用程序所在目录。",
+    ),
+    (
+        "The application folder is read-only, so the user profile folder is used.",
+        "应用程序目录不可写，已自动回退至用户目录。",
+    ),
+    (
+        "No writable folder was found, so the temporary folder is used.",
+        "未找到可写数据目录，已回退至系统临时目录。",
+    ),
+    ("Local data", "本地数据目录"),
+    ("Config file: {0}", "配置文件：{0}"),
+    ("Open folder", "打开目录"),
+    ("Previous data folder", "旧版数据目录"),
+    (
+        "{0} batches found in {1}. Importing copies them; nothing is deleted.",
+        "在 {1} 中发现 {0} 个旧批次。导入仅复制文件，不会删除原数据。",
+    ),
+    ("Import", "导入"),
+    // ── Notices & Errors ────────────────────────────────────────────────────
+    ("Reloaded {0} batches.", "已重新加载 {0} 个批次。"),
+    (
+        "Could not read the batch store: {0}",
+        "无法读取批次目录：{0}",
+    ),
+    ("Saved “{0}”.", "已保存“{0}”。"),
+    (
+        "Batch {0} no longer exists on disk.",
+        "批次 {0} 已不在磁盘上。",
+    ),
+    ("Could not save changes: {0}", "无法保存修改：{0}"),
+    ("Deleted “{0}”.", "已删除“{0}”。"),
+    ("Could not delete the batch: {0}", "无法删除批次：{0}"),
+    ("Could not open {0}: {1}", "无法打开 {0}：{1}"),
+    (
+        "Imported {0} batches ({1} already present, {2} unreadable).",
+        "已导入 {0} 个批次（{1} 个已存在，{2} 个无法读取）。",
+    ),
+    ("Import failed: {0}", "导入失败：{0}"),
+    (
+        "Scanning Argus history in {0}…",
+        "正在扫描 {0} 中的 Argus 历史日志…",
+    ),
+    (
+        "Linked {0} Argus samples to {1}/{2} tests from {3} files.",
+        "已从 {3} 个文件关联 {0} 条 Argus 采样至 {1}/{2} 项测试。",
+    ),
+    ("Settings saved.", "设置已保存。"),
+    ("Defaults restored.", "已恢复默认设置。"),
+    (
+        "Could not save config.json: {0}",
+        "无法保存 config.json：{0}",
+    ),
+    ("Could not save the batch: {0}", "无法保存批次文件：{0}"),
+    (
+        "Could not save the telemetry stream: {0}",
+        "无法保存遥测流：{0}",
+    ),
+    (
+        "Could not open the batch store: {0}",
+        "无法打开批次目录：{0}",
+    ),
+    (
+        "Batch {0} has no valid time window.",
+        "批次 {0} 缺少有效时间窗口。",
+    ),
+    (
+        "Argus history not found at {0}. Set the path in Settings.",
+        "未在 {0} 找到 Argus 历史日志，可在设置中修改路径。",
+    ),
+    (
+        "No Argus history overlaps this batch ({0} – {1}).",
+        "未找到与该批次时间（{0} – {1}）重叠的 Argus 历史日志。",
+    ),
+    ("Could not parse {0}: {1}", "无法解析 {0}：{1}"),
+    (
+        "Parsed {0} Argus samples from {1} files, but none overlap the test windows.",
+        "已从 {1} 个文件解析 {0} 条 Argus 采样，但均未与测试时间窗口重叠。",
+    ),
+    (
+        "Could not start the benchmark worker: {0}",
+        "无法启动测试线程：{0}",
+    ),
+    (
+        "The benchmark worker crashed unexpectedly. Check system stability.",
+        "测试线程异常中断，请检查系统超频或稳定性设置。",
+    ),
+    (
+        "Storage scratch path {0} is not a directory.",
+        "磁盘暂存路径 {0} 不是目录。",
+    ),
+    (
+        "Could not create storage scratch directory {0}: {1}",
+        "无法创建磁盘暂存目录 {0}：{1}",
+    ),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn resolves_language_preference_against_system_locale() {
+        assert_eq!(
+            Lang::resolve(LanguagePreference::ZhCn, Some("en-US")),
+            Lang::Zh
+        );
+        assert_eq!(
+            Lang::resolve(LanguagePreference::En, Some("zh-CN")),
+            Lang::En
+        );
+        assert_eq!(
+            Lang::resolve(LanguagePreference::System, Some("zh-CN")),
+            Lang::Zh
+        );
+        assert_eq!(
+            Lang::resolve(LanguagePreference::System, Some("ZH-hans")),
+            Lang::Zh
+        );
+        assert_eq!(
+            Lang::resolve(LanguagePreference::System, Some("en-GB")),
+            Lang::En
+        );
+        assert_eq!(
+            Lang::resolve(LanguagePreference::System, Some("ja-JP")),
+            Lang::En
+        );
+        assert_eq!(Lang::resolve(LanguagePreference::System, None), Lang::En);
+    }
+
+    #[test]
+    fn translation_table_has_unique_non_empty_entries() {
+        let mut seen = HashSet::new();
+        for (en, zh) in ZH_ENTRIES {
+            assert!(seen.insert(*en), "duplicate translation key: {en}");
+            assert!(!en.trim().is_empty() && !zh.trim().is_empty());
+            let en_args = en.matches('{').count();
+            let zh_args = zh.matches('{').count();
+            assert_eq!(en_args, zh_args, "placeholder mismatch for '{en}'");
+        }
+    }
+
+    #[test]
+    fn translates_and_falls_back_to_source_key() {
+        assert_eq!(tr(Lang::En, "Memory"), "Memory");
+        assert_eq!(tr(Lang::Zh, "Memory"), "内存");
+        assert_eq!(tr(Lang::Zh, "Not In Table 123"), "Not In Table 123");
+        assert_eq!(
+            trf(Lang::Zh, "Running {0}", &[&"CPU FP64"]),
+            "正在运行 CPU FP64"
+        );
+        assert_eq!(trf(Lang::En, "Running {0}", &[&3]), "Running 3");
+    }
+
+    #[test]
+    fn formats_points_as_rounded_integers_in_both_languages() {
+        assert_eq!(format_points(Lang::En, 1234.4), "1234 pts");
+        assert_eq!(format_points(Lang::En, 1234.5), "1235 pts");
+        assert_eq!(format_points(Lang::Zh, 1499.96), "1500 分");
+        assert_eq!(format_points_number(-0.4), "0");
+        assert_eq!(format_points_number(-2.5), "-3");
+        assert_eq!(format_points_number(f64::NAN), "—");
+        assert_eq!(format_points_number(f64::INFINITY), "—");
+        assert_eq!(unit_label(Lang::Zh, "pts"), "分");
+        assert_eq!(unit_label(Lang::Zh, "GB/s"), "GB/s");
+        assert_eq!(localize_display_value(Lang::Zh, "1235 pts"), "1235 分");
+        assert_eq!(localize_display_value(Lang::En, "1235 pts"), "1235 pts");
+        assert_eq!(localize_display_value(Lang::Zh, "88.3 GB/s"), "88.3 GB/s");
+    }
+
+    #[test]
+    fn localizes_domain_vocabularies_without_leaking_english() {
+        let workload_ids = [
+            "cpu.scalar_boost.v1",
+            "cpu.fp64_gemm_mt.v1",
+            "cpu.fp64_gemm_mt.v2",
+            "cpu.fft_fp64_mt.v1",
+            "cpu.thread_scaling.v1",
+            "cpu.compression_mix.v1",
+            "cpu.thermal_soak.v1",
+            "mem.stream_triad.v1",
+            "mem.pointer_chase_latency.v1",
+            "mem.cache_latency_ladder.v1",
+            "gpu.fp32_compute.v1",
+            "gpu.fp16_gemm.v1",
+            "gpu.vram_bandwidth.v1",
+            "gpu.pcie_transfer.v1",
+            "gpu.frame_pacing_sim.v1",
+            "llm.decode_q4_cpu.v1",
+            "llm.decode_q4_gpu.v1",
+            "storage.seq1m_q8t1.v1",
+            "storage.seq1m_q1t1.v1",
+            "storage.rnd4k_q32t16.v1",
+            "storage.rnd4k_q1t1.v1",
+            "storage.mixed_70r30w_4k.v1",
+        ];
+        for wid in workload_ids {
+            let zh = workload_name(Lang::Zh, wid, "FALLBACK");
+            assert_ne!(zh, "FALLBACK", "{wid} must be known");
+            assert!(
+                has_zh_translation(workload_name(Lang::En, wid, "")),
+                "{wid}"
+            );
+        }
+        assert_eq!(
+            workload_name(Lang::Zh, "custom.user_kernel.v3", "User Kernel"),
+            "User Kernel"
+        );
+        assert_eq!(
+            workload_name(Lang::Zh, "cpu.scalar_boost.v12", "x"),
+            "CPU 单核睿频"
+        );
+        assert_eq!(
+            workload_name(Lang::En, "cpu.scalar_boost", "x"),
+            "CPU Single-Core Boost"
+        );
+
+        for sub in [
+            Subsystem::Cpu,
+            Subsystem::Memory,
+            Subsystem::Gpu,
+            Subsystem::Storage,
+            Subsystem::System,
+        ] {
+            assert!(has_zh_translation(sub.display_name()));
+        }
+        for id in [
+            ScenarioId::Gaming,
+            ScenarioId::VideoRendering,
+            ScenarioId::ScientificComputing,
+            ScenarioId::DeepLearning,
+            ScenarioId::OverclockTuning,
+            ScenarioId::Custom,
+        ] {
+            assert!(has_zh_translation(scenario_title(Lang::En, id)));
+            assert!(has_zh_translation(scenario_description(Lang::En, id)));
+        }
+        let fp = caliper_core::HardwareFingerprint::default();
+        for (field, _) in caliper_core::hardware_fingerprint_entries(&fp) {
+            assert!(has_zh_translation(field), "hardware field {field}");
+        }
+        for axis in [
+            "CPU Single-Core",
+            "CPU Multi-Core",
+            "Memory Bandwidth",
+            "Memory Latency",
+            "GPU Compute",
+            "Storage I/O",
+        ] {
+            assert!(has_zh_translation(axis), "radar axis {axis}");
+        }
+        assert_eq!(hardware_value(Lang::Zh, "unknown"), "未知");
+        assert_eq!(
+            hardware_value(Lang::Zh, "AMD Ryzen 9 9950X"),
+            "AMD Ryzen 9 9950X"
+        );
+        assert_eq!(
+            language_native_name(LanguagePreference::ZhCn, Lang::En),
+            "简体中文"
+        );
+        assert_eq!(
+            language_native_name(LanguagePreference::System, Lang::Zh),
+            "跟随系统"
+        );
+    }
+}

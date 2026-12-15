@@ -1,16 +1,14 @@
-use crate::charts::{hex_hsla, render_batch_legend, short_batch_label, tone_color};
-use crate::pages::surface_card;
+use crate::charts::tone_color;
+use crate::ui::{Lang, caption, card, ellipsize, hex_hsla, swatch, t};
 use caliper_view_logic::{
-    MultiBatchLineChartModel, align_line_hover_slice, direction_hint, format_axis_tick,
-    padded_linear_domain,
+    MultiBatchLineChartModel, align_line_hover_slice, compute_plot_height, direction_hint,
+    format_axis_tick, padded_linear_domain, unit_label, workload_name,
 };
-use gpui_kit::component::label::Label;
 use gpui_kit::component::plot::label::{TEXT_SIZE, measure_text_width};
 use gpui_kit::component::plot::scale::{Scale, ScaleLinear, ScalePoint};
 use gpui_kit::component::plot::shape::Line;
 use gpui_kit::component::plot::tooltip::{CrossLine, Dot, Tooltip, TooltipState};
 use gpui_kit::component::plot::{AxisLabelSide, AxisText, Curve, Grid, IntoPlot, Plot, PlotAxis};
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::*;
 use gpui_kit::*;
 use std::collections::HashMap;
@@ -27,6 +25,7 @@ pub struct MultiSeriesLinePlot {
     model: MultiBatchLineChartModel,
     baseline_batch_id: Option<String>,
     y_axis_gutter: f32,
+    lang: Lang,
 }
 
 impl MultiSeriesLinePlot {
@@ -34,12 +33,14 @@ impl MultiSeriesLinePlot {
         id: impl Into<ElementId>,
         model: MultiBatchLineChartModel,
         baseline_batch_id: Option<String>,
+        lang: Lang,
     ) -> Self {
         Self {
             id: id.into(),
             model,
             baseline_batch_id,
             y_axis_gutter: MIN_Y_GUTTER,
+            lang,
         }
     }
 
@@ -251,8 +252,12 @@ impl Plot for MultiSeriesLinePlot {
         _window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let slice =
-            align_line_hover_slice(&self.model, state.index, self.baseline_batch_id.as_deref())?;
+        let slice = align_line_hover_slice(
+            &self.model,
+            state.index,
+            self.baseline_batch_id.as_deref(),
+            self.lang,
+        )?;
         let (_, _, top, bottom) = self.plot_rect(bounds);
         let dot_stroke = cx.theme().background;
 
@@ -272,7 +277,11 @@ impl Plot for MultiSeriesLinePlot {
             .gap(px(10.0))
             .cross_line(CrossLine::new(state.cross_line).span(top, (bottom - top).max(1.0)))
             .dots(hover_dots)
-            .title(format!("{} ({})", slice.x_label, self.model.unit_symbol));
+            .title(format!(
+                "{} ({})",
+                slice.x_label,
+                unit_label(self.lang, &self.model.unit_symbol)
+            ));
 
         for entry in &slice.entries {
             let value_label = match &entry.delta_text {
@@ -282,7 +291,7 @@ impl Plot for MultiSeriesLinePlot {
             tooltip = tooltip
                 .row(
                     hex_hsla(entry.color_hex),
-                    short_batch_label(&entry.batch_label, 24),
+                    short_batch_label_owned(&entry.batch_label),
                     value_label,
                 )
                 .value_color(tone_color(entry.delta_tone, cx));
@@ -292,20 +301,60 @@ impl Plot for MultiSeriesLinePlot {
     }
 }
 
-/// Renders the Multi-Batch Overlaid Line Chart card with legend and series summary chips.
+fn short_batch_label_owned(label: &str) -> String {
+    ellipsize(label, 24)
+}
+
+/// One concise key metric per series (localized), shown inline in the legend.
+fn series_key_metric(
+    lang: Lang,
+    series: &caliper_view_logic::LineChartSeries,
+    unit: &str,
+) -> Option<String> {
+    if let Some(mp) = series.extra_metrics.get("mp_ratio") {
+        return Some(format!("{} {mp:.1}x", t(lang, "Scaling")));
+    }
+    if let Some(dram) = series.extra_metrics.get("dram_256mib_ns") {
+        return Some(format!("DRAM {dram:.1} ns"));
+    }
+    if let Some(tti) = series.extra_metrics.get("thermal_throttle_index_pct") {
+        return Some(format!("{} {tti:+.1}%", t(lang, "Decay")));
+    }
+    if let Some(peak) = series.extra_metrics.get("peak") {
+        return Some(format!("{} {peak:.1} {unit}", t(lang, "Peak")));
+    }
+    None
+}
+
+/// Renders the overlaid multi-batch line chart card: channel pickers, legend, adaptive plot.
 pub fn render_multi_line_card(
+    lang: Lang,
     model: MultiBatchLineChartModel,
     baseline_batch_id: Option<String>,
+    pickers: Div,
+    viewport_h: f32,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
-    let legend_items: Vec<(String, u32)> = model
-        .series
-        .iter()
-        .map(|s| (s.batch_label.clone(), s.color_hex))
-        .collect();
-    let summary_chips = render_series_summary_strip(&model, cx);
-    let plot_id = SharedString::from(format!("multi-line-{}", model.workload_id));
+    let unit = unit_label(lang, &model.unit_symbol);
+    let mut legend = div().h_flex().gap_4().flex_wrap().items_center();
+    for series in &model.series {
+        let mut item = div()
+            .h_flex()
+            .items_center()
+            .gap_1p5()
+            .text_xs()
+            .child(swatch(series.color_hex, 8.0))
+            .child(
+                div()
+                    .text_color(theme.muted_foreground)
+                    .child(ellipsize(&series.batch_label, 28)),
+            );
+        if let Some(metric) = series_key_metric(lang, series, &unit) {
+            item = item.child(div().text_color(theme.foreground).child(metric));
+        }
+        legend = legend.child(item);
+    }
 
     let header = div()
         .h_flex()
@@ -315,108 +364,26 @@ pub fn render_multi_line_card(
         .child(
             div()
                 .h_flex()
-                .items_center()
+                .items_baseline()
                 .gap_2()
-                .child(
-                    Tag::secondary()
-                        .small()
-                        .outline()
-                        .child(model.subsystem.display_name()),
-                )
-                .child(
-                    Label::new(format!("{} ({})", model.title, model.unit_symbol))
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(theme.foreground),
-                ),
-        )
-        .child(
-            Label::new(format!(
-                "{} · Hover to inspect synchronized deltas",
-                direction_hint(model.direction)
-            ))
-            .text_xs()
-            .text_color(theme.muted_foreground),
-        );
-
-    let plot = MultiSeriesLinePlot::new(plot_id, model, baseline_batch_id);
-
-    surface_card(cx)
-        .child(header)
-        .child(render_batch_legend(&legend_items, cx))
-        .child(div().w_full().h(px(330.0)).child(plot))
-        .child(summary_chips)
-}
-
-fn render_series_summary_strip(model: &MultiBatchLineChartModel, cx: &App) -> Div {
-    let theme = cx.theme();
-    let mut strip = div()
-        .h_flex()
-        .gap_3()
-        .flex_wrap()
-        .pt_2()
-        .border_t_1()
-        .border_color(theme.border);
-
-    for series in &model.series {
-        let mut metrics = Vec::new();
-        if let Some(mp) = series.extra_metrics.get("mp_ratio") {
-            metrics.push(format!("MP Ratio {mp:.2}x"));
-        }
-        if let Some(dram) = series.extra_metrics.get("dram_256mib_ns") {
-            metrics.push(format!("DRAM {dram:.1} ns"));
-        }
-        if let Some(tti) = series.extra_metrics.get("thermal_throttle_index_pct") {
-            metrics.push(format!("TTI {tti:+.1}%"));
-        }
-        if let (Some(avg), Some(peak)) = (
-            series.extra_metrics.get("avg"),
-            series.extra_metrics.get("peak"),
-        ) {
-            metrics.push(format!(
-                "Avg {avg:.1} / Peak {peak:.1} {}",
-                model.unit_symbol
-            ));
-        }
-        if metrics.is_empty()
-            && let Some(last) = series.points.last()
-        {
-            metrics.push(format!(
-                "{}: {:.1} {}",
-                last.x_label, last.y_value, model.unit_symbol
-            ));
-        }
-
-        strip = strip.child(
-            div()
-                .h_flex()
-                .items_center()
-                .gap_2()
-                .px_2p5()
-                .py_1()
-                .rounded_md()
-                .bg(theme.background)
-                .border_1()
-                .border_color(theme.border)
                 .child(
                     div()
-                        .size(px(8.0))
-                        .rounded_full()
-                        .bg(hex_hsla(series.color_hex)),
+                        .text_sm()
+                        .font_medium()
+                        .text_color(theme.foreground)
+                        .child(workload_name(lang, &model.workload_id, &model.title).to_string()),
                 )
-                .child(
-                    Label::new(short_batch_label(&series.batch_label, 22))
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(theme.foreground),
-                )
-                .child(
-                    Label::new(metrics.join(" · "))
-                        .text_xs()
-                        .text_color(theme.muted_foreground),
-                ),
-        );
-    }
+                .child(caption(unit.clone(), cx)),
+        )
+        .child(caption(t(lang, direction_hint(model.direction)), cx));
 
-    strip
+    let plot_id = SharedString::from(format!("multi-line-{}", model.workload_id));
+    let plot = MultiSeriesLinePlot::new(plot_id, model, baseline_batch_id, lang);
+
+    card(cx).child(pickers).child(header).child(legend).child(
+        div()
+            .w_full()
+            .h(px(compute_plot_height(viewport_h)))
+            .child(plot),
+    )
 }

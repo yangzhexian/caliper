@@ -1,3 +1,4 @@
+use crate::i18n::{Lang, tr, trf, workload_name};
 use caliper_core::TelemetrySummary;
 use serde::{Deserialize, Serialize};
 
@@ -46,8 +47,10 @@ pub fn resolve_batch_label(raw: &str, scenario_name: &str, quick: bool) -> Strin
     }
 }
 
-/// Computes deterministic progress percentage, step ratio label, and status text for the Run page.
+/// Computes deterministic progress percentage, step ratio label, and localized status text for the
+/// Run page.
 pub fn compute_run_progress(
+    lang: Lang,
     workload_id: Option<&str>,
     step: usize,
     total: usize,
@@ -55,17 +58,12 @@ pub fn compute_run_progress(
     completed: bool,
 ) -> RunProgressView {
     if completed {
-        let step_label = if total > 0 {
-            format!("[{total}/{total}]")
-        } else {
-            "Done".to_string()
-        };
         return RunProgressView {
             percent: 100.0,
             step: total,
             total,
-            step_label: step_label.clone(),
-            status_text: format!("{step_label} Benchmark completed"),
+            step_label: format!("{total} / {total}"),
+            status_text: tr(lang, "Completed").to_string(),
         };
     }
 
@@ -74,8 +72,8 @@ pub fn compute_run_progress(
             percent: 0.0,
             step: 0,
             total,
-            step_label: "Idle".to_string(),
-            status_text: "Ready — select a scenario and click Start Benchmark.".to_string(),
+            step_label: String::new(),
+            status_text: tr(lang, "Ready").to_string(),
         };
     }
 
@@ -84,18 +82,18 @@ pub fn compute_run_progress(
             percent: 0.0,
             step: 0,
             total: 0,
-            step_label: "Running".to_string(),
-            status_text: "Preparing benchmark...".to_string(),
+            step_label: String::new(),
+            status_text: tr(lang, "Preparing…").to_string(),
         };
     }
 
     let clamped_step = step.min(total);
     let completed_before = clamped_step.saturating_sub(1);
     let percent = ((completed_before as f32 / total as f32) * 100.0).clamp(0.0, 99.0);
-    let step_label = format!("[{clamped_step}/{total}]");
+    let step_label = format!("{clamped_step} / {total}");
     let status_text = match workload_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(wid) => format!("{step_label} Executing {wid}..."),
-        None => format!("{step_label} Preparing benchmark..."),
+        Some(wid) => trf(lang, "Running {0}", &[&workload_name(lang, wid, wid)]),
+        None => tr(lang, "Preparing…").to_string(),
     };
 
     RunProgressView {
@@ -111,7 +109,7 @@ pub fn compute_run_progress(
 /// `CPU 4.85 GHz · 82% | GPU 58°C · 148W | RAM 24.8 GiB`).
 ///
 /// Returns `None` when no finite sensor fields are present.
-pub fn format_compact_telemetry(summary: &TelemetrySummary) -> Option<String> {
+pub fn format_compact_telemetry(lang: Lang, summary: &TelemetrySummary) -> Option<String> {
     let mut sections = Vec::with_capacity(3);
 
     if let Some(cpu) = format_cpu_segment(summary) {
@@ -124,7 +122,7 @@ pub fn format_compact_telemetry(summary: &TelemetrySummary) -> Option<String> {
         .avg_mem_used_gib
         .filter(|v| v.is_finite() && *v > 0.0)
     {
-        sections.push(format!("RAM {ram:.1} GiB"));
+        sections.push(format!("{} {ram:.1} GiB", tr(lang, "RAM")));
     }
 
     if sections.is_empty() {
@@ -136,20 +134,21 @@ pub fn format_compact_telemetry(summary: &TelemetrySummary) -> Option<String> {
 
 /// Formats the Run page telemetry status bar with appropriate idle/disabled fallbacks.
 pub fn format_compact_telemetry_bar(
+    lang: Lang,
     summary: Option<&TelemetrySummary>,
     telemetry_enabled: bool,
     is_running: bool,
 ) -> String {
     if !telemetry_enabled {
-        return "Telemetry disabled for this run".to_string();
+        return tr(lang, "Telemetry off").to_string();
     }
-    if let Some(formatted) = summary.and_then(format_compact_telemetry) {
+    if let Some(formatted) = summary.and_then(|s| format_compact_telemetry(lang, s)) {
         return formatted;
     }
     if is_running {
-        "Telemetry: sampling CPU / GPU / RAM sensors...".to_string()
+        tr(lang, "Sampling sensors…").to_string()
     } else {
-        "Telemetry: ready (captured automatically during benchmark runs)".to_string()
+        tr(lang, "Telemetry captured during runs").to_string()
     }
 }
 
@@ -273,27 +272,35 @@ mod tests {
 
     #[test]
     fn computes_run_progress_across_idle_running_and_completed_states() {
-        let idle = compute_run_progress(None, 0, 5, false, false);
+        let idle = compute_run_progress(Lang::En, None, 0, 5, false, false);
         assert_eq!(idle.percent, 0.0);
-        assert_eq!(idle.step_label, "Idle");
+        assert_eq!(idle.step_label, "");
+        assert_eq!(idle.status_text, "Ready");
 
-        let step1 = compute_run_progress(Some("cpu.scalar_boost.v1"), 1, 5, true, false);
+        let step1 = compute_run_progress(Lang::En, Some("cpu.scalar_boost.v1"), 1, 5, true, false);
         assert_eq!(step1.percent, 0.0);
-        assert_eq!(step1.step_label, "[1/5]");
-        assert_eq!(step1.status_text, "[1/5] Executing cpu.scalar_boost.v1...");
+        assert_eq!(step1.step_label, "1 / 5");
+        assert_eq!(step1.status_text, "Running CPU Single-Core Boost");
 
-        let step3 = compute_run_progress(Some("cpu.fft_fp64_mt.v1"), 3, 5, true, false);
+        let step1_zh =
+            compute_run_progress(Lang::Zh, Some("cpu.scalar_boost.v1"), 1, 5, true, false);
+        assert_eq!(step1_zh.status_text, "正在运行 CPU 单核睿频");
+
+        let step3 = compute_run_progress(Lang::En, Some("cpu.fft_fp64_mt.v1"), 3, 5, true, false);
         assert!((step3.percent - 40.0).abs() < 1e-4);
-        assert_eq!(step3.step_label, "[3/5]");
+        assert_eq!(step3.step_label, "3 / 5");
 
-        let done = compute_run_progress(None, 5, 5, false, true);
+        let done = compute_run_progress(Lang::Zh, None, 5, 5, false, true);
         assert_eq!(done.percent, 100.0);
-        assert_eq!(done.step_label, "[5/5]");
-        assert_eq!(done.status_text, "[5/5] Benchmark completed");
+        assert_eq!(done.step_label, "5 / 5");
+        assert_eq!(done.status_text, "已完成");
 
-        let empty_running = compute_run_progress(None, 1, 0, true, false);
+        let empty_running = compute_run_progress(Lang::En, None, 1, 0, true, false);
         assert_eq!(empty_running.percent, 0.0);
-        assert_eq!(empty_running.step_label, "Running");
+        assert_eq!(empty_running.status_text, "Preparing…");
+
+        let unknown = compute_run_progress(Lang::Zh, Some("custom.kernel.v1"), 2, 3, true, false);
+        assert_eq!(unknown.status_text, "正在运行 custom.kernel.v1");
     }
 
     #[test]
@@ -307,8 +314,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            format_compact_telemetry(&full).as_deref(),
+            format_compact_telemetry(Lang::En, &full).as_deref(),
             Some("CPU 4.85 GHz · 82% | GPU 58°C · 148W | RAM 24.8 GiB")
+        );
+        assert_eq!(
+            format_compact_telemetry(Lang::Zh, &full).as_deref(),
+            Some("CPU 4.85 GHz · 82% | GPU 58°C · 148W | 内存 24.8 GiB")
         );
 
         let partial = TelemetrySummary {
@@ -318,19 +329,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            format_compact_telemetry(&partial).as_deref(),
+            format_compact_telemetry(Lang::En, &partial).as_deref(),
             Some("CPU 950 MHz · 65W · 71°C")
         );
 
         let empty = TelemetrySummary::default();
-        assert_eq!(format_compact_telemetry(&empty), None);
+        assert_eq!(format_compact_telemetry(Lang::En, &empty), None);
         assert_eq!(
-            format_compact_telemetry_bar(Some(&empty), true, true),
-            "Telemetry: sampling CPU / GPU / RAM sensors..."
+            format_compact_telemetry_bar(Lang::En, Some(&empty), true, true),
+            "Sampling sensors…"
         );
         assert_eq!(
-            format_compact_telemetry_bar(Some(&full), false, true),
-            "Telemetry disabled for this run"
+            format_compact_telemetry_bar(Lang::Zh, Some(&full), false, true),
+            "遥测已关闭"
+        );
+        assert_eq!(
+            format_compact_telemetry_bar(Lang::Zh, None, true, false),
+            "运行期间自动采集遥测"
         );
     }
 

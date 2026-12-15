@@ -1,5 +1,7 @@
 pub mod batches;
 pub mod chart_helpers;
+pub mod i18n;
+pub mod layout;
 pub mod runtime;
 pub mod sample_data;
 pub mod telemetry_timeline;
@@ -15,6 +17,15 @@ pub use chart_helpers::{
     direction_hint, format_axis_tick, format_bar_tooltip_rows, format_chart_value,
     format_scatter_tooltip_rows, list_curve_workloads, list_scatter_workloads,
     padded_linear_domain, summarize_radar_leaders,
+};
+pub use i18n::{
+    Lang, format_points, format_points_number, hardware_field_name, hardware_value,
+    has_zh_translation, language_native_name, localize_display_value, scenario_description,
+    scenario_title, subsystem_name, tr, trf, unit_label, workload_name,
+};
+pub use layout::{
+    DRAWER_WIDTH, RadarLayout, SIDEBAR_WIDTH, TITLE_BAR_HEIGHT, compute_plot_height,
+    compute_radar_layout, page_content_width,
 };
 pub use runtime::{
     RunProgressView, compute_run_progress, format_compact_telemetry, format_compact_telemetry_bar,
@@ -83,6 +94,14 @@ pub struct GroupedBarRow {
     pub unit_symbol: String,
     pub direction: ScoreDirection,
     pub bars: Vec<BarSeriesItem>,
+    /// `false` when the current baseline batch lacks this workload (deltas are unavailable but
+    /// the row is still rendered so the layout stays anchored when switching baselines).
+    #[serde(default = "default_true")]
+    pub baseline_present: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -163,56 +182,184 @@ pub fn build_grouped_bar_chart(report: &ComparisonReport) -> GroupedBarChartMode
     let rows = report
         .rows
         .iter()
-        .map(|row| {
-            let max_score = row
-                .entries
-                .iter()
-                .map(|e| e.normalized_score)
-                .fold(0.0_f64, f64::max)
-                .max(1e-9);
+        .map(|row| report_row_to_bar_row(report, row))
+        .collect();
 
-            let bars = row
-                .entries
-                .iter()
-                .enumerate()
-                .map(|(idx, e)| {
-                    let delta_label = match e.significance {
-                        Significance::Baseline => "BASE".to_string(),
-                        _ => format!("{:+.2}%", e.delta_percent),
-                    };
-                    BarSeriesItem {
-                        batch_id: e.batch_id.clone(),
-                        batch_label: e.batch_label.clone(),
-                        color_hex: BATCH_PALETTE_HEX[idx % BATCH_PALETTE_HEX.len()],
-                        raw_value: e.value,
-                        display_value: format_metric(e.value, row.unit),
-                        normalized_score: e.normalized_score,
-                        cv_percent: e.cv_percent,
-                        delta_percent: e.delta_percent,
-                        fill_ratio: (e.normalized_score / max_score).clamp(0.02, 1.0),
-                        delta_label,
-                        significance: e.significance,
-                        perf_per_watt: e.perf_per_watt,
-                        perf_per_watt_delta_percent: e.perf_per_watt_delta_percent,
-                        avg_power_w: e.avg_power_w,
-                        peak_temp_c: e.peak_temp_c,
-                        peak_temp_delta_c: e.peak_temp_delta_c,
-                        ccd_temp_delta_c: e.ccd_temp_delta_c,
-                        clock_stretching_suspect: e.clock_stretching_suspect,
-                    }
-                })
-                .collect();
+    GroupedBarChartModel {
+        baseline_label: report.baseline_label.clone(),
+        rows,
+    }
+}
 
-            GroupedBarRow {
-                workload_id: row.workload_id.clone(),
-                title: row.display_name.clone(),
-                subsystem: row.subsystem,
-                unit_symbol: row.unit.symbol().to_string(),
-                direction: row.direction,
-                bars,
+/// Palette color for a batch, keyed by its position in the comparison batch list so a batch keeps
+/// the same color in every chart regardless of which batches contain a given workload.
+pub fn batch_color_for(batch_ids: &[String], batch_id: &str) -> u32 {
+    let idx = batch_ids.iter().position(|id| id == batch_id).unwrap_or(0);
+    BATCH_PALETTE_HEX[idx % BATCH_PALETTE_HEX.len()]
+}
+
+fn report_row_to_bar_row(
+    report: &ComparisonReport,
+    row: &caliper_core::WorkloadComparisonRow,
+) -> GroupedBarRow {
+    let max_score = row
+        .entries
+        .iter()
+        .map(|e| e.normalized_score)
+        .fold(0.0_f64, f64::max)
+        .max(1e-9);
+
+    let bars = row
+        .entries
+        .iter()
+        .map(|e| {
+            let delta_label = match e.significance {
+                Significance::Baseline => "BASE".to_string(),
+                _ => format!("{:+.2}%", e.delta_percent),
+            };
+            BarSeriesItem {
+                batch_id: e.batch_id.clone(),
+                batch_label: e.batch_label.clone(),
+                color_hex: batch_color_for(&report.batch_ids, &e.batch_id),
+                raw_value: e.value,
+                display_value: format_metric(e.value, row.unit),
+                normalized_score: e.normalized_score,
+                cv_percent: e.cv_percent,
+                delta_percent: e.delta_percent,
+                fill_ratio: (e.normalized_score / max_score).clamp(0.02, 1.0),
+                delta_label,
+                significance: e.significance,
+                perf_per_watt: e.perf_per_watt,
+                perf_per_watt_delta_percent: e.perf_per_watt_delta_percent,
+                avg_power_w: e.avg_power_w,
+                peak_temp_c: e.peak_temp_c,
+                peak_temp_delta_c: e.peak_temp_delta_c,
+                ccd_temp_delta_c: e.ccd_temp_delta_c,
+                clock_stretching_suspect: e.clock_stretching_suspect,
             }
         })
         .collect();
+
+    GroupedBarRow {
+        workload_id: row.workload_id.clone(),
+        title: row.display_name.clone(),
+        subsystem: row.subsystem,
+        unit_symbol: row.unit.symbol().to_string(),
+        direction: row.direction,
+        bars,
+        baseline_present: true,
+    }
+}
+
+fn subsystem_rank(sub: Subsystem) -> u8 {
+    match sub {
+        Subsystem::Cpu => 0,
+        Subsystem::Memory => 1,
+        Subsystem::Gpu => 2,
+        Subsystem::Storage => 3,
+        Subsystem::System => 4,
+    }
+}
+
+/// Baseline-independent workload ordering for the Compare page: workloads are grouped by
+/// subsystem (CPU → Memory → GPU → Storage → System) and keep their first-appearance order
+/// across `batches` (which are passed in stable pool order, never baseline-first).
+pub fn stable_workload_order(batches: &[BenchmarkBatch]) -> Vec<String> {
+    let mut seen: Vec<(String, Subsystem)> = Vec::new();
+    for batch in batches {
+        for res in &batch.results {
+            if !seen.iter().any(|(id, _)| id == &res.workload_id) {
+                seen.push((res.workload_id.clone(), res.subsystem));
+            }
+        }
+    }
+    // `sort_by_key` is stable, preserving first-appearance order within a subsystem.
+    seen.sort_by_key(|(_, sub)| subsystem_rank(*sub));
+    seen.into_iter().map(|(id, _)| id).collect()
+}
+
+/// Builds the Compare page grouped bar model with a layout that is invariant to the chosen
+/// baseline: row order follows [`stable_workload_order`], bars follow `batches` order with
+/// per-batch stable colors, and workloads missing from the baseline are still emitted (with
+/// `baseline_present = false` and neutral deltas) instead of disappearing.
+pub fn build_stable_grouped_bar_chart(
+    report: &ComparisonReport,
+    batches: &[BenchmarkBatch],
+) -> GroupedBarChartModel {
+    let order = stable_workload_order(batches);
+    let batch_ids: Vec<String> = batches.iter().map(|b| b.id.clone()).collect();
+    let mut rows = Vec::with_capacity(order.len());
+
+    for wid in &order {
+        if let Some(report_row) = report.rows.iter().find(|r| &r.workload_id == wid) {
+            let mut row = report_row_to_bar_row(report, report_row);
+            for bar in &mut row.bars {
+                bar.color_hex = batch_color_for(&batch_ids, &bar.batch_id);
+            }
+            row.bars.sort_by_key(|bar| {
+                batch_ids
+                    .iter()
+                    .position(|id| id == &bar.batch_id)
+                    .unwrap_or(usize::MAX)
+            });
+            rows.push(row);
+            continue;
+        }
+
+        let present: Vec<(&BenchmarkBatch, &caliper_core::WorkloadResult)> = batches
+            .iter()
+            .filter_map(|b| {
+                b.results
+                    .iter()
+                    .find(|r| &r.workload_id == wid)
+                    .map(|r| (b, r))
+            })
+            .collect();
+        let Some(&(_, first)) = present.first() else {
+            continue;
+        };
+        let max_score = present
+            .iter()
+            .map(|(_, r)| r.normalized_score)
+            .filter(|v| v.is_finite())
+            .fold(0.0_f64, f64::max)
+            .max(1e-9);
+        let bars = present
+            .iter()
+            .map(|(batch, res)| {
+                let value = res.summary.primary();
+                BarSeriesItem {
+                    batch_id: batch.id.clone(),
+                    batch_label: batch.label.clone(),
+                    color_hex: batch_color_for(&batch_ids, &batch.id),
+                    raw_value: value,
+                    display_value: format_metric(value, res.unit),
+                    normalized_score: res.normalized_score,
+                    cv_percent: res.summary.cv_percent,
+                    delta_percent: 0.0,
+                    fill_ratio: (res.normalized_score / max_score).clamp(0.02, 1.0),
+                    delta_label: "—".to_string(),
+                    significance: Significance::WithinNoise,
+                    perf_per_watt: res.perf_per_watt(),
+                    perf_per_watt_delta_percent: None,
+                    avg_power_w: res.avg_power_w(),
+                    peak_temp_c: res.peak_temp_c(),
+                    peak_temp_delta_c: None,
+                    ccd_temp_delta_c: res.telemetry.as_ref().and_then(|t| t.ccd_temp_delta_c),
+                    clock_stretching_suspect: false,
+                }
+            })
+            .collect();
+        rows.push(GroupedBarRow {
+            workload_id: wid.clone(),
+            title: first.display_name.clone(),
+            subsystem: first.subsystem,
+            unit_symbol: first.unit.symbol().to_string(),
+            direction: first.direction,
+            bars,
+            baseline_present: false,
+        });
+    }
 
     GroupedBarChartModel {
         baseline_label: report.baseline_label.clone(),
@@ -446,9 +593,18 @@ pub fn build_efficiency_scatter(
 
 pub fn format_metric(value: f64, unit: MetricUnit) -> String {
     match unit {
-        MetricUnit::Points | MetricUnit::Iops => format!("{value:.0} {}", unit.symbol()),
+        MetricUnit::Points => format!("{} {}", format_points_number(value), unit.symbol()),
+        MetricUnit::Iops => format!("{value:.0} {}", unit.symbol()),
         MetricUnit::Nanoseconds | MetricUnit::Seconds => format!("{value:.2} {}", unit.symbol()),
         _ => format!("{value:.1} {}", unit.symbol()),
+    }
+}
+
+/// Localized metric formatting for the desktop UI (`pts` values are rounded integers).
+pub fn format_metric_localized(lang: Lang, value: f64, unit: MetricUnit) -> String {
+    match unit {
+        MetricUnit::Points => format_points(lang, value),
+        _ => format_metric(value, unit),
     }
 }
 
@@ -465,7 +621,10 @@ pub fn render_comparison_text(report: &ComparisonReport) -> String {
 
     out.push_str("Composite Scores:\n");
     for (_, label, score, delta) in &report.composite_deltas {
-        let s = score.map_or_else(|| "n/a".into(), |v| format!("{v:.1} pts"));
+        let s = score.map_or_else(
+            || "n/a".into(),
+            |v| format!("{} pts", format_points_number(v)),
+        );
         let d = delta.map_or_else(|| "".into(), |v| format!(" ({v:+.2}%)"));
         out.push_str(&format!("  - {label:<34} {s:>12}{d}\n"));
     }
@@ -1193,9 +1352,9 @@ mod tests {
         let bar_model = build_grouped_bar_chart(&report);
         assert!(bar_model.rows.len() >= 8);
         let gemm_bar = &bar_model.rows[1].bars[2];
-        let bar_tooltip = format_bar_tooltip_rows(gemm_bar);
+        let bar_tooltip = format_bar_tooltip_rows(gemm_bar, Lang::En);
         assert!(bar_tooltip.iter().any(|r| r.label == "Raw Value"));
-        assert!(bar_tooltip.iter().any(|r| r.label == "Normalized Score"));
+        assert!(bar_tooltip.iter().any(|r| r.label == "Score"));
         assert!(bar_tooltip.iter().any(|r| r.label == "Perf / Watt"));
         assert!(bar_tooltip.iter().any(|r| r.label == "Peak Temp"));
         assert!(bar_tooltip.iter().any(|r| r.label == "CCD Delta"));
@@ -1209,11 +1368,11 @@ mod tests {
         let scaling_chart =
             build_series_line_chart(&batches, "cpu.thread_scaling.v1").expect("thread scaling");
         assert_eq!(scaling_chart.series.len(), 3);
-        let hover_slice = align_line_hover_slice(&scaling_chart, 5, Some("sample-01"))
+        let hover_slice = align_line_hover_slice(&scaling_chart, 5, Some("sample-01"), Lang::En)
             .expect("hover slice at 32T");
         assert_eq!(hover_slice.x_label, "32T");
         assert_eq!(hover_slice.entries.len(), 3);
-        assert_eq!(hover_slice.entries[0].delta_text.as_deref(), Some("BASE"));
+        assert_eq!(hover_slice.entries[0].delta_text.as_deref(), Some("Base"));
         assert!(
             hover_slice.entries[2]
                 .delta_text
@@ -1246,9 +1405,142 @@ mod tests {
         let scatter =
             build_efficiency_scatter(&batches, "gpu.fp32_compute.v1").expect("gpu scatter");
         assert_eq!(scatter.points.len(), 3);
-        let scatter_rows = format_scatter_tooltip_rows(&scatter.points[2]);
+        let scatter_rows = format_scatter_tooltip_rows(&scatter.points[2], Lang::En);
         assert!(scatter_rows.iter().any(|r| r.label == "Perf / Watt"));
         assert!(scatter_rows.iter().any(|r| r.label == "Avg Power"));
         assert!(scatter_rows.iter().any(|r| r.label == "Peak Temp"));
+    }
+
+    fn row_signature(model: &GroupedBarChartModel) -> Vec<(String, Vec<(String, u32)>)> {
+        model
+            .rows
+            .iter()
+            .map(|r| {
+                (
+                    r.workload_id.clone(),
+                    r.bars
+                        .iter()
+                        .map(|b| (b.batch_id.clone(), b.color_hex))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stable_grouped_bar_layout_is_invariant_to_baseline_choice() {
+        let batches = sample_tuning_batches();
+        let ids: Vec<String> = batches.iter().map(|b| b.id.clone()).collect();
+        let reference =
+            build_stable_grouped_bar_chart(&compare_batches(&batches, &ids[0]).unwrap(), &batches);
+        assert!(!reference.rows.is_empty());
+        for base in &ids {
+            let report = compare_batches(&batches, base).unwrap();
+            let model = build_stable_grouped_bar_chart(&report, &batches);
+            assert_eq!(row_signature(&model), row_signature(&reference));
+            // Only deltas/significance move with the baseline; fill ratios stay identical.
+            for (a, b) in model.rows.iter().zip(&reference.rows) {
+                for (x, y) in a.bars.iter().zip(&b.bars) {
+                    assert!((x.fill_ratio - y.fill_ratio).abs() < 1e-12);
+                    assert_eq!(x.display_value, y.display_value);
+                }
+            }
+            let base_bars: Vec<&BarSeriesItem> = model
+                .rows
+                .iter()
+                .flat_map(|r| r.bars.iter())
+                .filter(|b| &b.batch_id == base)
+                .collect();
+            assert!(
+                base_bars
+                    .iter()
+                    .all(|b| b.significance == Significance::Baseline)
+            );
+        }
+    }
+
+    #[test]
+    fn stable_grouped_bar_keeps_rows_missing_from_baseline_and_groups_by_subsystem() {
+        let mut batches = sample_tuning_batches();
+        // Baseline candidate (batch 0) lacks the GPU FP32 workload entirely.
+        batches[0]
+            .results
+            .retain(|r| r.workload_id != "gpu.fp32_compute.v1");
+        let order = stable_workload_order(&batches);
+        assert!(order.contains(&"gpu.fp32_compute.v1".to_string()));
+        let ranks: Vec<u8> = order
+            .iter()
+            .map(|wid| {
+                let sub = batches
+                    .iter()
+                    .flat_map(|b| b.results.iter())
+                    .find(|r| &r.workload_id == wid)
+                    .unwrap()
+                    .subsystem;
+                subsystem_rank(sub)
+            })
+            .collect();
+        assert!(ranks.windows(2).all(|w| w[0] <= w[1]), "grouped: {ranks:?}");
+
+        let report_a = compare_batches(&batches, &batches[0].id).unwrap();
+        let report_b = compare_batches(&batches, &batches[2].id).unwrap();
+        let model_a = build_stable_grouped_bar_chart(&report_a, &batches);
+        let model_b = build_stable_grouped_bar_chart(&report_b, &batches);
+        assert_eq!(row_signature(&model_a), row_signature(&model_b));
+
+        let gpu_a = model_a
+            .rows
+            .iter()
+            .find(|r| r.workload_id == "gpu.fp32_compute.v1")
+            .expect("row kept even though baseline lacks it");
+        assert!(!gpu_a.baseline_present);
+        assert_eq!(gpu_a.bars.len(), 2);
+        assert_eq!(gpu_a.bars[0].color_hex, BATCH_PALETTE_HEX[1]);
+        assert_eq!(gpu_a.bars[1].color_hex, BATCH_PALETTE_HEX[2]);
+        assert!(
+            gpu_a
+                .bars
+                .iter()
+                .all(|b| b.significance == Significance::WithinNoise)
+        );
+
+        let gpu_b = model_b
+            .rows
+            .iter()
+            .find(|r| r.workload_id == "gpu.fp32_compute.v1")
+            .unwrap();
+        assert!(gpu_b.baseline_present);
+        assert_eq!(stable_workload_order(&[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn points_are_displayed_as_rounded_integers_but_data_keeps_precision() {
+        assert_eq!(format_metric(1234.56, MetricUnit::Points), "1235 pts");
+        assert_eq!(
+            format_metric_localized(Lang::Zh, 1234.4, MetricUnit::Points),
+            "1234 分"
+        );
+        assert_eq!(
+            format_metric_localized(Lang::Zh, 88.26, MetricUnit::GbPerSec),
+            "88.3 GB/s"
+        );
+        let report = sample_comparison_report();
+        let txt = render_comparison_text(&report);
+        let composite_line = txt
+            .lines()
+            .find(|l| l.contains("pts") && l.trim_start().starts_with("- "))
+            .expect("composite line");
+        assert!(
+            !composite_line.contains(".0 pts") && !composite_line.contains(".5 pts"),
+            "composite printed with decimals: {composite_line}"
+        );
+        // Underlying report data keeps full floating point precision.
+        assert!(
+            report
+                .composite_deltas
+                .iter()
+                .filter_map(|(_, _, s, _)| *s)
+                .any(|s| s.fract() != 0.0)
+        );
     }
 }

@@ -1,235 +1,314 @@
-use crate::app::CaliperApp;
-use crate::pages::{page_header, section_title, surface_card};
-use caliper_core::{ThemePreference, app_config_path};
+use crate::app::{CaliperApp, NoticeTone};
+use crate::ui::{Lang, SegmentItem, caption, card, divider, page, page_header, segmented, t, tf};
+use caliper_core::{DataDirSource, LanguagePreference, ThemePreference, app_config_path};
+use caliper_view_logic::language_native_name;
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::label::Label;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::*;
+use gpui_kit::component::{IconName, *};
 use gpui_kit::*;
 
+const THEMES: [ThemePreference; 3] = [
+    ThemePreference::System,
+    ThemePreference::Dark,
+    ThemePreference::Light,
+];
+const LANGUAGES: [LanguagePreference; 3] = [
+    LanguagePreference::System,
+    LanguagePreference::ZhCn,
+    LanguagePreference::En,
+];
+const ITERATIONS: [usize; 3] = [1, 3, 5];
+
 pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
-    div()
+    let lang = app.lang;
+    let mut col = page()
+        .child(page_header(t(lang, "Settings"), None, cx))
+        .child(render_appearance(app, cx))
+        .child(render_policy(app, cx))
+        .child(render_sources(app, cx))
+        .child(render_data_dir(app, cx));
+    if let Some(ref notice) = app.settings_notice {
+        let theme = cx.theme();
+        let color = match notice.tone {
+            NoticeTone::Error => theme.danger,
+            NoticeTone::Warning => theme.warning,
+            NoticeTone::Success => theme.success,
+            NoticeTone::Info => theme.muted_foreground,
+        };
+        col = col.child(div().text_xs().text_color(color).child(notice.render(lang)));
+    }
+    col
+}
+
+/// Label (+ optional helper) on the left, control on the right.
+fn setting_row(
+    label: &'static str,
+    helper: Option<String>,
+    control: impl IntoElement,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
+    let mut text = div()
         .v_flex()
-        .w_full()
-        .p_6()
-        .gap_5()
-        .child(page_header(
-            "Settings",
-            "Configure theme preference, benchmark execution policy, and telemetry data sources.",
+        .flex_1()
+        .min_w_0()
+        .gap_0p5()
+        .child(div().text_sm().text_color(theme.foreground).child(label));
+    if let Some(helper) = helper {
+        text = text.child(caption(helper, cx));
+    }
+    div()
+        .h_flex()
+        .items_center()
+        .justify_between()
+        .gap_6()
+        .min_h(px(36.0))
+        .child(text)
+        .child(div().flex_none().child(control))
+}
+
+fn theme_label(lang: Lang, pref: ThemePreference) -> &'static str {
+    match pref {
+        ThemePreference::System => t(lang, "Follow System"),
+        ThemePreference::Dark => t(lang, "Dark"),
+        ThemePreference::Light => t(lang, "Light"),
+    }
+}
+
+fn render_appearance(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
+    let lang = app.lang;
+    let theme_items = THEMES
+        .iter()
+        .map(|p| SegmentItem::new(theme_label(lang, *p), app.config.theme == *p))
+        .collect();
+    let theme_ctl = segmented(
+        "settings-theme",
+        theme_items,
+        |this: &mut CaliperApp, idx, window, cx| this.set_theme_preference(THEMES[idx], window, cx),
+        cx,
+    );
+    let lang_items = LANGUAGES
+        .iter()
+        .map(|p| SegmentItem::new(language_native_name(*p, lang), app.config.language == *p))
+        .collect();
+    let lang_ctl = segmented(
+        "settings-language",
+        lang_items,
+        |this: &mut CaliperApp, idx, window, cx| {
+            this.set_language_preference(LANGUAGES[idx], window, cx)
+        },
+        cx,
+    );
+
+    card(cx)
+        .gap_2()
+        .child(caption(t(lang, "Appearance"), cx))
+        .child(setting_row(t(lang, "Theme"), None, theme_ctl, cx))
+        .child(divider(cx))
+        .child(setting_row(
+            t(lang, "Language"),
+            Some(t(lang, "Applies immediately.").to_string()),
+            lang_ctl,
             cx,
         ))
-        .child(render_appearance_card(app, cx))
-        .child(render_execution_policy_card(app, cx))
-        .child(render_paths_and_sources_card(app, cx))
-        .child(render_data_location_card(app, cx))
 }
 
-fn render_appearance_card(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
-    let options = [
-        ("theme-system", ThemePreference::System),
-        ("theme-dark", ThemePreference::Dark),
-        ("theme-light", ThemePreference::Light),
-    ];
+fn render_policy(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
+    let lang = app.lang;
+    let iter_items = ITERATIONS
+        .iter()
+        .map(|n| SegmentItem::new(tf(lang, "{0}×", &[n]), app.config.default_iterations == *n))
+        .collect();
+    let iter_ctl = segmented(
+        "settings-iterations",
+        iter_items,
+        |this: &mut CaliperApp, idx, _, cx| this.set_default_iterations(ITERATIONS[idx], cx),
+        cx,
+    );
 
-    let mut row = div().h_flex().gap_2();
-    for (id, pref) in options {
-        let active = app.config.theme == pref;
-        let mut btn = Button::new(id).small().label(pref.display_name());
-        if active {
-            btn = btn.primary();
-        } else {
-            btn = btn.outline();
-        }
-        row = row.child(btn.on_click(cx.listener(move |this, _, window, cx| {
-            this.set_theme_preference(pref, window, cx);
-        })));
-    }
+    card(cx)
+        .gap_2()
+        .child(caption(t(lang, "Benchmark policy"), cx))
+        .child(setting_row(
+            t(lang, "Iterations per test"),
+            None,
+            iter_ctl,
+            cx,
+        ))
+        .child(divider(cx))
+        .child(setting_row(
+            t(lang, "Cooldown between tests (ms)"),
+            None,
+            div()
+                .w(px(140.0))
+                .child(Input::new(&app.cooldown_input).small()),
+            cx,
+        ))
+        .child(divider(cx))
+        .child(setting_row(
+            t(lang, "Quick mode by default"),
+            Some(t(lang, "1 iteration, no cooldown").to_string()),
+            Switch::new("settings-quick-switch")
+                .small()
+                .checked(app.config.quick_mode)
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.set_default_quick_mode(*checked, cx);
+                })),
+            cx,
+        ))
+        .child(divider(cx))
+        .child(setting_row(
+            t(lang, "Live telemetry by default"),
+            None,
+            Switch::new("settings-telemetry-switch")
+                .small()
+                .checked(app.config.enable_telemetry)
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.set_default_telemetry(*checked, cx);
+                })),
+            cx,
+        ))
+}
 
-    surface_card(cx)
-        .child(section_title("Appearance", cx))
-        .child(
-            Label::new("Theme changes apply immediately and persist to config.json.")
-                .text_xs()
-                .text_color(cx.theme().muted_foreground),
+fn render_sources(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
+    let lang = app.lang;
+    let input_row = |label: &'static str, entity: &Entity<_>, cx: &App| {
+        setting_row(
+            label,
+            None,
+            div().w(px(320.0)).child(Input::new(entity).small()),
+            cx,
         )
-        .child(row)
-}
+    };
 
-fn render_execution_policy_card(
-    app: &CaliperApp,
-    cx: &mut Context<CaliperApp>,
-) -> impl IntoElement {
-    let theme = cx.theme();
-    let iter_choices = [1_usize, 3, 5];
-    let mut iter_btns = div().h_flex().gap_2();
-    for count in iter_choices {
-        let active = app.config.default_iterations == count;
-        let mut btn = Button::new(("iter-choice", count))
-            .small()
-            .label(format!("{count}x"));
-        if active {
-            btn = btn.primary();
-        } else {
-            btn = btn.outline();
-        }
-        iter_btns = iter_btns.child(btn.on_click(cx.listener(move |this, _, _, cx| {
-            this.set_default_iterations(count, cx);
-        })));
-    }
-
-    surface_card(cx)
-        .child(section_title("Benchmark Execution Policy", cx))
+    card(cx)
+        .gap_2()
+        .child(caption(t(lang, "Data sources"), cx))
+        .child(input_row(
+            t(lang, "Storage test scratch folder"),
+            &app.storage_dir_input,
+            cx,
+        ))
+        .child(divider(cx))
+        .child(input_row(
+            t(lang, "GPU adapter filter"),
+            &app.gpu_filter_input,
+            cx,
+        ))
+        .child(divider(cx))
+        .child(input_row(
+            t(lang, "Argus history folder"),
+            &app.argus_dir_input,
+            cx,
+        ))
         .child(
             div()
                 .h_flex()
                 .items_center()
-                .gap_6()
-                .flex_wrap()
-                .child(
-                    div()
-                        .v_flex()
-                        .gap_1()
-                        .child(
-                            Label::new("Default Iterations")
-                                .text_xs()
-                                .text_color(theme.muted_foreground),
-                        )
-                        .child(iter_btns),
-                )
-                .child(
-                    div()
-                        .v_flex()
-                        .w(px(180.0))
-                        .gap_1()
-                        .child(
-                            Label::new("Cooldown Between Workloads (ms)")
-                                .text_xs()
-                                .text_color(theme.muted_foreground),
-                        )
-                        .child(Input::new(&app.cooldown_input).small()),
-                ),
-        )
-        .child(
-            div()
-                .h_flex()
-                .items_center()
-                .gap_6()
-                .flex_wrap()
-                .pt_1()
-                .child(
-                    Switch::new("settings-quick-switch")
-                        .small()
-                        .checked(app.config.quick_mode)
-                        .label("Default to Quick Mode")
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.set_default_quick_mode(*checked, cx);
-                        })),
-                )
-                .child(
-                    Switch::new("settings-telemetry-switch")
-                        .small()
-                        .checked(app.config.enable_telemetry)
-                        .label("Enable Live Telemetry by Default")
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.set_default_telemetry(*checked, cx);
-                        })),
-                ),
-        )
-}
-
-fn render_paths_and_sources_card(
-    app: &CaliperApp,
-    cx: &mut Context<CaliperApp>,
-) -> impl IntoElement {
-    let theme = cx.theme();
-    let mut card = surface_card(cx)
-        .child(section_title("Hardware & Telemetry Sources", cx))
-        .child(
-            div()
-                .v_flex()
-                .gap_1()
-                .child(
-                    Label::new("Storage Scratch Directory (--storage-dir)")
-                        .text_xs()
-                        .text_color(theme.muted_foreground),
-                )
-                .child(Input::new(&app.storage_dir_input).small()),
-        )
-        .child(
-            div()
-                .v_flex()
-                .gap_1()
-                .child(
-                    Label::new("GPU Adapter Filter Keyword")
-                        .text_xs()
-                        .text_color(theme.muted_foreground),
-                )
-                .child(Input::new(&app.gpu_filter_input).small()),
-        )
-        .child(
-            div()
-                .v_flex()
-                .gap_1()
-                .child(
-                    Label::new("Argus .hist Telemetry Directory")
-                        .text_xs()
-                        .text_color(theme.muted_foreground),
-                )
-                .child(Input::new(&app.argus_dir_input).small()),
-        )
-        .child(
-            div()
-                .h_flex()
-                .items_center()
-                .gap_3()
+                .justify_end()
+                .gap_2()
                 .pt_2()
+                .child(
+                    Button::new("settings-reset-btn")
+                        .ghost()
+                        .small()
+                        .label(t(lang, "Restore defaults"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.reset_default_settings(window, cx);
+                        })),
+                )
                 .child(
                     Button::new("settings-save-btn")
                         .primary()
                         .small()
-                        .label("Save Settings")
+                        .label(t(lang, "Save"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.save_settings_from_inputs(cx);
                         })),
+                ),
+        )
+}
+
+fn data_dir_source_text(lang: Lang, source: DataDirSource) -> &'static str {
+    match source {
+        DataDirSource::CommandLine => t(lang, "Set by the --data-dir launch option."),
+        DataDirSource::Environment => t(lang, "Set by the CALIPER_DATA_DIR environment variable."),
+        DataDirSource::Workspace => t(
+            lang,
+            "Development build: shared data folder in the workspace.",
+        ),
+        DataDirSource::Portable => t(lang, "Portable: stored next to the application."),
+        DataDirSource::LocalAppData => t(
+            lang,
+            "The application folder is read-only, so the user profile folder is used.",
+        ),
+        DataDirSource::Temp => t(
+            lang,
+            "No writable folder was found, so the temporary folder is used.",
+        ),
+    }
+}
+
+fn render_data_dir(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
+    let lang = app.lang;
+    let theme = cx.theme();
+    let cfg_path = app_config_path(&app.data_dir);
+
+    let mut body = card(cx)
+        .gap_2()
+        .child(caption(t(lang, "Local data"), cx))
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.foreground)
+                                .child(app.data_dir.display().to_string()),
+                        )
+                        .child(caption(data_dir_source_text(lang, app.data_dir_source), cx))
+                        .child(caption(
+                            tf(lang, "Config file: {0}", &[&cfg_path.display()]),
+                            cx,
+                        )),
                 )
                 .child(
-                    Button::new("settings-reset-btn")
+                    Button::new("settings-open-data-dir")
                         .outline()
                         .small()
-                        .label("Reset Defaults")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.reset_default_settings(window, cx);
-                        })),
+                        .icon(IconName::FolderOpen)
+                        .label(t(lang, "Open folder"))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_data_dir(cx))),
                 ),
         );
 
-    if let Some(ref notice) = app.settings_notice {
-        card = card.child(
-            Label::new(notice.clone())
-                .text_xs()
-                .text_color(theme.success),
-        );
+    if app.legacy_batch_count > 0
+        && let Some(ref legacy) = app.legacy_dir
+    {
+        body = body.child(divider(cx)).child(setting_row(
+            t(lang, "Previous data folder"),
+            Some(tf(
+                lang,
+                "{0} batches found in {1}. Importing copies them; nothing is deleted.",
+                &[&app.legacy_batch_count, &legacy.display()],
+            )),
+            Button::new("settings-import-legacy")
+                .outline()
+                .small()
+                .label(t(lang, "Import"))
+                .on_click(cx.listener(|this, _, _, cx| this.import_legacy_data(cx))),
+            cx,
+        ));
     }
-
-    card
-}
-
-fn render_data_location_card(app: &CaliperApp, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    let cfg_path = app_config_path(&app.data_dir);
-    let batches_path = app.data_dir.join("batches");
-
-    surface_card(cx)
-        .child(section_title("Local Data Directory", cx))
-        .child(
-            Label::new(format!("Config file: {}", cfg_path.display()))
-                .text_xs()
-                .text_color(theme.muted_foreground),
-        )
-        .child(
-            Label::new(format!("Batch store: {}", batches_path.display()))
-                .text_xs()
-                .text_color(theme.muted_foreground),
-        )
+    body
 }

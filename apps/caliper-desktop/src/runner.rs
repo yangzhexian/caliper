@@ -1,3 +1,4 @@
+use crate::app::Notice;
 use caliper_core::{
     ActiveTelemetryWindow, HardwareFingerprint, ScenarioId, TelemetryProvider, TelemetrySummary,
     WorkloadTelemetryCapture,
@@ -32,7 +33,7 @@ pub enum RunEvent {
     },
     Telemetry(Box<TelemetrySummary>),
     Completed(Box<BatchRunOutput>),
-    Failed(String),
+    Failed(Notice),
 }
 
 /// Wraps `LiveTelemetryProvider` and forwards throttled (>= 1 s) telemetry summaries to the UI.
@@ -106,8 +107,9 @@ pub fn spawn_scenario_run(request: RunRequest) -> Receiver<RunEvent> {
         .spawn(move || execute_in_worker(request, worker_tx));
 
     if let Err(err) = spawn_result {
-        let _ = tx.send(RunEvent::Failed(format!(
-            "Failed to spawn benchmark worker thread: {err}"
+        let _ = tx.send(RunEvent::Failed(Notice::error(
+            "Could not start the benchmark worker: {0}",
+            vec![err.to_string()],
         )));
     }
     rx
@@ -159,24 +161,25 @@ fn execute_in_worker(request: RunRequest, tx: Sender<RunEvent>) {
             let _ = tx.send(RunEvent::Completed(Box::new(output)));
         }
         Err(_) => {
-            let _ = tx.send(RunEvent::Failed(
-                "Benchmark worker panicked unexpectedly; check system stability.".into(),
-            ));
+            let _ = tx.send(RunEvent::Failed(Notice::error(
+                "The benchmark worker crashed unexpectedly. Check system stability.",
+                vec![],
+            )));
         }
     }
 }
 
-fn prepare_storage_dir(dir: &Path) -> Result<(), String> {
+fn prepare_storage_dir(dir: &Path) -> Result<(), Notice> {
     if dir.exists() && !dir.is_dir() {
-        return Err(format!(
-            "Storage scratch path '{}' exists and is not a directory.",
-            dir.display()
+        return Err(Notice::error(
+            "Storage scratch path {0} is not a directory.",
+            vec![dir.display().to_string()],
         ));
     }
     std::fs::create_dir_all(dir).map_err(|e| {
-        format!(
-            "Failed to create storage scratch directory '{}': {e}",
-            dir.display()
+        Notice::error(
+            "Could not create storage scratch directory {0}: {1}",
+            vec![dir.display().to_string(), e.to_string()],
         )
     })
 }
@@ -198,7 +201,8 @@ mod tests {
         std::fs::write(&file_path, b"not a dir").unwrap();
 
         let err = prepare_storage_dir(&file_path).unwrap_err();
-        assert!(err.contains("is not a directory"));
+        assert_eq!(err.key, "Storage scratch path {0} is not a directory.");
+        assert!(err.render(crate::ui::Lang::Zh).contains("不是目录"));
 
         let _ = std::fs::remove_file(&file_path);
     }
@@ -244,7 +248,7 @@ mod tests {
                     completed = Some(*output);
                     break;
                 }
-                RunEvent::Failed(err) => panic!("runner failed unexpectedly: {err}"),
+                RunEvent::Failed(err) => panic!("runner failed unexpectedly: {err:?}"),
             }
         }
 

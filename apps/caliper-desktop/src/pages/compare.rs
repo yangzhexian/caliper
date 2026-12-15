@@ -6,130 +6,132 @@ use crate::charts::capability_radar::render_capability_radar_card;
 use crate::charts::efficiency_scatter::render_efficiency_scatter_card;
 use crate::charts::grouped_bar::render_grouped_bar_card;
 use crate::charts::multi_line::render_multi_line_card;
-use crate::charts::{hex_hsla, short_batch_label};
-use crate::pages::{page_header, section_title, surface_card};
+use crate::ui::{
+    Lang, SegmentItem, caption, card, chip, ellipsize, page, page_header, segmented, swatch, t, tf,
+};
 use caliper_core::{BenchmarkBatch, ComparisonReport};
 use caliper_view_logic::{
     BATCH_PALETTE_HEX, ScatterXAxis, TelemetryTimelineMetric, build_capability_radar,
-    build_efficiency_scatter, build_grouped_bar_chart, build_series_line_chart,
-    build_telemetry_timeline_chart, list_available_telemetry_metrics, list_curve_workloads,
-    list_scatter_workloads,
+    build_efficiency_scatter, build_series_line_chart, build_stable_grouped_bar_chart,
+    build_telemetry_timeline_chart, format_points_number, list_available_telemetry_metrics,
+    list_curve_workloads, list_scatter_workloads, workload_name,
 };
 use gpui_kit::component::button::*;
-use gpui_kit::component::label::Label;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::*;
+use gpui_kit::component::{IconName, *};
 use gpui_kit::*;
 
+/// Width of a batch selector chip (fixed so toggling the baseline never reflows the row).
+const BATCH_CHIP_WIDTH: f32 = 224.0;
+/// Width of the baseline toggle slot inside a batch selector chip.
+const BASE_SLOT_WIDTH: f32 = 58.0;
+/// Width of the delta slot in composite score tiles.
+const DELTA_SLOT_WIDTH: f32 = 64.0;
+
 pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
+    let lang = app.lang;
     let (pool, using_sample) = app.compare_pool();
     let (selected, _) = app.selected_compare_batches();
     let Some(report) = app.current_report() else {
-        return render_empty_state(cx).into_any_element();
+        return render_empty_state(lang, cx).into_any_element();
     };
     let baseline_id = app.active_baseline_id(&selected).unwrap_or_default();
 
-    let subtitle = if using_sample {
-        "Previewing enriched sample tuning batches — toggle live runs or run new scenarios on the Run tab."
-    } else {
-        "Select 2–6 batches below to compare performance, scaling curves, capability radar, and Perf/Watt efficiency."
-    };
-
-    let mut page = div()
-        .v_flex()
-        .w_full()
-        .p_6()
-        .gap_5()
-        .child(render_compare_header(
-            app,
-            &selected,
-            baseline_id,
-            subtitle,
-            using_sample,
+    page()
+        .child(page_header(
+            t(lang, "Compare"),
+            Some(
+                render_header_actions(app, &selected, baseline_id, using_sample, cx)
+                    .into_any_element(),
+            ),
             cx,
         ))
-        .child(render_batch_selector(pool, &selected, baseline_id, cx));
-
-    if !report.composite_deltas.is_empty() {
-        page = page.child(render_composite_strip(&report, cx));
-    }
-
-    if !report.warnings.is_empty() {
-        page = page.child(render_warnings_banner(&report, cx));
-    }
-
-    if !report.hardware_diffs.is_empty() {
-        page = page.child(render_hardware_diff_banner(&report, cx));
-    }
-
-    page = page
-        .child(render_chart_mode_tabs(app.compare_chart_mode, cx))
-        .child(render_active_chart_section(
+        .child(render_batch_selector(
+            lang,
+            pool,
+            &selected,
+            baseline_id,
+            cx,
+        ))
+        .child(render_composite_strip(lang, &report, cx))
+        .child(render_insight_bar(app, &selected, baseline_id, &report, cx))
+        .child(render_chart_mode_tabs(lang, app.compare_chart_mode, cx))
+        .child(render_active_chart(
             app,
             &selected,
             &report,
             baseline_id,
             using_sample,
             cx,
-        ));
-
-    page.into_any_element()
+        ))
+        .into_any_element()
 }
 
-fn render_empty_state(cx: &mut Context<CaliperApp>) -> impl IntoElement {
-    div()
-        .v_flex()
-        .w_full()
-        .p_6()
-        .gap_4()
-        .child(page_header(
-            "Multi-Batch Comparison",
-            "No benchmark batches are available yet.",
-            cx,
-        ))
+fn render_empty_state(lang: Lang, cx: &mut Context<CaliperApp>) -> impl IntoElement {
+    page()
+        .child(page_header(t(lang, "Compare"), None, cx))
         .child(
-            surface_card(cx)
-                .child(
-                    Label::new("Run at least two benchmark batches to compare tuning results.")
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    div().child(
-                        Button::new("empty-go-run")
-                            .primary()
-                            .label("Go to Run")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_tab = ActiveTab::Run;
-                                cx.notify();
-                            })),
+            card(cx)
+                .items_start()
+                .child(caption(
+                    t(
+                        lang,
+                        "Run at least two benchmarks to compare tuning results.",
                     ),
+                    cx,
+                ))
+                .child(
+                    Button::new("empty-go-run")
+                        .primary()
+                        .small()
+                        .label(t(lang, "Go to Run"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.active_tab = ActiveTab::Run;
+                            cx.notify();
+                        })),
                 ),
         )
 }
 
-fn render_compare_header(
+fn render_header_actions(
     app: &CaliperApp,
     selected: &[BenchmarkBatch],
     baseline_id: &str,
-    subtitle: &'static str,
     using_sample: bool,
     cx: &mut Context<CaliperApp>,
 ) -> impl IntoElement {
-    let mut actions = div().h_flex().items_center().gap_2().flex_wrap();
+    let lang = app.lang;
+    let mut actions = div().h_flex().items_center().gap_2();
+    if using_sample {
+        actions = actions.child(
+            Tag::warning()
+                .outline()
+                .small()
+                .child(t(lang, "Sample data")),
+        );
+    }
+    if app.persisted_batches.len() >= MIN_COMPARE_BATCHES {
+        actions = actions.child(
+            Button::new("compare-toggle-sample")
+                .ghost()
+                .small()
+                .label(if using_sample {
+                    t(lang, "Back to my batches")
+                } else {
+                    t(lang, "View sample data")
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_sample_preview(cx))),
+        );
+    }
     if let Some(target) = selected.iter().find(|b| b.id != baseline_id) {
         let base_id = baseline_id.to_string();
         let target_id = target.id.clone();
-        let diff_label = if app.diff_drawer_open {
-            "Hide Hardware Diff"
-        } else {
-            "Hardware Diff"
-        };
         actions = actions.child(
             Button::new("compare-header-hw-diff")
                 .outline()
                 .small()
-                .label(diff_label)
+                .icon(IconName::PanelRight)
+                .label(t(lang, "Hardware diff"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.diff_drawer_open {
                         this.close_hardware_diff_drawer(cx);
@@ -139,352 +141,420 @@ fn render_compare_header(
                 })),
         );
     }
-    if app.persisted_batches.len() >= MIN_COMPARE_BATCHES {
-        let toggle_label = if using_sample {
-            "Back to Live Batches"
-        } else {
-            "Preview Sample Dataset"
-        };
-        actions = actions.child(
-            Button::new("compare-toggle-sample")
-                .outline()
-                .small()
-                .label(toggle_label)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_sample_preview(cx);
-                })),
-        );
-    }
-
-    if using_sample {
-        actions = actions.child(Tag::warning().outline().small().child("Sample Preview"));
-    } else {
-        actions = actions.child(Tag::success().outline().small().child("Live Batches"));
-    }
-
-    div()
-        .h_flex()
-        .items_center()
-        .justify_between()
-        .gap_4()
-        .child(page_header("Multi-Batch Comparison", subtitle, cx))
-        .child(actions)
+    actions
 }
 
 fn render_batch_selector(
+    lang: Lang,
     pool: &[BenchmarkBatch],
     selected: &[BenchmarkBatch],
     baseline_id: &str,
     cx: &mut Context<CaliperApp>,
 ) -> impl IntoElement {
     let theme = cx.theme();
+    let (fg, muted, border, primary, primary_fg, hover_bg) = (
+        theme.foreground,
+        theme.muted_foreground,
+        theme.border,
+        theme.primary,
+        theme.primary_foreground,
+        theme.muted.opacity(0.6),
+    );
     let selected_count = selected.len();
 
-    let mut pills = div().h_flex().gap_2().flex_wrap();
+    let mut chips = div().h_flex().gap_2().flex_wrap();
     for (idx, batch) in pool.iter().enumerate() {
         let sel_pos = selected.iter().position(|s| s.id == batch.id);
         let is_selected = sel_pos.is_some();
         let is_base = batch.id == baseline_id;
-        let color_hex = sel_pos.map(|p| BATCH_PALETTE_HEX[p % BATCH_PALETTE_HEX.len()]);
-
-        let id_for_toggle = batch.id.clone();
-        let id_for_base = batch.id.clone();
-
-        let toggle_prefix = if is_selected { "✓ " } else { "+ " };
-        let toggle_label = format!("{toggle_prefix}{}", short_batch_label(&batch.label, 28));
-        let mut toggle_btn = Button::new(("compare-sel-btn", idx))
-            .small()
-            .label(toggle_label);
-        if is_selected {
-            toggle_btn = toggle_btn.outline();
-        } else {
-            toggle_btn = toggle_btn.ghost();
-        }
+        let color = sel_pos.map(|p| BATCH_PALETTE_HEX[p % BATCH_PALETTE_HEX.len()]);
         let toggle_disabled = (is_selected && selected_count <= MIN_COMPARE_BATCHES)
             || (!is_selected && selected_count >= MAX_COMPARE_BATCHES);
-        toggle_btn = toggle_btn.disabled(toggle_disabled);
 
-        let mut base_btn = Button::new(("compare-base-btn", idx))
-            .small()
-            .label(if is_base { "BASE" } else { "Set Base" });
-        if is_base {
-            base_btn = base_btn.primary();
-        } else {
-            base_btn = base_btn.ghost();
+        let id_toggle = batch.id.clone();
+        let id_base = batch.id.clone();
+
+        let dot = match color {
+            Some(hex) => swatch(hex, 8.0),
+            None => div()
+                .flex_none()
+                .size(px(8.0))
+                .rounded_full()
+                .border_1()
+                .border_color(muted),
+        };
+
+        let mut body = div()
+            .id(("compare-chip-body", idx))
+            .h_flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .h_full()
+            .pl_2p5()
+            .child(dot)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(if is_selected { fg } else { muted })
+                    .child(batch.label.clone()),
+            );
+        if !toggle_disabled {
+            body = body
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_compare_batch(id_toggle.clone(), cx);
+                }));
         }
 
-        let mut pill = div()
+        // Fixed-width baseline slot: identical footprint whether or not this chip is the base.
+        let mut base_slot = div()
+            .id(("compare-chip-base", idx))
+            .flex_none()
+            .w(px(BASE_SLOT_WIDTH))
+            .h(px(20.0))
+            .mr_1()
+            .rounded(px(4.0))
             .h_flex()
             .items_center()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(theme.background)
-            .border_1()
-            .border_color(if is_base {
-                theme.info
-            } else if is_selected {
-                theme.border
-            } else {
-                theme.muted
-            });
+            .justify_center()
+            .text_size(px(11.0));
+        base_slot = if is_base {
+            base_slot
+                .bg(primary)
+                .text_color(primary_fg)
+                .font_medium()
+                .child(t(lang, "Base"))
+        } else {
+            base_slot
+                .text_color(muted.opacity(0.7))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg).text_color(fg))
+                .child(t(lang, "Set base"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_baseline_batch(id_base.clone(), cx);
+                }))
+        };
 
-        if let Some(hex) = color_hex {
-            pill = pill.child(div().size(px(8.0)).rounded_full().bg(hex_hsla(hex)));
-        }
-
-        pill = pill
-            .child(toggle_btn.on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_compare_batch(id_for_toggle.clone(), cx);
-            })))
-            .child(base_btn.on_click(cx.listener(move |this, _, _, cx| {
-                this.set_baseline_batch(id_for_base.clone(), cx);
-            })));
-
-        pills = pills.child(pill);
+        chips = chips.child(
+            div()
+                .h_flex()
+                .flex_none()
+                .items_center()
+                .w(px(BATCH_CHIP_WIDTH))
+                .h(px(30.0))
+                .rounded_md()
+                .border_1()
+                .border_color(if is_base {
+                    primary.opacity(0.6)
+                } else if is_selected {
+                    border
+                } else {
+                    border.opacity(0.45)
+                })
+                .child(body)
+                .child(base_slot),
+        );
     }
 
-    surface_card(cx)
+    card(cx)
+        .py(px(10.0))
+        .gap_2()
         .child(
             div()
                 .h_flex()
                 .items_center()
                 .justify_between()
-                .gap_2()
-                .child(section_title("Selected Batches & Baseline Anchor", cx))
-                .child(
-                    Label::new(format!(
-                        "{selected_count} / {MAX_COMPARE_BATCHES} selected (min {MIN_COMPARE_BATCHES})"
-                    ))
-                    .text_xs()
-                    .text_color(theme.muted_foreground),
-                ),
+                .child(caption(t(lang, "Batches"), cx))
+                .child(caption(
+                    tf(
+                        lang,
+                        "{0} / {1} selected",
+                        &[&selected_count, &MAX_COMPARE_BATCHES],
+                    ),
+                    cx,
+                )),
         )
-        .child(pills)
+        .child(chips)
 }
 
-fn render_composite_strip(report: &ComparisonReport, cx: &App) -> impl IntoElement {
+fn render_composite_strip(lang: Lang, report: &ComparisonReport, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
-    let mut strip = div().h_flex().gap_3().flex_wrap();
-    for (idx, (_, label, score, delta)) in report.composite_deltas.iter().enumerate() {
+    let mut strip = div().h_flex().flex_wrap().gap_3().w_full();
+    for (idx, (id, label, score, delta)) in report.composite_deltas.iter().enumerate() {
         let color_hex = BATCH_PALETTE_HEX[idx % BATCH_PALETTE_HEX.len()];
-        let score_txt = score.map_or_else(|| "n/a".into(), |v| format!("{v:.1} pts"));
-        let delta_txt = match delta {
-            Some(d) if d.abs() < 1e-6 => "BASE".to_string(),
-            Some(d) => format!("{d:+.2}%"),
-            None => String::new(),
-        };
-        let delta_color = match *delta {
-            Some(d) if d.abs() < 1e-6 => theme.info,
-            Some(d) if d > 0.5 => theme.success,
-            Some(d) if d < -0.5 => theme.danger,
-            _ => theme.muted_foreground,
+        let is_base = *id == report.baseline_batch_id;
+        let (delta_txt, delta_color) = match *delta {
+            _ if is_base => (t(lang, "Base").to_string(), theme.info),
+            Some(d) => (
+                format!("{d:+.1}%"),
+                if d > 0.5 {
+                    theme.success
+                } else if d < -0.5 {
+                    theme.danger
+                } else {
+                    theme.muted_foreground
+                },
+            ),
+            None => ("—".to_string(), theme.muted_foreground),
         };
         strip = strip.child(
             div()
                 .v_flex()
-                .px_3()
-                .py_2()
+                .flex_1()
+                .min_w(px(176.0))
                 .gap_1()
-                .rounded_md()
-                .bg(theme.background)
+                .px_3p5()
+                .py_2p5()
+                .rounded_lg()
+                .bg(theme.group_box)
                 .border_1()
-                .border_color(theme.border)
+                .border_color(theme.border.opacity(0.7))
                 .child(
                     div()
                         .h_flex()
                         .items_center()
                         .gap_1p5()
-                        .child(div().size(px(8.0)).rounded_full().bg(hex_hsla(color_hex)))
+                        .min_w_0()
+                        .child(swatch(color_hex, 8.0))
                         .child(
-                            Label::new(label.clone())
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_xs()
-                                .text_color(theme.muted_foreground),
+                                .text_color(theme.muted_foreground)
+                                .child(label.clone()),
                         ),
                 )
                 .child(
                     div()
                         .h_flex()
-                        .items_baseline()
+                        .items_end()
+                        .justify_between()
                         .gap_2()
                         .child(
-                            Label::new(score_txt)
-                                .text_sm()
+                            div()
+                                .text_xl()
                                 .font_semibold()
-                                .text_color(theme.foreground),
+                                .text_color(theme.foreground)
+                                .child(score.map_or_else(|| "—".into(), format_points_number)),
                         )
-                        .child(Label::new(delta_txt).text_xs().text_color(delta_color)),
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(DELTA_SLOT_WIDTH))
+                                .pb_0p5()
+                                .text_right()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(delta_color)
+                                .child(delta_txt),
+                        ),
                 ),
         );
     }
-
-    surface_card(cx)
-        .child(section_title("Composite Score Summary", cx))
-        .child(strip)
+    strip
 }
 
-fn render_warnings_banner(report: &ComparisonReport, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    let mut list = div().v_flex().gap_1();
-    for warn in report.warnings.iter().take(4) {
-        list = list.child(Label::new(warn.clone()).text_xs().text_color(theme.danger));
-    }
-
-    surface_card(cx)
-        .border_color(theme.danger)
-        .child(
-            div()
-                .h_flex()
-                .items_center()
-                .gap_2()
-                .child(Tag::danger().small().child("CLOCK STRETCHING / WARNING"))
-                .child(
-                    Label::new(format!("{} diagnostic alert(s)", report.warnings.len()))
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(theme.danger),
-                ),
-        )
-        .child(list)
-}
-
-fn render_hardware_diff_banner(
+/// Single fixed-height status line merging hardware-difference and clock-stretching signals so
+/// switching the baseline never adds or removes banners above the charts.
+fn render_insight_bar(
+    app: &CaliperApp,
+    selected: &[BenchmarkBatch],
+    baseline_id: &str,
     report: &ComparisonReport,
     cx: &mut Context<CaliperApp>,
 ) -> impl IntoElement {
+    let lang = app.lang;
     let theme = cx.theme();
-    let mut list = div().v_flex().gap_1();
-    for diff in report.hardware_diffs.iter().take(4) {
-        list = list.child(
-            Label::new(format!(
-                "[{}] {}: '{}' -> '{}'",
-                diff.target_label, diff.field, diff.baseline_value, diff.target_value
-            ))
-            .text_xs()
-            .text_color(theme.warning),
-        );
-    }
+    let (success, warning, danger, muted) = (
+        theme.success,
+        theme.warning,
+        theme.danger,
+        theme.muted_foreground,
+    );
 
-    let base_id = report.baseline_batch_id.clone();
+    let diff_fields: usize = {
+        let mut fields: Vec<&str> = report
+            .hardware_diffs
+            .iter()
+            .map(|d| d.field.as_str())
+            .collect();
+        fields.sort_unstable();
+        fields.dedup();
+        fields.len()
+    };
+    let stretch_count = report.warnings.len();
+
     let target_id = report
         .hardware_diffs
         .first()
         .map(|d| d.target_batch_id.clone())
         .or_else(|| {
-            report
-                .batch_ids
+            selected
                 .iter()
-                .find(|id| **id != report.baseline_batch_id)
-                .cloned()
-        })
-        .unwrap_or_else(|| base_id.clone());
+                .find(|b| b.id != baseline_id)
+                .map(|b| b.id.clone())
+        });
 
-    surface_card(cx)
-        .border_color(theme.warning)
-        .child(
+    let mut row = div()
+        .h_flex()
+        .items_center()
+        .gap_4()
+        .h(px(32.0))
+        .px_3p5()
+        .rounded_md()
+        .bg(theme.muted.opacity(0.45))
+        .text_xs();
+
+    let (hw_color, hw_text) = if diff_fields == 0 {
+        (
+            success,
+            t(lang, "Hardware matches the baseline").to_string(),
+        )
+    } else {
+        (
+            warning,
+            tf(
+                lang,
+                "{0} hardware fields differ from the baseline",
+                &[&diff_fields],
+            ),
+        )
+    };
+    row = row.child(
+        div()
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .child(swatch_color(hw_color))
+            .child(div().text_color(theme.foreground).child(hw_text)),
+    );
+
+    if stretch_count > 0 {
+        let stretch_detail = report.warnings.join("\n");
+        row = row.child(
             div()
+                .id("insight-clock-stretch")
                 .h_flex()
                 .items_center()
-                .justify_between()
-                .gap_3()
-                .child(
-                    Label::new(format!(
-                        "Hardware & Environment Differences Detected ({})",
-                        report.hardware_diffs.len()
-                    ))
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(theme.warning),
-                )
-                .child(
-                    Button::new("compare-open-hw-diff")
-                        .outline()
-                        .small()
-                        .label("Inspect Hardware Diff ->")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_hardware_diff_drawer(base_id.clone(), target_id.clone(), cx);
-                        })),
-                ),
-        )
-        .child(list)
-}
+                .gap_2()
+                .child(swatch_color(danger))
+                .child(div().text_color(danger).child(tf(
+                    lang,
+                    "{0} possible clock stretching",
+                    &[&stretch_count],
+                )))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(stretch_detail.clone())
+                        .build(window, cx)
+                }),
+        );
+    }
 
-fn render_chart_mode_tabs(
-    active: CompareChartMode,
-    cx: &mut Context<CaliperApp>,
-) -> impl IntoElement {
-    let tabs = [
-        ("chart-tab-bar", "Grouped Bar", CompareChartMode::GroupedBar),
-        (
-            "chart-tab-line",
-            "Scaling & Telemetry Curves",
-            CompareChartMode::MultiLine,
-        ),
-        (
-            "chart-tab-radar",
-            "Capability Radar (6D)",
-            CompareChartMode::Radar,
-        ),
-        (
-            "chart-tab-scatter",
-            "Efficiency Scatter",
-            CompareChartMode::Scatter,
-        ),
-    ];
-
-    let mut row = div().h_flex().gap_2().flex_wrap();
-    for (id, label, mode) in tabs {
-        let mut btn = Button::new(id).small().label(label);
-        if active == mode {
-            btn = btn.primary();
-        } else {
-            btn = btn.outline();
-        }
-        row = row.child(btn.on_click(cx.listener(move |this, _, _, cx| {
-            this.compare_chart_mode = mode;
-            cx.notify();
-        })));
+    row = row.child(div().flex_1());
+    if let Some(target_id) = target_id {
+        let base_id = baseline_id.to_string();
+        row = row.child(
+            div()
+                .id("insight-open-diff")
+                .text_color(muted)
+                .cursor_pointer()
+                .hover(|s| s.underline())
+                .child(t(lang, "View details"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_hardware_diff_drawer(base_id.clone(), target_id.clone(), cx);
+                })),
+        );
     }
     row
 }
 
-fn render_active_chart_section(
+fn swatch_color(color: Hsla) -> Div {
+    div().flex_none().size(px(7.0)).rounded_full().bg(color)
+}
+
+fn render_chart_mode_tabs(
+    lang: Lang,
+    active: CompareChartMode,
+    cx: &mut Context<CaliperApp>,
+) -> impl IntoElement {
+    const MODES: [CompareChartMode; 4] = [
+        CompareChartMode::GroupedBar,
+        CompareChartMode::MultiLine,
+        CompareChartMode::Radar,
+        CompareChartMode::Scatter,
+    ];
+    let labels = [
+        t(lang, "Scores"),
+        t(lang, "Curves"),
+        t(lang, "Radar"),
+        t(lang, "Efficiency"),
+    ];
+    let items = MODES
+        .iter()
+        .zip(labels)
+        .map(|(mode, label)| SegmentItem::new(label, *mode == active))
+        .collect();
+    div().h_flex().child(segmented(
+        "chart-mode",
+        items,
+        |this: &mut CaliperApp, idx, _, _| this.compare_chart_mode = MODES[idx],
+        cx,
+    ))
+}
+
+fn render_active_chart(
     app: &CaliperApp,
     selected: &[BenchmarkBatch],
     report: &ComparisonReport,
     baseline_id: &str,
     using_sample: bool,
     cx: &mut Context<CaliperApp>,
-) -> impl IntoElement {
+) -> AnyElement {
+    let lang = app.lang;
     match app.compare_chart_mode {
-        CompareChartMode::GroupedBar => render_grouped_bar_section(report, cx).into_any_element(),
+        CompareChartMode::GroupedBar => {
+            let chart = build_stable_grouped_bar_chart(report, selected);
+            if chart.rows.is_empty() {
+                return card(cx)
+                    .child(caption(t(lang, "The selected batches share no tests."), cx))
+                    .into_any_element();
+            }
+            render_grouped_bar_card(lang, chart, cx).into_any_element()
+        }
         CompareChartMode::MultiLine => {
             render_multi_line_section(app, selected, baseline_id, using_sample, cx)
                 .into_any_element()
         }
         CompareChartMode::Radar => {
             let radar = build_capability_radar(report);
-            render_capability_radar_card(radar, cx).into_any_element()
+            render_capability_radar_card(
+                lang,
+                radar,
+                app.viewport_w,
+                app.viewport_h,
+                app.diff_drawer_open,
+                cx,
+            )
+            .into_any_element()
         }
         CompareChartMode::Scatter => render_scatter_section(app, selected, cx).into_any_element(),
     }
 }
 
-fn render_grouped_bar_section(report: &ComparisonReport, cx: &App) -> impl IntoElement {
-    let chart = build_grouped_bar_chart(report);
-    if chart.rows.is_empty() {
-        return surface_card(cx).child(
-            Label::new("Selected batches have no overlapping workloads to compare.")
-                .text_xs()
-                .text_color(cx.theme().muted_foreground),
-        );
+fn line_source_label(lang: Lang, src: &LineChartSource, title: &str) -> String {
+    match src {
+        LineChartSource::Workload(wid) => workload_name(lang, wid, title).to_string(),
+        LineChartSource::Telemetry(metric) => {
+            workload_name(lang, metric.id(), metric.label()).to_string()
+        }
     }
-    let mut rows_el = div().v_flex().gap_3();
-    for (idx, row) in chart.rows.into_iter().enumerate() {
-        rows_el = rows_el.child(render_grouped_bar_card(row, idx, cx));
-    }
-    rows_el
 }
 
 fn render_multi_line_section(
@@ -494,6 +564,7 @@ fn render_multi_line_section(
     using_sample: bool,
     cx: &mut Context<CaliperApp>,
 ) -> impl IntoElement {
+    let lang = app.lang;
     let curve_workloads = list_curve_workloads(selected);
     let streams = app.cached_telemetry_streams(selected, using_sample);
     let telemetry_metrics = list_available_telemetry_metrics(&streams, None);
@@ -504,44 +575,28 @@ fn render_multi_line_section(
         &telemetry_metrics,
     );
 
-    let mut selector_pills = div().h_flex().gap_2().flex_wrap();
+    let mut pickers = div().h_flex().gap_1p5().flex_wrap();
     for (idx, opt) in curve_workloads.iter().enumerate() {
-        let is_active = matches!(
-            &resolved_source,
-            Some(LineChartSource::Workload(wid)) if wid == &opt.workload_id
-        );
-        let wid = opt.workload_id.clone();
-        let mut btn = Button::new(("line-src-wl", idx))
-            .small()
-            .label(short_batch_label(&opt.title, 30));
-        btn = if is_active {
-            btn.primary()
-        } else {
-            btn.outline()
-        };
-        selector_pills = selector_pills.child(btn.on_click(cx.listener(move |this, _, _, cx| {
-            this.selected_line_source = Some(LineChartSource::Workload(wid.clone()));
-            cx.notify();
-        })));
+        let src = LineChartSource::Workload(opt.workload_id.clone());
+        let active = resolved_source.as_ref() == Some(&src);
+        let label = line_source_label(lang, &src, &opt.title);
+        pickers = pickers.child(chip(("line-src-wl", idx), label, active, cx).on_click(
+            cx.listener(move |this, _, _, cx| {
+                this.selected_line_source = Some(src.clone());
+                cx.notify();
+            }),
+        ));
     }
-
     for (idx, &metric) in telemetry_metrics.iter().enumerate() {
-        let is_active = matches!(
-            &resolved_source,
-            Some(LineChartSource::Telemetry(m)) if *m == metric
-        );
-        let mut btn = Button::new(("line-src-tel", idx))
-            .small()
-            .label(format!("Telemetry: {}", metric.label()));
-        btn = if is_active {
-            btn.primary()
-        } else {
-            btn.outline()
-        };
-        selector_pills = selector_pills.child(btn.on_click(cx.listener(move |this, _, _, cx| {
-            this.selected_line_source = Some(LineChartSource::Telemetry(metric));
-            cx.notify();
-        })));
+        let src = LineChartSource::Telemetry(metric);
+        let active = resolved_source.as_ref() == Some(&src);
+        let label = line_source_label(lang, &src, metric.label());
+        pickers = pickers.child(chip(("line-src-tel", idx), label, active, cx).on_click(
+            cx.listener(move |this, _, _, cx| {
+                this.selected_line_source = Some(LineChartSource::Telemetry(metric));
+                cx.notify();
+            }),
+        ));
     }
 
     let chart_model = match &resolved_source {
@@ -552,30 +607,22 @@ fn render_multi_line_section(
         None => None,
     };
 
-    let mut section = div().v_flex().gap_3();
-    if !curve_workloads.is_empty() || !telemetry_metrics.is_empty() {
-        section = section.child(
-            surface_card(cx)
-                .child(section_title("Curve / Telemetry Channel", cx))
-                .child(selector_pills),
-        );
-    }
-
     match chart_model {
-        Some(model) => section.child(render_multi_line_card(
+        Some(model) => render_multi_line_card(
+            lang,
             model,
             Some(baseline_id.to_string()),
+            pickers,
+            app.viewport_h,
             cx,
-        )),
-        None => section.child(
-            surface_card(cx).child(
-                Label::new(
-                    "No series curves (thread scaling, cache ladder, thermal soak) or .tel.jsonl telemetry streams were found in the selected batches.",
-                )
-                .text_xs()
-                .text_color(cx.theme().muted_foreground),
-            ),
-        ),
+        )
+        .into_any_element(),
+        None => card(cx)
+            .child(caption(
+                t(lang, "No curve or telemetry data in the selected batches."),
+                cx,
+            ))
+            .into_any_element(),
     }
 }
 
@@ -608,6 +655,7 @@ fn render_scatter_section(
     selected: &[BenchmarkBatch],
     cx: &mut Context<CaliperApp>,
 ) -> impl IntoElement {
+    let lang = app.lang;
     let scatter_workloads = list_scatter_workloads(selected);
     let active_wid = app
         .selected_scatter_workload
@@ -616,94 +664,65 @@ fn render_scatter_section(
         .cloned()
         .or_else(|| scatter_workloads.first().map(|w| w.workload_id.clone()));
 
-    let mut wl_pills = div().h_flex().gap_2().flex_wrap();
+    let mut pickers = div().h_flex().gap_1p5().flex_wrap();
     for (idx, opt) in scatter_workloads.iter().enumerate() {
-        let is_active = active_wid.as_deref() == Some(opt.workload_id.as_str());
+        let active = active_wid.as_deref() == Some(opt.workload_id.as_str());
         let wid = opt.workload_id.clone();
-        let mut btn = Button::new(("scatter-wl-btn", idx))
-            .small()
-            .label(short_batch_label(&opt.title, 28));
-        btn = if is_active {
-            btn.primary()
-        } else {
-            btn.outline()
-        };
-        wl_pills = wl_pills.child(btn.on_click(cx.listener(move |this, _, _, cx| {
-            this.selected_scatter_workload = Some(wid.clone());
-            cx.notify();
-        })));
+        let label = ellipsize(workload_name(lang, &opt.workload_id, &opt.title), 32);
+        pickers = pickers.child(chip(("scatter-wl", idx), label, active, cx).on_click(
+            cx.listener(move |this, _, _, cx| {
+                this.selected_scatter_workload = Some(wid.clone());
+                cx.notify();
+            }),
+        ));
     }
 
-    let x_axis_controls = div()
-        .h_flex()
-        .items_center()
-        .gap_2()
-        .child(
-            Label::new("X-Axis:")
-                .text_xs()
-                .text_color(cx.theme().muted_foreground),
-        )
-        .child({
-            let mut btn = Button::new("scatter-x-power")
-                .small()
-                .label("Avg Power (W)");
-            btn = if app.scatter_x_axis == ScatterXAxis::AvgPowerW {
-                btn.primary()
+    let axis_items = vec![
+        SegmentItem::new(
+            t(lang, "Avg Power (W)"),
+            app.scatter_x_axis == ScatterXAxis::AvgPowerW,
+        ),
+        SegmentItem::new(
+            t(lang, "Peak Temp (°C)"),
+            app.scatter_x_axis == ScatterXAxis::PeakTempC,
+        ),
+    ];
+    let axis_toggle = segmented(
+        "scatter-axis",
+        axis_items,
+        |this: &mut CaliperApp, idx, _, _| {
+            this.scatter_x_axis = if idx == 0 {
+                ScatterXAxis::AvgPowerW
             } else {
-                btn.outline()
+                ScatterXAxis::PeakTempC
             };
-            btn.on_click(cx.listener(|this, _, _, cx| {
-                this.scatter_x_axis = ScatterXAxis::AvgPowerW;
-                cx.notify();
-            }))
-        })
-        .child({
-            let mut btn = Button::new("scatter-x-temp")
-                .small()
-                .label("Peak Temp (°C)");
-            btn = if app.scatter_x_axis == ScatterXAxis::PeakTempC {
-                btn.primary()
-            } else {
-                btn.outline()
-            };
-            btn.on_click(cx.listener(|this, _, _, cx| {
-                this.scatter_x_axis = ScatterXAxis::PeakTempC;
-                cx.notify();
-            }))
-        });
-
-    let mut section = div().v_flex().gap_3();
-    if !scatter_workloads.is_empty() {
-        section = section.child(
-            surface_card(cx)
-                .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .flex_wrap()
-                        .child(section_title("Workload & Efficiency Axis", cx))
-                        .child(x_axis_controls),
-                )
-                .child(wl_pills),
-        );
-    }
+        },
+        cx,
+    );
 
     let scatter_model = active_wid
         .as_deref()
         .and_then(|wid| build_efficiency_scatter(selected, wid));
 
     match scatter_model {
-        Some(model) => section.child(render_efficiency_scatter_card(model, app.scatter_x_axis, cx)),
-        None => section.child(
-            surface_card(cx).child(
-                Label::new(
-                    "No power or temperature telemetry summaries were found in the selected batches. Enable Live Telemetry on the Run tab (or preview the Sample Dataset).",
-                )
-                .text_xs()
-                .text_color(cx.theme().muted_foreground),
-            ),
-        ),
+        Some(model) => render_efficiency_scatter_card(
+            lang,
+            model,
+            app.scatter_x_axis,
+            axis_toggle,
+            pickers,
+            app.viewport_h,
+            cx,
+        )
+        .into_any_element(),
+        None => card(cx)
+            .child(caption(
+                t(
+                    lang,
+                    "No power or temperature telemetry in the selected batches.",
+                ),
+                cx,
+            ))
+            .into_any_element(),
     }
 }

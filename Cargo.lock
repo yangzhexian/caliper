@@ -884,6 +884,7 @@ dependencies = [
  "caliper-view-logic",
  "caliper-workloads",
  "gpui-kit",
+ "sys-locale",
 ]
 
 [[package]]

@@ -1,10 +1,12 @@
 use crate::components;
 use crate::pages;
 use crate::runner::{RunEvent, RunRequest, spawn_scenario_run};
+use crate::ui::{Lang, t, tf};
 use caliper_core::{
-    AppConfig, BatchStore, BenchmarkBatch, ComparisonReport, HardwareFingerprint, ScenarioId,
-    TelemetrySample, TelemetrySummary, ThemePreference, compare_batches, default_data_dir,
-    find_scenario, load_app_config, save_app_config,
+    AppConfig, BatchStore, BenchmarkBatch, ComparisonReport, DataDirSource, HardwareFingerprint,
+    LanguagePreference, ScenarioId, TelemetrySample, TelemetrySummary, ThemePreference,
+    compare_batches, count_batch_files, find_scenario, import_legacy_batches, legacy_data_dir,
+    load_app_config, resolve_data_dir, save_app_config,
 };
 use caliper_telemetry::{
     ARGUS_HIST_SOURCE, CorrelateOptions, batch_time_window_utc, collect_hardware_fingerprint,
@@ -12,17 +14,16 @@ use caliper_telemetry::{
     merge_telemetry_streams, parse_argus_hist_file,
 };
 use caliper_view_logic::{
-    ScatterXAxis, TelemetryTimelineMetric, collect_unique_tags, format_tags,
+    ScatterXAxis, TITLE_BAR_HEIGHT, TelemetryTimelineMetric, collect_unique_tags, format_tags,
     normalize_optional_setting, parse_cooldown_ms, parse_tags, resolve_batch_label,
-    sample_telemetry_streams, sample_tuning_batches,
+    sample_telemetry_streams, sample_tuning_batches, scenario_title, trf,
 };
 use caliper_workloads::RunConfig;
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::separator::Separator;
-use gpui_kit::component::*;
+use gpui_kit::component::{Icon, IconName, TitleBar, *};
 use gpui_kit::*;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -32,7 +33,14 @@ pub const MIN_COMPARE_BATCHES: usize = 2;
 pub const MAX_COMPARE_BATCHES: usize = 6;
 const DEFAULT_COMPARE_COUNT: usize = 4;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Command line options forwarded from `main`.
+#[derive(Debug, Clone, Default)]
+pub struct LaunchOptions {
+    pub smoke_compare: bool,
+    pub data_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ActiveTab {
     Run,
     Compare,
@@ -40,7 +48,18 @@ pub enum ActiveTab {
     Settings,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+impl ActiveTab {
+    pub fn title(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Run => t(lang, "Run"),
+            Self::Compare => t(lang, "Compare"),
+            Self::Batches => t(lang, "Batches"),
+            Self::Settings => t(lang, "Settings"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CompareChartMode {
     GroupedBar,
     MultiLine,
@@ -48,18 +67,53 @@ pub enum CompareChartMode {
     Scatter,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum LineChartSource {
     Workload(String),
     Telemetry(TelemetryTimelineMetric),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NoticeTone {
     Info,
     Success,
     Warning,
     Error,
+}
+
+/// Language-neutral notification: an English template key plus positional arguments, rendered
+/// in the active language at display time (so switching language never leaves stale copy).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub key: &'static str,
+    pub args: Vec<String>,
+    pub tone: NoticeTone,
+}
+
+impl Notice {
+    fn with(key: &'static str, args: Vec<String>, tone: NoticeTone) -> Self {
+        Self { key, args, tone }
+    }
+    pub fn info(key: &'static str, args: Vec<String>) -> Self {
+        Self::with(key, args, NoticeTone::Info)
+    }
+    pub fn success(key: &'static str, args: Vec<String>) -> Self {
+        Self::with(key, args, NoticeTone::Success)
+    }
+    pub fn warning(key: &'static str, args: Vec<String>) -> Self {
+        Self::with(key, args, NoticeTone::Warning)
+    }
+    pub fn error(key: &'static str, args: Vec<String>) -> Self {
+        Self::with(key, args, NoticeTone::Error)
+    }
+    pub fn render(&self, lang: Lang) -> String {
+        let refs: Vec<&dyn std::fmt::Display> = self
+            .args
+            .iter()
+            .map(|a| a as &dyn std::fmt::Display)
+            .collect();
+        trf(lang, self.key, &refs)
+    }
 }
 
 enum ArgusImportOutcome {
@@ -70,31 +124,35 @@ enum ArgusImportOutcome {
         total_workloads: usize,
         file_count: usize,
     },
-    NoMatch {
-        message: String,
-    },
-    Failed {
-        message: String,
-    },
+    Unmatched(Notice),
 }
 
+#[derive(Clone)]
 struct SmokeStep {
     tab: ActiveTab,
+    lang: Lang,
     theme: ThemePreference,
     mode: CompareChartMode,
     line_src: Option<LineChartSource>,
     x_axis: ScatterXAxis,
     diff_pair: Option<(&'static str, &'static str)>,
     diff_only_changed: bool,
+    baseline: Option<&'static str>,
 }
 
 pub struct CaliperApp {
     pub active_tab: ActiveTab,
+    pub lang: Lang,
     pub data_dir: PathBuf,
+    pub data_dir_source: DataDirSource,
+    pub legacy_dir: Option<PathBuf>,
+    pub legacy_batch_count: usize,
     pub config: AppConfig,
     pub hardware: HardwareFingerprint,
     pub hardware_ready: bool,
     pub persisted_batches: Vec<BenchmarkBatch>,
+    pub viewport_w: f32,
+    pub viewport_h: f32,
     sample_batches: Vec<BenchmarkBatch>,
     sample_telemetry_cache: BTreeMap<String, Vec<TelemetrySample>>,
     pub telemetry_stream_cache: HashMap<String, Vec<TelemetrySample>>,
@@ -119,15 +177,14 @@ pub struct CaliperApp {
     pub run_current_workload: Option<String>,
     pub live_telemetry: Option<TelemetrySummary>,
     pub last_completed_batch: Option<BenchmarkBatch>,
-    pub last_run_error: Option<String>,
-    pub last_saved_notice: Option<String>,
+    pub run_notices: Vec<Notice>,
     active_run_task: Option<Task<()>>,
 
     pub cooldown_input: Entity<InputState>,
     pub storage_dir_input: Entity<InputState>,
     pub gpu_filter_input: Entity<InputState>,
     pub argus_dir_input: Entity<InputState>,
-    pub settings_notice: Option<String>,
+    pub settings_notice: Option<Notice>,
 
     pub batch_search_input: Entity<InputState>,
     pub batch_filter_scenario: Option<ScenarioId>,
@@ -138,7 +195,7 @@ pub struct CaliperApp {
     pub edit_notes_input: Entity<InputState>,
     pub pending_delete_batch_id: Option<String>,
     pub argus_importing_batch_id: Option<String>,
-    pub batches_notice: Option<(String, NoticeTone)>,
+    pub batches_notice: Option<Notice>,
 
     pub diff_baseline_id: Option<String>,
     pub diff_target_id: Option<String>,
@@ -151,11 +208,36 @@ pub struct CaliperApp {
     _argus_import_task: Option<Task<()>>,
 }
 
+fn system_locale() -> Option<String> {
+    sys_locale::get_locale()
+}
+
+fn input(
+    window: &mut Window,
+    cx: &mut Context<CaliperApp>,
+    placeholder: &str,
+    value: Option<String>,
+) -> Entity<InputState> {
+    let placeholder = placeholder.to_string();
+    cx.new(move |cx| {
+        let state = InputState::new(window, cx).placeholder(placeholder);
+        match value {
+            Some(v) => state.default_value(v),
+            None => state,
+        }
+    })
+}
+
 impl CaliperApp {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let data_dir = default_data_dir();
+    pub fn new(launch: LaunchOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let resolution = resolve_data_dir(launch.data_dir.clone());
+        let data_dir = resolution.path;
         let config = load_app_config(&data_dir).unwrap_or_default();
+        let lang = Lang::resolve(config.language, system_locale().as_deref());
         apply_theme_preference(config.theme, window, cx);
+
+        let legacy_dir = legacy_data_dir().filter(|dir| dir != &data_dir);
+        let legacy_batch_count = legacy_dir.as_deref().map(count_batch_files).unwrap_or(0);
 
         let persisted_batches = BatchStore::open(&data_dir)
             .and_then(|s| s.load_all())
@@ -163,50 +245,42 @@ impl CaliperApp {
         let sample_batches = sample_tuning_batches();
         let sample_telemetry_cache = sample_telemetry_streams();
 
-        let label_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("BIOS 1402 | EXPO 6000 | CO -15"));
-        let tags_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("bios:1402, ram:expo6000, pbo:co-15")
-        });
-        let notes_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Optional tuning notes (cooling, fan curve, Vcore...)")
-        });
-
-        let cooldown_default = config.cooldown_ms.to_string();
-        let storage_default = config.storage_dir.clone().unwrap_or_default();
-        let gpu_default = config.gpu_adapter_filter.clone().unwrap_or_default();
-        let argus_default = config.argus_history_dir.clone().unwrap_or_default();
-
-        let cooldown_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("500")
-                .default_value(cooldown_default)
-        });
-        let storage_dir_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Default: system temp dir")
-                .default_value(storage_default)
-        });
-        let gpu_filter_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("e.g. RTX 5070 or Radeon")
-                .default_value(gpu_default)
-        });
-        let argus_dir_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("%LOCALAPPDATA%\\dev.argus.taskmanager\\history")
-                .default_value(argus_default)
-        });
-        let batch_search_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Search label, notes, tag, ID, CPU, BIOS, RAM MT/s...")
-        });
-        let edit_label_input = cx.new(|cx| InputState::new(window, cx).placeholder("Batch label"));
-        let edit_tags_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("bios:1402, ram:expo6000"));
-        let edit_notes_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Optional tuning notes"));
+        let label_input = input(
+            window,
+            cx,
+            t(lang, "e.g. BIOS 1402 | EXPO 6000 | CO -15"),
+            None,
+        );
+        let tags_input = input(window, cx, t(lang, "e.g. bios:1402, ram:expo6000"), None);
+        let notes_input = input(window, cx, t(lang, "Cooling, fan curve, voltage…"), None);
+        let cooldown_input = input(window, cx, "500", Some(config.cooldown_ms.to_string()));
+        let storage_dir_input = input(
+            window,
+            cx,
+            t(lang, "Default: system temp directory"),
+            config.storage_dir.clone(),
+        );
+        let gpu_filter_input = input(
+            window,
+            cx,
+            t(lang, "e.g. RTX 5070 or Radeon"),
+            config.gpu_adapter_filter.clone(),
+        );
+        let argus_dir_input = input(
+            window,
+            cx,
+            &default_argus_history_dir().display().to_string(),
+            config.argus_history_dir.clone(),
+        );
+        let batch_search_input = input(
+            window,
+            cx,
+            t(lang, "Search name, notes, tags, CPU, BIOS…"),
+            None,
+        );
+        let edit_label_input = input(window, cx, t(lang, "Batch name"), None);
+        let edit_tags_input = input(window, cx, t(lang, "Tags, comma separated"), None);
+        let edit_notes_input = input(window, cx, t(lang, "Notes"), None);
         let batch_search_sub = cx.observe(&batch_search_input, |_, _, cx| cx.notify());
 
         let weak_for_appearance = cx.entity().downgrade();
@@ -236,7 +310,6 @@ impl CaliperApp {
             .map(|n| n.get() as u32)
             .unwrap_or(1);
         let hardware = HardwareFingerprint {
-            cpu_model: "Detecting host hardware...".into(),
             physical_cores: (logical / 2).max(1),
             logical_processors: logical,
             os_version: std::env::consts::OS.to_string(),
@@ -245,13 +318,19 @@ impl CaliperApp {
 
         let mut app = Self {
             active_tab: ActiveTab::Run,
+            lang,
             data_dir,
+            data_dir_source: resolution.source,
+            legacy_dir,
+            legacy_batch_count,
             run_quick_mode: config.quick_mode,
             run_enable_telemetry: config.enable_telemetry,
             config,
             hardware,
             hardware_ready: false,
             persisted_batches,
+            viewport_w: 1280.0,
+            viewport_h: 800.0,
             sample_batches,
             sample_telemetry_cache,
             telemetry_stream_cache: HashMap::new(),
@@ -273,8 +352,7 @@ impl CaliperApp {
             run_current_workload: None,
             live_telemetry: None,
             last_completed_batch: None,
-            last_run_error: None,
-            last_saved_notice: None,
+            run_notices: Vec::new(),
             active_run_task: None,
             cooldown_input,
             storage_dir_input,
@@ -485,13 +563,25 @@ impl CaliperApp {
     }
 
     pub fn reload_batches(&mut self, cx: &mut Context<Self>) {
-        if let Ok(loaded) = BatchStore::open(&self.data_dir).and_then(|s| s.load_all()) {
-            self.persisted_batches = loaded;
-            self.telemetry_stream_cache.clear();
-            self.prune_stale_batch_ui_state();
-            self.sync_compare_selection();
-            cx.notify();
+        match BatchStore::open(&self.data_dir).and_then(|s| s.load_all()) {
+            Ok(loaded) => {
+                self.persisted_batches = loaded;
+                self.telemetry_stream_cache.clear();
+                self.prune_stale_batch_ui_state();
+                self.sync_compare_selection();
+                self.batches_notice = Some(Notice::info(
+                    "Reloaded {0} batches.",
+                    vec![self.persisted_batches.len().to_string()],
+                ));
+            }
+            Err(err) => {
+                self.batches_notice = Some(Notice::error(
+                    "Could not read the batch store: {0}",
+                    vec![err.to_string()],
+                ));
+            }
         }
+        cx.notify();
     }
 
     /// Looks up a batch by ID across persisted batches first, then built-in sample batches.
@@ -618,22 +708,19 @@ impl CaliperApp {
                 self.editing_batch_id = None;
                 self.prune_stale_batch_ui_state();
                 self.sync_compare_selection();
-                self.batches_notice = Some((
-                    format!("Updated metadata for '{}'.", updated.label),
-                    NoticeTone::Success,
-                ));
+                self.batches_notice = Some(Notice::success("Saved “{0}”.", vec![updated.label]));
             }
             Ok(None) => {
                 self.editing_batch_id = None;
-                self.batches_notice = Some((
-                    format!("Batch '{batch_id}' no longer exists on disk."),
-                    NoticeTone::Warning,
+                self.batches_notice = Some(Notice::warning(
+                    "Batch {0} no longer exists on disk.",
+                    vec![batch_id],
                 ));
             }
             Err(err) => {
-                self.batches_notice = Some((
-                    format!("Failed to save batch metadata: {err}"),
-                    NoticeTone::Error,
+                self.batches_notice = Some(Notice::error(
+                    "Could not save changes: {0}",
+                    vec![err.to_string()],
                 ));
             }
         }
@@ -671,55 +758,71 @@ impl CaliperApp {
                 }
                 self.prune_stale_batch_ui_state();
                 self.sync_compare_selection();
-                self.batches_notice = Some((
-                    format!("Deleted '{deleted_label}' and cleaned up companion telemetry."),
-                    NoticeTone::Success,
-                ));
+                self.batches_notice = Some(Notice::success("Deleted “{0}”.", vec![deleted_label]));
             }
             Ok(false) => {
                 self.pending_delete_batch_id = None;
-                self.batches_notice = Some((
-                    format!("Batch '{batch_id}' was already removed."),
-                    NoticeTone::Warning,
+                self.batches_notice = Some(Notice::warning(
+                    "Batch {0} no longer exists on disk.",
+                    vec![batch_id],
                 ));
             }
             Err(err) => {
                 self.pending_delete_batch_id = None;
-                self.batches_notice = Some((
-                    format!("Failed to delete batch '{batch_id}': {err}"),
-                    NoticeTone::Error,
+                self.batches_notice = Some(Notice::error(
+                    "Could not delete the batch: {0}",
+                    vec![err.to_string()],
                 ));
             }
         }
         cx.notify();
     }
 
-    pub fn open_batches_data_dir(&mut self, cx: &mut Context<Self>) {
-        let batches_dir = self.data_dir.join("batches");
-        let _ = std::fs::create_dir_all(&batches_dir);
+    pub fn open_data_dir(&mut self, cx: &mut Context<Self>) {
+        let dir = self.data_dir.clone();
+        let _ = std::fs::create_dir_all(dir.join("batches"));
 
         #[cfg(target_os = "windows")]
-        let result = std::process::Command::new("explorer.exe")
-            .arg(&batches_dir)
-            .spawn();
+        let result = std::process::Command::new("explorer.exe").arg(&dir).spawn();
         #[cfg(not(target_os = "windows"))]
         let result: std::io::Result<std::process::Child> = Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "Opening data folder is only supported on Windows",
+            "explorer.exe unavailable",
         ));
 
-        match result {
-            Ok(_) => {
-                self.batches_notice = Some((
-                    format!("Opened {}", batches_dir.display()),
-                    NoticeTone::Info,
+        if let Err(err) = result {
+            self.batches_notice = Some(Notice::error(
+                "Could not open {0}: {1}",
+                vec![dir.display().to_string(), err.to_string()],
+            ));
+        }
+        cx.notify();
+    }
+
+    pub fn import_legacy_data(&mut self, cx: &mut Context<Self>) {
+        let Some(legacy) = self.legacy_dir.clone() else {
+            return;
+        };
+        match import_legacy_batches(&legacy, &self.data_dir) {
+            Ok(report) => {
+                if let Ok(loaded) = BatchStore::open(&self.data_dir).and_then(|s| s.load_all()) {
+                    self.persisted_batches = loaded;
+                    self.telemetry_stream_cache.clear();
+                    self.prune_stale_batch_ui_state();
+                    self.sync_compare_selection();
+                }
+                self.settings_notice = Some(Notice::success(
+                    "Imported {0} batches ({1} already present, {2} unreadable).",
+                    vec![
+                        report.copied.to_string(),
+                        report.skipped_existing.to_string(),
+                        report.skipped_invalid.to_string(),
+                    ],
                 ));
             }
             Err(err) => {
-                self.batches_notice = Some((
-                    format!("Could not open {}: {err}", batches_dir.display()),
-                    NoticeTone::Error,
-                ));
+                self.settings_notice =
+                    Some(Notice::error("Import failed: {0}", vec![err.to_string()]));
             }
         }
         cx.notify();
@@ -739,9 +842,9 @@ impl CaliperApp {
         let data_dir = self.data_dir.clone();
 
         self.argus_importing_batch_id = Some(batch_id.clone());
-        self.batches_notice = Some((
-            format!("Scanning Argus .hist logs in {}...", argus_dir.display()),
-            NoticeTone::Info,
+        self.batches_notice = Some(Notice::info(
+            "Scanning Argus history in {0}…",
+            vec![argus_dir.display().to_string()],
         ));
         cx.notify();
 
@@ -775,18 +878,18 @@ impl CaliperApp {
                 }
                 self.telemetry_stream_cache.remove(&batch_id);
                 self.sync_compare_selection();
-                self.batches_notice = Some((
-                    format!(
-                        "Linked Argus telemetry: {matched_samples} sample(s) across {matched_workloads}/{total_workloads} workloads from {file_count} .hist file(s)."
-                    ),
-                    NoticeTone::Success,
+                self.batches_notice = Some(Notice::success(
+                    "Linked {0} Argus samples to {1}/{2} tests from {3} files.",
+                    vec![
+                        matched_samples.to_string(),
+                        matched_workloads.to_string(),
+                        total_workloads.to_string(),
+                        file_count.to_string(),
+                    ],
                 ));
             }
-            ArgusImportOutcome::NoMatch { message } => {
-                self.batches_notice = Some((message, NoticeTone::Warning));
-            }
-            ArgusImportOutcome::Failed { message } => {
-                self.batches_notice = Some((message, NoticeTone::Error));
+            ArgusImportOutcome::Unmatched(notice) => {
+                self.batches_notice = Some(notice);
             }
         }
     }
@@ -818,20 +921,25 @@ impl CaliperApp {
     }
 
     /// Automated smoke walkthrough (`--smoke-compare`): cycles all 4 pages, all 4 Compare chart
-    /// modes, and the Hardware Diff drawer (both diff & zero-diff) across Dark and Light themes
-    /// on the real GPU renderer, then exits cleanly.
+    /// modes (incl. baseline switching), and the Hardware Diff drawer (diff & zero-diff) across
+    /// both languages and both themes on the real GPU renderer, then exits cleanly.
+    /// Language/theme changes here are in-memory only and never written to `config.json`.
     pub fn start_smoke_compare_walkthrough(&mut self, cx: &mut Context<Self>) {
         let steps = build_smoke_walkthrough_steps();
         let task = cx.spawn(async move |this, cx| {
             for step in steps {
                 let _ = this.update(cx, |app, cx| {
                     app.active_tab = step.tab;
+                    app.lang = step.lang;
                     if !app.compare_pool().1 {
                         app.force_sample_preview = true;
                         app.sync_compare_selection();
                     }
+                    if let Some(base) = step.baseline {
+                        app.baseline_batch_id = Some(base.to_string());
+                    }
                     app.compare_chart_mode = step.mode;
-                    app.selected_line_source = step.line_src;
+                    app.selected_line_source = step.line_src.clone();
                     app.scatter_x_axis = step.x_axis;
                     app.diff_only_changed = step.diff_only_changed;
                     match step.diff_pair {
@@ -852,7 +960,7 @@ impl CaliperApp {
                     cx.notify();
                 });
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(100))
+                    .timer(std::time::Duration::from_millis(90))
                     .await;
             }
             cx.update(|cx| cx.quit());
@@ -868,7 +976,7 @@ impl CaliperApp {
     ) {
         self.config.theme = pref;
         apply_theme_preference(pref, window, cx);
-        self.persist_config("Theme preference saved.");
+        self.persist_config();
         cx.notify();
     }
 
@@ -881,9 +989,49 @@ impl CaliperApp {
         self.set_theme_preference(next, window, cx);
     }
 
+    pub fn set_language_preference(
+        &mut self,
+        pref: LanguagePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.language = pref;
+        self.lang = Lang::resolve(pref, system_locale().as_deref());
+        self.apply_input_placeholders(window, cx);
+        self.persist_config();
+        cx.notify();
+    }
+
+    fn apply_input_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang;
+        let pairs: [(&Entity<InputState>, &'static str); 9] = [
+            (
+                &self.label_input,
+                t(lang, "e.g. BIOS 1402 | EXPO 6000 | CO -15"),
+            ),
+            (&self.tags_input, t(lang, "e.g. bios:1402, ram:expo6000")),
+            (&self.notes_input, t(lang, "Cooling, fan curve, voltage…")),
+            (
+                &self.storage_dir_input,
+                t(lang, "Default: system temp directory"),
+            ),
+            (&self.gpu_filter_input, t(lang, "e.g. RTX 5070 or Radeon")),
+            (
+                &self.batch_search_input,
+                t(lang, "Search name, notes, tags, CPU, BIOS…"),
+            ),
+            (&self.edit_label_input, t(lang, "Batch name")),
+            (&self.edit_tags_input, t(lang, "Tags, comma separated")),
+            (&self.edit_notes_input, t(lang, "Notes")),
+        ];
+        for (entity, text) in pairs {
+            entity.update(cx, |state, cx| state.set_placeholder(text, window, cx));
+        }
+    }
+
     pub fn set_default_iterations(&mut self, iterations: usize, cx: &mut Context<Self>) {
         self.config.default_iterations = iterations.clamp(1, 20);
-        self.persist_config("Default iterations updated.");
+        self.persist_config();
         cx.notify();
     }
 
@@ -892,7 +1040,7 @@ impl CaliperApp {
         if !self.is_running {
             self.run_quick_mode = quick;
         }
-        self.persist_config("Default Quick Mode updated.");
+        self.persist_config();
         cx.notify();
     }
 
@@ -901,7 +1049,7 @@ impl CaliperApp {
         if !self.is_running {
             self.run_enable_telemetry = enabled;
         }
-        self.persist_config("Default Live Telemetry updated.");
+        self.persist_config();
         cx.notify();
     }
 
@@ -916,12 +1064,18 @@ impl CaliperApp {
         self.config.gpu_adapter_filter = normalize_optional_setting(&gpu_raw);
         self.config.argus_history_dir = normalize_optional_setting(&argus_raw);
 
-        self.persist_config("All settings saved to config.json.");
+        if self.persist_config() {
+            self.settings_notice = Some(Notice::success("Settings saved.", vec![]));
+        }
         cx.notify();
     }
 
     pub fn reset_default_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.config = AppConfig::default();
+        let language = self.config.language;
+        self.config = AppConfig {
+            language,
+            ..AppConfig::default()
+        };
         if !self.is_running {
             self.run_quick_mode = self.config.quick_mode;
             self.run_enable_telemetry = self.config.enable_telemetry;
@@ -936,14 +1090,23 @@ impl CaliperApp {
         self.argus_dir_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         apply_theme_preference(self.config.theme, window, cx);
-        self.persist_config("Restored default settings.");
+        if self.persist_config() {
+            self.settings_notice = Some(Notice::success("Defaults restored.", vec![]));
+        }
         cx.notify();
     }
 
-    fn persist_config(&mut self, success_msg: &str) {
+    /// Persists `config.json`; returns `false` (and sets an error notice) on failure.
+    fn persist_config(&mut self) -> bool {
         match save_app_config(&self.data_dir, &self.config) {
-            Ok(_) => self.settings_notice = Some(success_msg.to_string()),
-            Err(err) => self.settings_notice = Some(format!("Failed to save config.json: {err}")),
+            Ok(_) => true,
+            Err(err) => {
+                self.settings_notice = Some(Notice::error(
+                    "Could not save config.json: {0}",
+                    vec![err.to_string()],
+                ));
+                false
+            }
         }
     }
 
@@ -958,7 +1121,13 @@ impl CaliperApp {
         let raw_tags = self.tags_input.read(cx).value().to_string();
         let notes = self.notes_input.read(cx).value().trim().to_string();
 
-        let label = resolve_batch_label(&raw_label, &scenario.name, self.run_quick_mode);
+        let title = scenario_title(self.lang, scenario.id);
+        let fallback_label = if self.run_quick_mode {
+            tf(self.lang, "{0} · Quick", &[&title])
+        } else {
+            title.to_string()
+        };
+        let label = resolve_batch_label(&raw_label, &fallback_label, false);
         let tags = parse_tags(&raw_tags);
         let run_config = RunConfig {
             iterations: if self.run_quick_mode {
@@ -984,8 +1153,7 @@ impl CaliperApp {
         self.run_total = scenario.workloads.len();
         self.run_current_workload = None;
         self.live_telemetry = None;
-        self.last_run_error = None;
-        self.last_saved_notice = None;
+        self.run_notices.clear();
         cx.notify();
 
         let request = RunRequest {
@@ -1048,10 +1216,10 @@ impl CaliperApp {
             RunEvent::Completed(output) => {
                 self.finish_run_with_output(*output);
             }
-            RunEvent::Failed(err) => {
+            RunEvent::Failed(notice) => {
                 self.is_running = false;
                 self.active_run_task = None;
-                self.last_run_error = Some(err);
+                self.run_notices.push(notice);
             }
         }
     }
@@ -1074,31 +1242,20 @@ impl CaliperApp {
 
         match BatchStore::open(&self.data_dir) {
             Ok(store) => {
-                let mut notice_parts = Vec::new();
-                match store.save(&output.batch) {
-                    Ok(path) => {
-                        notice_parts.push(format!("Saved batch to {}", path.display()));
-                    }
-                    Err(err) => {
-                        self.last_run_error = Some(format!("Failed to save batch JSON: {err}"));
-                    }
+                if let Err(err) = store.save(&output.batch) {
+                    self.run_notices.push(Notice::error(
+                        "Could not save the batch: {0}",
+                        vec![err.to_string()],
+                    ));
                 }
-                if !output.telemetry_samples.is_empty() {
-                    match store.save_telemetry_stream(&output.batch.id, &output.telemetry_samples) {
-                        Ok(_) => {
-                            notice_parts.push(format!(
-                                "{} telemetry samples persisted",
-                                output.telemetry_samples.len()
-                            ));
-                        }
-                        Err(err) => {
-                            self.last_run_error =
-                                Some(format!("Failed to save telemetry stream: {err}"));
-                        }
-                    }
-                }
-                if !notice_parts.is_empty() {
-                    self.last_saved_notice = Some(notice_parts.join(" · "));
+                if !output.telemetry_samples.is_empty()
+                    && let Err(err) =
+                        store.save_telemetry_stream(&output.batch.id, &output.telemetry_samples)
+                {
+                    self.run_notices.push(Notice::error(
+                        "Could not save the telemetry stream: {0}",
+                        vec![err.to_string()],
+                    ));
                 }
                 if let Ok(all) = store.load_all() {
                     self.persisted_batches = all;
@@ -1110,146 +1267,229 @@ impl CaliperApp {
                 }
             }
             Err(err) => {
-                self.last_run_error = Some(format!("Failed to open batch store: {err}"));
+                self.run_notices.push(Notice::error(
+                    "Could not open the batch store: {0}",
+                    vec![err.to_string()],
+                ));
             }
         }
 
         self.last_completed_batch = Some(output.batch);
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang;
         let theme = cx.theme();
         let is_dark = theme.is_dark();
-        let theme_btn_label = if is_dark {
-            "Switch to Light"
-        } else {
-            "Switch to Dark"
-        };
+        let (bar_bg, bar_border, fg, muted, primary, primary_fg) = (
+            theme.sidebar,
+            theme.sidebar_border,
+            theme.foreground,
+            theme.muted_foreground,
+            theme.primary,
+            theme.primary_foreground,
+        );
+
+        let brand = div()
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(18.0))
+                    .rounded(px(5.0))
+                    .bg(primary)
+                    .h_flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .font_bold()
+                    .text_color(primary_fg)
+                    .child("C"),
+            )
+            .child(
+                Label::new("Caliper")
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(fg),
+            )
+            .child(div().text_sm().text_color(muted.opacity(0.6)).child("/"))
+            .child(
+                Label::new(self.active_tab.title(lang))
+                    .text_sm()
+                    .text_color(muted),
+            );
+
+        let theme_btn = Button::new("titlebar-theme-toggle")
+            .ghost()
+            .small()
+            .icon(if is_dark {
+                IconName::Sun
+            } else {
+                IconName::Moon
+            })
+            .tooltip(if is_dark {
+                t(lang, "Switch to light theme")
+            } else {
+                t(lang, "Switch to dark theme")
+            })
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_dark_light(window, cx)));
+
+        TitleBar::new()
+            .h(px(TITLE_BAR_HEIGHT))
+            .bg(bar_bg)
+            .border_color(bar_border)
+            .child(brand)
+            .child(div().h_flex().items_center().pr_1().child(theme_btn))
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang;
+        let theme = cx.theme();
+        let (bg, border, fg, accent, accent_fg, muted, primary) = (
+            theme.sidebar,
+            theme.sidebar_border,
+            theme.sidebar_foreground,
+            theme.sidebar_accent,
+            theme.sidebar_accent_foreground,
+            theme.muted_foreground,
+            theme.primary,
+        );
 
         let nav_items = [
-            ("nav-run", "Run", ActiveTab::Run),
-            ("nav-compare", "Compare", ActiveTab::Compare),
-            ("nav-batches", "Batches", ActiveTab::Batches),
-            ("nav-settings", "Settings", ActiveTab::Settings),
+            ("nav-run", IconName::Play, ActiveTab::Run),
+            ("nav-compare", IconName::ChartPie, ActiveTab::Compare),
+            ("nav-batches", IconName::Inbox, ActiveTab::Batches),
+            ("nav-settings", IconName::Settings, ActiveTab::Settings),
         ];
 
-        let mut nav_list = div().v_flex().gap_1();
-        for (id, title, tab) in nav_items {
+        let mut nav = div().v_flex().gap_0p5();
+        for (id, icon, tab) in nav_items {
             let active = self.active_tab == tab;
-            let mut btn = Button::new(id).w_full().label(title);
-            if active {
-                btn = btn.primary();
+            let mut item = div()
+                .id(id)
+                .h_flex()
+                .items_center()
+                .gap_2p5()
+                .h(px(34.0))
+                .px_3()
+                .rounded_md()
+                .cursor_pointer()
+                .text_sm()
+                .child(Icon::new(icon).small())
+                .child(tab.title(lang));
+            item = if active {
+                item.bg(accent).text_color(accent_fg).font_medium().child(
+                    div()
+                        .ml_auto()
+                        .flex_none()
+                        .w(px(3.0))
+                        .h(px(14.0))
+                        .rounded_full()
+                        .bg(primary),
+                )
             } else {
-                btn = btn.ghost();
-            }
-            nav_list = nav_list.child(btn.on_click(cx.listener(move |this, _, _, cx| {
+                item.text_color(fg.opacity(0.72))
+                    .hover(move |s| s.bg(accent.opacity(0.55)).text_color(fg))
+            };
+            nav = nav.child(item.on_click(cx.listener(move |this, _, _, cx| {
                 this.active_tab = tab;
                 cx.notify();
             })));
         }
 
+        let cpu_line = if self.hardware_ready && !self.hardware.cpu_model.trim().is_empty() {
+            crate::ui::ellipsize(self.hardware.cpu_model.trim(), 26)
+        } else {
+            t(lang, "Detecting hardware…").to_string()
+        };
+
         div()
             .v_flex()
-            .w(px(232.0))
+            .flex_none()
+            .w(px(caliper_view_logic::SIDEBAR_WIDTH))
             .h_full()
-            .p_4()
+            .px_3()
+            .py_4()
             .justify_between()
-            .bg(theme.sidebar)
+            .bg(bg)
             .border_r_1()
-            .border_color(theme.sidebar_border)
+            .border_color(border)
+            .child(nav)
             .child(
                 div()
                     .v_flex()
-                    .gap_4()
+                    .gap_1()
+                    .px_2()
                     .child(
                         div()
-                            .v_flex()
-                            .gap_1()
-                            .child(
-                                Label::new("CALIPER")
-                                    .text_lg()
-                                    .font_semibold()
-                                    .text_color(theme.sidebar_foreground),
-                            )
-                            .child(
-                                Label::new("Hardware Benchmark & Tuning")
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground),
-                            ),
+                            .text_xs()
+                            .text_color(fg.opacity(0.85))
+                            .overflow_hidden()
+                            .child(cpu_line),
                     )
-                    .child(nav_list),
-            )
-            .child(
-                div()
-                    .v_flex()
-                    .gap_3()
-                    .child(Separator::horizontal())
-                    .child(
-                        div()
-                            .v_flex()
-                            .gap_1()
-                            .child(
-                                Label::new(format!(
-                                    "{}C / {}T · {} batches",
-                                    self.hardware.physical_cores,
-                                    self.hardware.logical_processors,
-                                    self.persisted_batches.len()
-                                ))
-                                .text_xs()
-                                .text_color(theme.muted_foreground),
-                            )
-                            .child(
-                                Label::new(format!("Theme: {}", self.config.theme.display_name()))
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground),
-                            ),
-                    )
-                    .child(
-                        Button::new("sidebar-theme-toggle")
-                            .outline()
-                            .small()
-                            .w_full()
-                            .label(theme_btn_label)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_dark_light(window, cx);
-                            })),
-                    ),
+                    .child(div().text_xs().text_color(muted).child(tf(
+                        lang,
+                        "{0} cores / {1} threads · {2} batches",
+                        &[
+                            &self.hardware.physical_cores,
+                            &self.hardware.logical_processors,
+                            &self.persisted_batches.len(),
+                        ],
+                    ))),
             )
     }
 }
 
 impl Render for CaliperApp {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        self.viewport_w = viewport.width.as_f32();
+        self.viewport_h = viewport.height.as_f32();
+
         let content = match self.active_tab {
             ActiveTab::Run => pages::run::render(self, cx).into_any_element(),
             ActiveTab::Compare => pages::compare::render(self, cx).into_any_element(),
             ActiveTab::Batches => pages::batches::render(self, cx).into_any_element(),
             ActiveTab::Settings => pages::settings::render(self, cx).into_any_element(),
         };
+        let title_bar = self.render_title_bar(cx).into_any_element();
+        let sidebar = self.render_sidebar(cx).into_any_element();
+        let drawer = if self.diff_drawer_open {
+            components::hardware_diff_drawer::render(self, cx)
+        } else {
+            None
+        };
 
         let theme = cx.theme();
-        let mut root = div()
+        let mut body = div()
             .h_flex()
-            .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(self.render_sidebar(cx))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(sidebar)
             .child(
                 div()
                     .id("main-scroll-pane")
                     .flex_1()
+                    .min_w_0()
                     .h_full()
+                    .overflow_x_hidden()
                     .overflow_y_scrollbar()
                     .child(content),
             );
-
-        if self.diff_drawer_open
-            && let Some(drawer) = components::hardware_diff_drawer::render(self, cx)
-        {
-            root = root.child(drawer);
+        if let Some(drawer) = drawer {
+            body = body.child(drawer);
         }
 
-        root
+        div()
+            .v_flex()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(title_bar)
+            .child(body)
     }
 }
 
@@ -1258,32 +1498,24 @@ fn run_argus_import_job(
     argus_path: PathBuf,
     batch_id: String,
 ) -> ArgusImportOutcome {
+    let failed = |key: &'static str, args: Vec<String>| {
+        ArgusImportOutcome::Unmatched(Notice::error(key, args))
+    };
     let store = match BatchStore::open(&data_dir) {
         Ok(s) => s,
-        Err(err) => {
-            return ArgusImportOutcome::Failed {
-                message: format!("Failed to open batch store: {err}"),
-            };
-        }
+        Err(err) => return failed("Could not open the batch store: {0}", vec![err.to_string()]),
     };
     let mut batch = match store.load_by_id(&batch_id) {
         Ok(Some(b)) => b,
-        Ok(None) => {
-            return ArgusImportOutcome::Failed {
-                message: format!("Batch '{batch_id}' not found on disk."),
-            };
-        }
-        Err(err) => {
-            return ArgusImportOutcome::Failed {
-                message: format!("Failed to load batch '{batch_id}': {err}"),
-            };
-        }
+        Ok(None) => return failed("Batch {0} no longer exists on disk.", vec![batch_id]),
+        Err(err) => return failed("Could not read the batch store: {0}", vec![err.to_string()]),
     };
 
     let Some((start_utc, end_utc)) = batch_time_window_utc(&batch) else {
-        return ArgusImportOutcome::Failed {
-            message: format!("Batch '{}' has no valid UTC timestamp window.", batch.id),
-        };
+        return failed(
+            "Batch {0} has no valid time window.",
+            vec![batch.id.clone()],
+        );
     };
 
     let files = if argus_path.is_dir() {
@@ -1291,23 +1523,17 @@ fn run_argus_import_job(
     } else if argus_path.is_file() {
         vec![argus_path.clone()]
     } else {
-        return ArgusImportOutcome::NoMatch {
-            message: format!(
-                "Argus history path not found: {} (configure it in Settings).",
-                argus_path.display()
-            ),
-        };
+        return ArgusImportOutcome::Unmatched(Notice::warning(
+            "Argus history not found at {0}. Set the path in Settings.",
+            vec![argus_path.display().to_string()],
+        ));
     };
 
     if files.is_empty() {
-        return ArgusImportOutcome::NoMatch {
-            message: format!(
-                "No Argus .hist files matched UTC window {}..{} in {}.",
-                start_utc.date(),
-                end_utc.date(),
-                argus_path.display()
-            ),
-        };
+        return ArgusImportOutcome::Unmatched(Notice::warning(
+            "No Argus history overlaps this batch ({0} – {1}).",
+            vec![start_utc.date().to_string(), end_utc.date().to_string()],
+        ));
     }
 
     let mut imported = Vec::new();
@@ -1315,9 +1541,10 @@ fn run_argus_import_job(
         match parse_argus_hist_file(file) {
             Ok(mut samples) => imported.append(&mut samples),
             Err(err) => {
-                return ArgusImportOutcome::Failed {
-                    message: format!("Failed to parse {}: {err}", file.display()),
-                };
+                return failed(
+                    "Could not parse {0}: {1}",
+                    vec![file.display().to_string(), err.to_string()],
+                );
             }
         }
     }
@@ -1329,27 +1556,25 @@ fn run_argus_import_job(
         CorrelateOptions::default(),
     );
     if report.matched_workloads == 0 {
-        return ArgusImportOutcome::NoMatch {
-            message: format!(
-                "Parsed {} Argus sample(s) from {} file(s), but none overlapped '{}' time windows.",
-                report.imported_total_samples,
-                files.len(),
-                batch.label
-            ),
-        };
+        return ArgusImportOutcome::Unmatched(Notice::warning(
+            "Parsed {0} Argus samples from {1} files, but none overlap the test windows.",
+            vec![
+                report.imported_total_samples.to_string(),
+                files.len().to_string(),
+            ],
+        ));
     }
 
     let existing_stream = store.load_telemetry_stream(&batch.id).unwrap_or_default();
     let merged_stream = merge_telemetry_streams(&existing_stream, &matched_samples, false);
     if let Err(err) = store.save_telemetry_stream(&batch.id, &merged_stream) {
-        return ArgusImportOutcome::Failed {
-            message: format!("Failed to save merged telemetry stream: {err}"),
-        };
+        return failed(
+            "Could not save the telemetry stream: {0}",
+            vec![err.to_string()],
+        );
     }
     if let Err(err) = store.save(&batch) {
-        return ArgusImportOutcome::Failed {
-            message: format!("Failed to save correlated batch: {err}"),
-        };
+        return failed("Could not save the batch: {0}", vec![err.to_string()]);
     }
 
     ArgusImportOutcome::Matched {
@@ -1362,195 +1587,70 @@ fn run_argus_import_job(
 }
 
 fn build_smoke_walkthrough_steps() -> Vec<SmokeStep> {
-    let mk = |tab, theme, mode, line_src, x_axis, diff_pair, diff_only_changed| SmokeStep {
-        tab,
-        theme,
-        mode,
-        line_src,
-        x_axis,
-        diff_pair,
-        diff_only_changed,
-    };
-
-    vec![
-        mk(
-            ActiveTab::Run,
-            ThemePreference::Dark,
-            CompareChartMode::GroupedBar,
-            None,
-            ScatterXAxis::AvgPowerW,
-            None,
-            false,
-        ),
-        mk(
-            ActiveTab::Compare,
-            ThemePreference::Dark,
-            CompareChartMode::GroupedBar,
-            None,
-            ScatterXAxis::AvgPowerW,
-            None,
-            false,
-        ),
-        mk(
-            ActiveTab::Compare,
-            ThemePreference::Dark,
-            CompareChartMode::MultiLine,
-            Some(LineChartSource::Workload("cpu.thread_scaling.v1".into())),
-            ScatterXAxis::AvgPowerW,
-            None,
-            false,
-        ),
-        mk(
-            ActiveTab::Compare,
-            ThemePreference::Dark,
-            CompareChartMode::MultiLine,
-            Some(LineChartSource::Workload(
-                "mem.cache_latency_ladder.v1".into(),
-            )),
-            ScatterXAxis::AvgPowerW,
-            None,
-            false,
-        ),
-        mk(
-            ActiveTab::Compare,
-            ThemePreference::Dark,
-            CompareChartMode::MultiLine,
-            Some(LineChartSource::Telemetry(
-                TelemetryTimelineMetric::CpuTempC,
-            )),
-            ScatterXAxis::AvgPowerW,
-            None,
-            false,
-        ),
-        mk(
-            ActiveTab::Compare,
-            ThemePreference::Dark,
-            CompareChartMode::Radar,
-            None,
-            ScatterXAxis::AvgPowerW,
-            None,
-            false,
-        ),
-        mk(
-            ActiveTab::Compare,
-            ThemePreference::Dark,
-            CompareChartMode::Scatter,
-            None,
-            ScatterXAxis::AvgPowerW,
-            None,
-            false,
-        ),
-        mk(
-            ActiveTab::Compare,
-            ThemePreference::Dark,
-            CompareChartMode::Scatter,
-            None,
-            ScatterXAxis::PeakTempC,
-            Some(("sample-01", "sample-03")),
-            false,
-        ),
-        mk(
-            ActiveTab::Batches,
-            ThemePreference::Dark,
-            CompareChartMode::GroupedBar,
-            None,
-            ScatterXAxis::AvgPowerW,
-            Some(("sample-01", "sample-03")),
-            true,
-        ),
-        mk(
-            ActiveTab::Batches,
-            ThemePreference::Dark,
-            CompareChartMode::GroupedBar,
-            None,
-            ScatterXAxis::AvgPowerW,
-            Some(("sample-02", "sample-03")),
-            false,
-        ),
-        mk(
-            ActiveTab::Settings,
-            ThemePreference::Dark,
-            CompareChartMode::GroupedBar,
-            None,
-            ScatterXAxis::AvgPowerW,
-            None,
-            false,
-        ),
-        mk(
-            ActiveTab::Run,
-            ThemePreference::Light,
-            CompareChartMode::GroupedBar,
-            None,
-            ScatterXAxis::AvgPowerW,
-            None,
-            false,
-        ),
-        mk(
-            ActiveTab::Compare,
-            ThemePreference::Light,
-            CompareChartMode::GroupedBar,
-            None,
-            ScatterXAxis::AvgPowerW,
-            Some(("sample-01", "sample-03")),
-            false,
-        ),
-        mk(
-            ActiveTab::Compare,
-            ThemePreference::Light,
-            CompareChartMode::MultiLine,
-            Some(LineChartSource::Telemetry(
-                TelemetryTimelineMetric::CpuPowerW,
-            )),
-            ScatterXAxis::AvgPowerW,
-            None,
-            false,
-        ),
-        mk(
-            ActiveTab::Compare,
-            ThemePreference::Light,
-            CompareChartMode::Radar,
-            None,
-            ScatterXAxis::AvgPowerW,
-            None,
-            false,
-        ),
-        mk(
-            ActiveTab::Compare,
-            ThemePreference::Light,
-            CompareChartMode::Scatter,
-            None,
-            ScatterXAxis::AvgPowerW,
-            None,
-            false,
-        ),
-        mk(
-            ActiveTab::Compare,
-            ThemePreference::Light,
-            CompareChartMode::Scatter,
-            None,
-            ScatterXAxis::PeakTempC,
-            None,
-            false,
-        ),
-        mk(
-            ActiveTab::Batches,
-            ThemePreference::Light,
-            CompareChartMode::GroupedBar,
-            None,
-            ScatterXAxis::AvgPowerW,
-            Some(("sample-01", "sample-03")),
-            false,
-        ),
-        mk(
-            ActiveTab::Settings,
-            ThemePreference::Light,
-            CompareChartMode::GroupedBar,
-            None,
-            ScatterXAxis::AvgPowerW,
-            None,
-            false,
-        ),
-    ]
+    let mut steps = Vec::new();
+    for lang in [Lang::Zh, Lang::En] {
+        for theme in [ThemePreference::Dark, ThemePreference::Light] {
+            let base = SmokeStep {
+                tab: ActiveTab::Run,
+                lang,
+                theme,
+                mode: CompareChartMode::GroupedBar,
+                line_src: None,
+                x_axis: ScatterXAxis::AvgPowerW,
+                diff_pair: None,
+                diff_only_changed: false,
+                baseline: Some("sample-01"),
+            };
+            let compare = |mode: CompareChartMode| SmokeStep {
+                tab: ActiveTab::Compare,
+                mode,
+                ..base.clone()
+            };
+            steps.push(base.clone());
+            steps.push(compare(CompareChartMode::GroupedBar));
+            steps.push(SmokeStep {
+                baseline: Some("sample-03"),
+                ..compare(CompareChartMode::GroupedBar)
+            });
+            for src in [
+                LineChartSource::Workload("cpu.thread_scaling.v1".into()),
+                LineChartSource::Workload("mem.cache_latency_ladder.v1".into()),
+                LineChartSource::Telemetry(TelemetryTimelineMetric::CpuTempC),
+            ] {
+                steps.push(SmokeStep {
+                    line_src: Some(src),
+                    ..compare(CompareChartMode::MultiLine)
+                });
+            }
+            steps.push(compare(CompareChartMode::Radar));
+            steps.push(SmokeStep {
+                diff_pair: Some(("sample-01", "sample-03")),
+                ..compare(CompareChartMode::Radar)
+            });
+            steps.push(compare(CompareChartMode::Scatter));
+            steps.push(SmokeStep {
+                x_axis: ScatterXAxis::PeakTempC,
+                diff_pair: Some(("sample-01", "sample-03")),
+                ..compare(CompareChartMode::Scatter)
+            });
+            steps.push(SmokeStep {
+                tab: ActiveTab::Batches,
+                diff_pair: Some(("sample-01", "sample-03")),
+                diff_only_changed: true,
+                ..base.clone()
+            });
+            steps.push(SmokeStep {
+                tab: ActiveTab::Batches,
+                diff_pair: Some(("sample-02", "sample-03")),
+                ..base.clone()
+            });
+            steps.push(SmokeStep {
+                tab: ActiveTab::Settings,
+                ..base.clone()
+            });
+        }
+    }
+    steps
 }
 
 pub fn apply_theme_preference(pref: ThemePreference, window: &mut Window, cx: &mut App) {
@@ -1560,4 +1660,65 @@ pub fn apply_theme_preference(pref: ThemePreference, window: &mut Window, cx: &m
         ThemePreference::Light => ThemeMode::Light,
     };
     Theme::change(mode, Some(window), cx);
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit imports: a glob of `super::*` would pull GPUI's `test` macro over `#[test]`.
+    use super::{
+        ActiveTab, CompareChartMode, Lang, Notice, SmokeStep, ThemePreference,
+        build_smoke_walkthrough_steps,
+    };
+
+    #[test]
+    fn smoke_walkthrough_covers_both_languages_themes_pages_and_charts() {
+        let steps = build_smoke_walkthrough_steps();
+        for lang in [Lang::Zh, Lang::En] {
+            for theme in [ThemePreference::Dark, ThemePreference::Light] {
+                let subset: Vec<&SmokeStep> = steps
+                    .iter()
+                    .filter(|s| s.lang == lang && s.theme == theme)
+                    .collect();
+                for tab in [
+                    ActiveTab::Run,
+                    ActiveTab::Compare,
+                    ActiveTab::Batches,
+                    ActiveTab::Settings,
+                ] {
+                    assert!(subset.iter().any(|s| s.tab == tab), "{tab:?} missing");
+                }
+                for mode in [
+                    CompareChartMode::GroupedBar,
+                    CompareChartMode::MultiLine,
+                    CompareChartMode::Radar,
+                    CompareChartMode::Scatter,
+                ] {
+                    assert!(
+                        subset
+                            .iter()
+                            .any(|s| s.tab == ActiveTab::Compare && s.mode == mode)
+                    );
+                }
+                assert!(
+                    subset
+                        .iter()
+                        .any(|s| s.mode == CompareChartMode::Radar && s.diff_pair.is_some()),
+                    "radar must be exercised with the drawer open"
+                );
+                let bases: std::collections::HashSet<_> = subset
+                    .iter()
+                    .filter(|s| s.tab == ActiveTab::Compare)
+                    .filter_map(|s| s.baseline)
+                    .collect();
+                assert!(bases.len() >= 2, "baseline switching must be exercised");
+            }
+        }
+    }
+
+    #[test]
+    fn notices_render_in_the_active_language() {
+        let n = Notice::success("Deleted “{0}”.", vec!["Stock".into()]);
+        assert_eq!(n.render(Lang::En), "Deleted “Stock”.");
+        assert_eq!(n.render(Lang::Zh), "已删除“Stock”。");
+    }
 }

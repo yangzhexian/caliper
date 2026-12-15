@@ -1,23 +1,34 @@
-use crate::charts::{hex_hsla, render_batch_legend, short_batch_label};
-use crate::pages::surface_card;
-use caliper_view_logic::{RadarAxis, RadarChartModel, summarize_radar_leaders};
+use crate::charts::render_batch_legend;
+use crate::ui::{Lang, caption, card, hex_hsla, swatch, t};
+use caliper_view_logic::layout::CARD_PADDING_X;
+use caliper_view_logic::{
+    RadarAxis, RadarChartModel, compute_radar_layout, page_content_width, summarize_radar_leaders,
+};
 use gpui_kit::component::chart::RadarChart;
-use gpui_kit::component::label::Label;
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::*;
 use gpui_kit::*;
 
-/// Renders the Six-Dimension Hardware Capability Normalized Radar Chart card using `gpui-kit`'s
-/// native multi-series `RadarChart` along with a companion dimension-leader breakdown.
-pub fn render_capability_radar_card(radar: RadarChartModel, cx: &App) -> impl IntoElement {
+/// Renders the six-dimension capability radar sized by the pure `compute_radar_layout`, which
+/// guarantees the ring and its axis labels fit inside the visible card for the current window
+/// width (with or without the Hardware Diff drawer) and, where possible, the viewport height.
+pub fn render_capability_radar_card(
+    lang: Lang,
+    radar: RadarChartModel,
+    viewport_w: f32,
+    viewport_h: f32,
+    drawer_open: bool,
+    cx: &App,
+) -> impl IntoElement {
     let theme = cx.theme();
+    let leaders = summarize_radar_leaders(&radar);
+
     let legend_items: Vec<(String, u32)> = radar
         .batch_labels
         .iter()
         .cloned()
         .zip(radar.batch_colors.iter().copied())
         .collect();
-    let leaders = summarize_radar_leaders(&radar);
+    let legend = render_batch_legend(&legend_items, cx);
 
     let header = div()
         .h_flex()
@@ -26,148 +37,131 @@ pub fn render_capability_radar_card(radar: RadarChartModel, cx: &App) -> impl In
         .gap_3()
         .child(
             div()
-                .h_flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    Label::new("Hardware Capability Radar (Normalized 0–100)")
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(theme.foreground),
-                )
-                .child(
-                    Tag::info()
-                        .small()
-                        .outline()
-                        .child(format!("{} / 6 dimensions", radar.axes.len())),
-                ),
+                .text_sm()
+                .font_medium()
+                .text_color(theme.foreground)
+                .child(t(lang, "Capability radar")),
         )
-        .child(
-            Label::new("100 = highest scoring selected batch on each capability axis")
-                .text_xs()
-                .text_color(theme.muted_foreground),
-        );
+        .child(caption(t(lang, "100 = best selected batch per axis"), cx));
 
     if radar.axes.len() < 3 {
-        return surface_card(cx)
-            .child(header)
-            .child(render_batch_legend(&legend_items, cx))
-            .child(
-                div()
-                    .p_4()
-                    .rounded_md()
-                    .bg(theme.background)
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(
-                        Label::new(
-                            "At least 3 hardware capability dimensions with shared workloads are required to draw a radar polygon. Run a broader scenario (or switch to Sample Preview) to view all 6 dimensions.",
-                        )
-                        .text_xs()
-                        .text_color(theme.muted_foreground),
-                    ),
-            )
-            .child(render_leaders_panel(&leaders, cx));
+        return card(cx).child(header).child(legend).child(caption(
+            t(
+                lang,
+                "At least 3 capability dimensions are needed. Run a broader scenario.",
+            ),
+            cx,
+        ));
     }
 
-    let mut chart = RadarChart::new(radar.axes)
+    let inner_w = page_content_width(viewport_w, drawer_open) - CARD_PADDING_X * 2.0;
+    let layout = compute_radar_layout(inner_w, viewport_h);
+
+    let axes: Vec<RadarAxis> = radar
+        .axes
+        .iter()
+        .map(|a| RadarAxis {
+            axis_label: caliper_view_logic::tr(lang, &a.axis_label).to_string(),
+            batch_values: a.batch_values.clone(),
+        })
+        .collect();
+
+    let mut chart = RadarChart::new(axes)
         .id("capability-radar-chart")
         .appear(false)
         .max_value(100.0_f64)
+        .outer_radius(layout.outer_radius)
         .grid(true)
         .grid_levels(4)
         .dot()
         .label(|axis: &RadarAxis| axis.axis_label.clone())
-        .tooltip_value(|_, _, val| format!("{val:.1} / 100").into());
+        .tooltip_value(|_, _, val| format!("{val:.0} / 100").into());
 
     for (idx, label) in radar.batch_labels.iter().enumerate() {
         let color = hex_hsla(radar.batch_colors[idx]);
         chart = chart
             .value(move |axis: &RadarAxis| axis.batch_values.get(idx).copied().unwrap_or(0.0))
             .stroke(color)
-            .fill(color.opacity(0.18))
+            .fill(color.opacity(0.14))
             .name(label.clone());
     }
 
-    surface_card(cx)
-        .child(header)
-        .child(render_batch_legend(&legend_items, cx))
-        .child(
-            div()
-                .h_flex()
-                .gap_5()
-                .flex_wrap()
-                .items_start()
-                .child(div().flex_1().min_w(px(420.0)).h(px(360.0)).child(chart))
-                .child(div().w(px(300.0)).child(render_leaders_panel(&leaders, cx))),
-        )
+    let chart_box = div()
+        .flex_none()
+        .w(px(layout.chart_width))
+        .h(px(layout.chart_height))
+        .overflow_hidden()
+        .child(chart);
+    let leaders_panel = render_leaders(lang, &leaders, layout.leaders_width, cx);
+
+    let content = if layout.leaders_beside {
+        div()
+            .h_flex()
+            .items_center()
+            .gap(px(layout.leaders_gap))
+            .child(chart_box)
+            .child(leaders_panel)
+    } else {
+        div()
+            .v_flex()
+            .items_center()
+            .gap_3()
+            .child(chart_box)
+            .child(leaders_panel)
+    };
+
+    card(cx).child(header).child(legend).child(content)
 }
 
-fn render_leaders_panel(
+fn render_leaders(
+    lang: Lang,
     leaders: &[caliper_view_logic::RadarAxisLeader],
+    width: f32,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
     let mut list = div()
         .v_flex()
+        .flex_none()
+        .w(px(width))
         .gap_2()
-        .p_3()
-        .rounded_md()
-        .bg(theme.background)
-        .border_1()
-        .border_color(theme.border)
-        .child(
-            Label::new("Dimension Leaders")
-                .text_xs()
-                .font_semibold()
-                .text_color(theme.foreground),
-        );
+        .child(caption(t(lang, "Leader per axis"), cx));
 
     for item in leaders {
         let margin_text = item
             .runner_up_delta_pct
-            .map(|d| format!("+{d:.1}% vs #2"))
-            .unwrap_or_else(|| "100.0".into());
+            .map(|d| format!("+{d:.1}%"))
+            .unwrap_or_else(|| "—".into());
         list = list.child(
             div()
-                .v_flex()
-                .gap_0p5()
-                .pb_2()
-                .border_b_1()
-                .border_color(theme.border)
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .text_xs()
                 .child(
                     div()
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            Label::new(item.axis_label.clone())
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(theme.foreground),
-                        )
-                        .child(Label::new(margin_text).text_xs().text_color(theme.success)),
+                        .w(px(96.0))
+                        .flex_none()
+                        .truncate()
+                        .text_color(theme.foreground)
+                        .child(caliper_view_logic::tr(lang, &item.axis_label).to_string()),
+                )
+                .child(swatch(item.leader_color_hex, 7.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.muted_foreground)
+                        .child(item.leader_label.clone()),
                 )
                 .child(
                     div()
-                        .h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .size(px(8.0))
-                                .rounded_full()
-                                .bg(hex_hsla(item.leader_color_hex)),
-                        )
-                        .child(
-                            Label::new(short_batch_label(&item.leader_label, 28))
-                                .text_xs()
-                                .text_color(theme.muted_foreground),
-                        ),
+                        .flex_none()
+                        .text_color(theme.success)
+                        .child(margin_text),
                 ),
         );
     }
-
     list
 }

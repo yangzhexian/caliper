@@ -1,6 +1,7 @@
 use caliper_core::{
-    BatchStore, ScenarioId, Subsystem, TelemetryProvider, TelemetrySummary, VerificationStatus,
-    WorkloadResult, builtin_scenarios, compare_batches, default_data_dir, find_scenario,
+    BatchStore, MetricUnit, ScenarioId, Subsystem, TelemetryProvider, TelemetrySummary,
+    VerificationStatus, WorkloadResult, builtin_scenarios, compare_batches, default_data_dir,
+    find_scenario,
 };
 use caliper_telemetry::{
     ARGUS_HIST_SOURCE, CorrelateOptions, DEFAULT_WINDOW_TOLERANCE_MS, HWINFO_CSV_SOURCE,
@@ -8,7 +9,7 @@ use caliper_telemetry::{
     correlate_batch_telemetry, default_argus_history_dir, find_argus_hist_files_for_window,
     merge_telemetry_streams, parse_argus_hist_file, parse_hwinfo_csv_file, probe_live_telemetry,
 };
-use caliper_view_logic::render_comparison_text;
+use caliper_view_logic::{format_points_number, render_comparison_text};
 use caliper_workloads::{
     RunConfig, active_workloads_for_subsystems, find_workload, run_scenario_with_telemetry,
     run_workloads_with_telemetry,
@@ -61,8 +62,16 @@ fn print_usage() {
          \x20 gaming | video_rendering | scientific_computing | deep_learning | overclock_tuning\n\
          \n\
          SUBSYSTEMS:\n\
-         \x20 cpu | memory (mem, ram) | gpu | storage (disk, ssd) | system",
-        env!("CARGO_PKG_VERSION")
+         \x20 cpu | memory (mem, ram) | gpu | storage (disk, ssd) | system\n\
+         \n\
+         DATA DIRECTORY (when --data-dir is omitted):\n\
+         \x20 1. %CALIPER_DATA_DIR%\n\
+         \x20 2. <workspace>/data when running from a Cargo target directory (development)\n\
+         \x20 3. <exe_dir>/data (portable, next to the executable)\n\
+         \x20 4. %LOCALAPPDATA%\\dev.caliper.bench when the executable directory is read-only\n\
+         \x20 Current default: {}",
+        env!("CARGO_PKG_VERSION"),
+        default_data_dir().display()
     );
 }
 
@@ -637,7 +646,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         );
     }
     if let Some(comp) = batch.composite_score {
-        println!("Composite Score: {comp:.1} pts");
+        println!("Composite Score: {} pts", format_points_number(comp));
     }
     for res in &batch.results {
         print_workload_result_line(res);
@@ -677,12 +686,17 @@ fn print_workload_result_line(res: &WorkloadResult) {
             .collect();
         format!(" [{}]", items.join(", "))
     };
+    let primary_val = match res.unit {
+        MetricUnit::Points => format_points_number(res.summary.primary()),
+        _ => format!("{:.2}", res.summary.primary()),
+    };
+    let score_val = format_points_number(res.normalized_score);
     println!(
-        "  - {:<40} {:>10.2} {:<8} (score {:>6.1}, CV {:.2}%, {}ms{}, verify={verify}){metrics_part}",
+        "  - {:<40} {:>10} {:<8} (score {:>6}, CV {:.2}%, {}ms{}, verify={verify}){metrics_part}",
         res.display_name,
-        res.summary.primary(),
+        primary_val,
         res.unit.symbol(),
-        res.normalized_score,
+        score_val,
         res.summary.cv_percent,
         res.duration_ms,
         attr_parts,
@@ -811,7 +825,7 @@ fn cmd_list(args: &[String]) -> Result<(), String> {
     for b in batches {
         let score = b
             .composite_score
-            .map_or_else(|| "n/a".into(), |v| format!("{v:.1}"));
+            .map_or_else(|| "n/a".into(), format_points_number);
         let ram = b
             .hardware
             .memory_configured_mt_s

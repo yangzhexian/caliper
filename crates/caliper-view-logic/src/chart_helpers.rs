@@ -1,3 +1,4 @@
+use crate::i18n::{Lang, format_points, localize_display_value, tr};
 use crate::{
     BATCH_PALETTE_HEX, BarSeriesItem, EfficiencyScatterPoint, MultiBatchLineChartModel, RadarAxis,
     RadarChartModel,
@@ -279,6 +280,7 @@ pub fn align_line_hover_slice(
     model: &MultiBatchLineChartModel,
     tick_idx: usize,
     baseline_batch_id: Option<&str>,
+    lang: Lang,
 ) -> Option<LineHoverSlice> {
     let x_label = model.x_labels.get(tick_idx)?.clone();
     let baseline_idx = baseline_batch_id
@@ -296,7 +298,7 @@ pub fn align_line_hover_slice(
             continue;
         };
         let (delta_text, delta_tone) = if idx == baseline_idx {
-            (Some("BASE".to_string()), TooltipTone::Info)
+            (Some(tr(lang, "Base").to_string()), TooltipTone::Info)
         } else if let Some(by) = base_y {
             let d = relative_delta_percent(by, pt.y_value, model.direction);
             let tone = if d > 0.5 {
@@ -329,8 +331,8 @@ pub fn align_line_hover_slice(
     }
 }
 
-/// Formats complete hover tooltip rows for a grouped bar item.
-pub fn format_bar_tooltip_rows(bar: &BarSeriesItem) -> Vec<TooltipMetricRow> {
+/// Formats complete hover tooltip rows for a grouped bar item (labels localized, points rounded).
+pub fn format_bar_tooltip_rows(bar: &BarSeriesItem, lang: Lang) -> Vec<TooltipMetricRow> {
     let is_baseline = bar.significance == Significance::Baseline;
     let delta_tone = match bar.significance {
         Significance::Baseline => TooltipTone::Info,
@@ -338,25 +340,30 @@ pub fn format_bar_tooltip_rows(bar: &BarSeriesItem) -> Vec<TooltipMetricRow> {
         Significance::Regressed => TooltipTone::Negative,
         Significance::WithinNoise => TooltipTone::Neutral,
     };
+    let delta_value = match bar.significance {
+        Significance::Baseline => tr(lang, "Baseline").to_string(),
+        _ if bar.delta_label == "—" => "—".to_string(),
+        _ => format!("{:+.2}%", bar.delta_percent),
+    };
 
     let mut rows = vec![
         TooltipMetricRow {
-            label: "Raw Value".into(),
-            value: bar.display_value.clone(),
+            label: tr(lang, "Raw Value").into(),
+            value: localize_display_value(lang, &bar.display_value),
             tone: TooltipTone::Neutral,
         },
         TooltipMetricRow {
-            label: "Normalized Score".into(),
-            value: format!("{:.1} pts", bar.normalized_score),
+            label: tr(lang, "Score").into(),
+            value: format_points(lang, bar.normalized_score),
             tone: TooltipTone::Neutral,
         },
         TooltipMetricRow {
-            label: "Delta vs Baseline".into(),
-            value: bar.delta_label.clone(),
+            label: tr(lang, "Delta vs Baseline").into(),
+            value: delta_value,
             tone: delta_tone,
         },
         TooltipMetricRow {
-            label: "CV%".into(),
+            label: tr(lang, "CV").into(),
             value: format!("{:.2}%", bar.cv_percent),
             tone: if bar.cv_percent > 2.5 {
                 TooltipTone::Warning
@@ -375,12 +382,15 @@ pub fn format_bar_tooltip_rows(bar: &BarSeriesItem) -> Vec<TooltipMetricRow> {
             } else {
                 TooltipTone::Neutral
             };
-            (format!("{ppw:.2} pts/W ({delta:+.1}%)"), t)
+            (format!("{ppw:.2} {}/W ({delta:+.1}%)", tr(lang, "pts")), t)
         } else {
-            (format!("{ppw:.2} pts/W"), TooltipTone::Neutral)
+            (
+                format!("{ppw:.2} {}/W", tr(lang, "pts")),
+                TooltipTone::Neutral,
+            )
         };
         rows.push(TooltipMetricRow {
-            label: "Perf / Watt".into(),
+            label: tr(lang, "Perf / Watt").into(),
             value: val,
             tone,
         });
@@ -388,7 +398,7 @@ pub fn format_bar_tooltip_rows(bar: &BarSeriesItem) -> Vec<TooltipMetricRow> {
 
     if let Some(watts) = bar.avg_power_w {
         rows.push(TooltipMetricRow {
-            label: "Avg Power".into(),
+            label: tr(lang, "Avg Power").into(),
             value: format!("{watts:.1} W"),
             tone: TooltipTone::Neutral,
         });
@@ -408,7 +418,7 @@ pub fn format_bar_tooltip_rows(bar: &BarSeriesItem) -> Vec<TooltipMetricRow> {
             (format!("{temp:.1} °C"), TooltipTone::Neutral)
         };
         rows.push(TooltipMetricRow {
-            label: "Peak Temp".into(),
+            label: tr(lang, "Peak Temp").into(),
             value: val,
             tone,
         });
@@ -416,7 +426,7 @@ pub fn format_bar_tooltip_rows(bar: &BarSeriesItem) -> Vec<TooltipMetricRow> {
 
     if let Some(ccd) = bar.ccd_temp_delta_c {
         rows.push(TooltipMetricRow {
-            label: "CCD Delta".into(),
+            label: tr(lang, "CCD Delta").into(),
             value: format!("{ccd:.1} °C"),
             tone: if ccd > 6.0 {
                 TooltipTone::Warning
@@ -428,8 +438,8 @@ pub fn format_bar_tooltip_rows(bar: &BarSeriesItem) -> Vec<TooltipMetricRow> {
 
     if bar.clock_stretching_suspect {
         rows.push(TooltipMetricRow {
-            label: "Clock Health".into(),
-            value: "STRETCH SUSPECT".into(),
+            label: tr(lang, "Clock Health").into(),
+            value: tr(lang, "Clock stretching suspected").into(),
             tone: TooltipTone::Warning,
         });
     }
@@ -438,43 +448,46 @@ pub fn format_bar_tooltip_rows(bar: &BarSeriesItem) -> Vec<TooltipMetricRow> {
 }
 
 /// Formats complete hover tooltip rows for an efficiency scatter point.
-pub fn format_scatter_tooltip_rows(point: &EfficiencyScatterPoint) -> Vec<TooltipMetricRow> {
+pub fn format_scatter_tooltip_rows(
+    point: &EfficiencyScatterPoint,
+    lang: Lang,
+) -> Vec<TooltipMetricRow> {
     let mut rows = vec![
         TooltipMetricRow {
-            label: "Raw Metric".into(),
-            value: point.display_value.clone(),
+            label: tr(lang, "Raw Value").into(),
+            value: localize_display_value(lang, &point.display_value),
             tone: TooltipTone::Neutral,
         },
         TooltipMetricRow {
-            label: "Normalized Score".into(),
-            value: format!("{:.1} pts", point.normalized_score),
+            label: tr(lang, "Score").into(),
+            value: format_points(lang, point.normalized_score),
             tone: TooltipTone::Info,
         },
     ];
     if let Some(ppw) = point.perf_per_watt {
         rows.push(TooltipMetricRow {
-            label: "Perf / Watt".into(),
-            value: format!("{ppw:.2} pts/W"),
+            label: tr(lang, "Perf / Watt").into(),
+            value: format!("{ppw:.2} {}/W", tr(lang, "pts")),
             tone: TooltipTone::Positive,
         });
     }
     if let Some(watts) = point.avg_power_w {
         rows.push(TooltipMetricRow {
-            label: "Avg Power".into(),
+            label: tr(lang, "Avg Power").into(),
             value: format!("{watts:.1} W"),
             tone: TooltipTone::Neutral,
         });
     }
     if let Some(temp) = point.peak_temp_c {
         rows.push(TooltipMetricRow {
-            label: "Peak Temp".into(),
+            label: tr(lang, "Peak Temp").into(),
             value: format!("{temp:.1} °C"),
             tone: TooltipTone::Neutral,
         });
     }
     if let Some(ccd) = point.ccd_temp_delta_c {
         rows.push(TooltipMetricRow {
-            label: "CCD Delta".into(),
+            label: tr(lang, "CCD Delta").into(),
             value: format!("{ccd:.1} °C"),
             tone: TooltipTone::Neutral,
         });

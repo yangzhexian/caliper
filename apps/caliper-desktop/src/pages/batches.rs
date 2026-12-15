@@ -1,17 +1,31 @@
 use crate::app::{ActiveTab, CaliperApp, NoticeTone};
-use crate::pages::{page_header, section_title, surface_card};
+use crate::ui::{
+    Lang, SegmentItem, caption, card, chip, divider, field, format_short_timestamp, page,
+    page_header, segmented, t, tf,
+};
 use caliper_core::{BenchmarkBatch, ScenarioId};
 use caliper_view_logic::{
-    BatchFilterQuery, collect_unique_tags, filter_batches, summarize_batch_telemetry_badge,
+    BatchFilterQuery, collect_unique_tags, filter_batches, format_points_number, scenario_title,
+    summarize_batch_telemetry_badge,
 };
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::label::Label;
-use gpui_kit::component::tag::Tag;
-use gpui_kit::component::*;
+use gpui_kit::component::{IconName, *};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+const SCENARIO_FILTERS: [Option<ScenarioId>; 7] = [
+    None,
+    Some(ScenarioId::OverclockTuning),
+    Some(ScenarioId::Gaming),
+    Some(ScenarioId::VideoRendering),
+    Some(ScenarioId::ScientificComputing),
+    Some(ScenarioId::DeepLearning),
+    Some(ScenarioId::Custom),
+];
+
 pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
+    let lang = app.lang;
     let search_text = app.batch_search_input.read(cx).value().to_string();
     let query = BatchFilterQuery {
         search_text,
@@ -21,51 +35,36 @@ pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElemen
     let filtered = filter_batches(&app.persisted_batches, &query);
     let unique_tags = collect_unique_tags(&app.persisted_batches);
 
-    let mut page = div()
-        .v_flex()
-        .w_full()
-        .p_6()
-        .gap_5()
-        .child(render_header(app, cx));
-
-    if let Some((ref msg, tone)) = app.batches_notice {
-        page = page.child(render_notice_banner(msg, tone, cx));
+    let mut col = page().child(page_header(
+        t(lang, "Batches"),
+        Some(render_header_actions(app, cx).into_any_element()),
+        cx,
+    ));
+    if let Some(ref notice) = app.batches_notice {
+        col = col.child(render_notice(lang, notice.tone, notice.render(lang), cx));
     }
-
-    page = page
-        .child(render_filter_toolbar(
-            app,
-            &query,
-            &unique_tags,
-            filtered.len(),
-            cx,
-        ))
-        .child(render_batches_list(app, &filtered, cx))
-        .child(render_hardware_card(app, cx));
-
-    page
+    col.child(render_filters(
+        app,
+        &query,
+        &unique_tags,
+        filtered.len(),
+        cx,
+    ))
+    .child(render_list(app, &filtered, cx))
+    .child(render_host(app, cx))
 }
 
-fn render_header(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
-    let subtitle = format!(
-        "{} locally persisted batch(es) in {}",
-        app.persisted_batches.len(),
-        app.data_dir.join("batches").display()
-    );
-
-    let mut actions = div().h_flex().items_center().gap_2().flex_wrap();
+fn render_header_actions(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
+    let lang = app.lang;
+    let mut actions = div().h_flex().items_center().gap_1();
     if app.diff_baseline_id.is_some() && app.diff_target_id.is_some() {
-        let toggle_label = if app.diff_drawer_open {
-            "Hide Hardware Diff"
-        } else {
-            "Open Hardware Diff"
-        };
         actions = actions
             .child(
                 Button::new("batches-toggle-diff-drawer")
-                    .primary()
+                    .outline()
                     .small()
-                    .label(toggle_label)
+                    .icon(IconName::PanelRight)
+                    .label(t(lang, "Hardware diff"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.diff_drawer_open = !this.diff_drawer_open;
                         cx.notify();
@@ -75,46 +74,33 @@ fn render_header(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoEle
                 Button::new("batches-clear-diff")
                     .ghost()
                     .small()
-                    .label("Clear Diff")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.clear_diff_selection(cx);
-                    })),
+                    .label(t(lang, "Clear A/B"))
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_diff_selection(cx))),
             );
     }
-
-    actions = actions
+    actions
         .child(
             Button::new("batches-open-dir-btn")
-                .outline()
+                .ghost()
                 .small()
-                .label("Open Data Dir")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_batches_data_dir(cx);
-                })),
+                .icon(IconName::FolderOpen)
+                .tooltip(t(lang, "Open data folder"))
+                .on_click(cx.listener(|this, _, _, cx| this.open_data_dir(cx))),
         )
         .child(
             Button::new("batches-reload-btn")
-                .outline()
+                .ghost()
                 .small()
-                .label("Reload Store")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.reload_batches(cx);
-                })),
-        );
-
-    div()
-        .h_flex()
-        .items_center()
-        .justify_between()
-        .gap_4()
-        .flex_wrap()
-        .child(page_header("Batches & Hardware Snapshot", subtitle, cx))
-        .child(actions)
+                .icon(IconName::RefreshCw)
+                .tooltip(t(lang, "Reload"))
+                .on_click(cx.listener(|this, _, _, cx| this.reload_batches(cx))),
+        )
 }
 
-fn render_notice_banner(
-    msg: &str,
+fn render_notice(
+    lang: Lang,
     tone: NoticeTone,
+    text: String,
     cx: &mut Context<CaliperApp>,
 ) -> impl IntoElement {
     let theme = cx.theme();
@@ -124,24 +110,37 @@ fn render_notice_banner(
         NoticeTone::Warning => theme.warning,
         NoticeTone::Error => theme.danger,
     };
-
     div()
         .h_flex()
         .items_center()
-        .justify_between()
         .gap_3()
-        .px_4()
-        .py_2()
+        .pl_3()
+        .pr_1()
+        .py_1()
         .rounded_md()
         .bg(accent.opacity(0.10))
-        .border_1()
-        .border_color(accent)
-        .child(Label::new(msg.to_string()).text_xs().text_color(accent))
+        .child(
+            div()
+                .flex_none()
+                .w(px(3.0))
+                .h(px(16.0))
+                .rounded_full()
+                .bg(accent),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(theme.foreground)
+                .child(text),
+        )
         .child(
             Button::new("batches-dismiss-notice")
                 .ghost()
-                .small()
-                .label("Dismiss")
+                .xsmall()
+                .icon(IconName::Close)
+                .tooltip(t(lang, "Dismiss"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.batches_notice = None;
                     cx.notify();
@@ -149,184 +148,119 @@ fn render_notice_banner(
         )
 }
 
-fn render_filter_toolbar(
+fn render_filters(
     app: &CaliperApp,
     query: &BatchFilterQuery,
     unique_tags: &[String],
-    matched_count: usize,
+    matched: usize,
     cx: &mut Context<CaliperApp>,
 ) -> impl IntoElement {
-    let theme = cx.theme();
-    let has_active_filter =
+    let lang = app.lang;
+    let has_filter =
         !query.search_text.trim().is_empty() || query.scenario.is_some() || query.tag.is_some();
 
-    let mut top_row = div()
+    let scenario_items = SCENARIO_FILTERS
+        .iter()
+        .map(|sid| {
+            let label = match sid {
+                None => t(lang, "All"),
+                Some(id) => scenario_title(lang, *id),
+            };
+            SegmentItem::new(label, app.batch_filter_scenario == *sid)
+        })
+        .collect();
+
+    let mut top = div()
         .h_flex()
         .items_center()
         .gap_3()
-        .flex_wrap()
         .child(
             div()
                 .flex_1()
-                .min_w(px(260.0))
+                .min_w_0()
                 .child(Input::new(&app.batch_search_input).small()),
         )
-        .child(
-            Label::new(format!(
-                "Showing {} of {} batch(es)",
-                matched_count,
-                app.persisted_batches.len()
-            ))
-            .text_xs()
-            .text_color(theme.muted_foreground),
-        );
-
-    if has_active_filter {
-        top_row = top_row.child(
+        .child(caption(
+            tf(
+                lang,
+                "{0} of {1}",
+                &[&matched, &app.persisted_batches.len()],
+            ),
+            cx,
+        ));
+    if has_filter {
+        top = top.child(
             Button::new("batches-clear-filters")
                 .ghost()
                 .small()
-                .label("Clear Filters")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.clear_batch_filters(window, cx);
-                })),
+                .label(t(lang, "Clear"))
+                .on_click(cx.listener(|this, _, window, cx| this.clear_batch_filters(window, cx))),
         );
     }
 
-    let mut card = surface_card(cx)
-        .child(section_title("Search & Filter", cx))
-        .child(top_row)
-        .child(render_scenario_filter_row(app.batch_filter_scenario, cx));
+    let mut body = card(cx)
+        .gap_3()
+        .child(top)
+        .child(div().h_flex().flex_wrap().child(segmented(
+            "batch-scenario-filter",
+            scenario_items,
+            |this: &mut CaliperApp, idx, _, _| this.batch_filter_scenario = SCENARIO_FILTERS[idx],
+            cx,
+        )));
 
     if !unique_tags.is_empty() {
-        card = card.child(render_tag_filter_row(
-            unique_tags,
-            app.batch_filter_tag.as_deref(),
-            cx,
-        ));
-    }
-
-    card
-}
-
-fn render_scenario_filter_row(
-    active: Option<ScenarioId>,
-    cx: &mut Context<CaliperApp>,
-) -> impl IntoElement {
-    let options = [
-        ("sc-all", "All Scenarios", None),
-        (
-            "sc-oc",
-            "Overclock Tuning",
-            Some(ScenarioId::OverclockTuning),
-        ),
-        ("sc-gaming", "Gaming", Some(ScenarioId::Gaming)),
-        (
-            "sc-video",
-            "Video Rendering",
-            Some(ScenarioId::VideoRendering),
-        ),
-        (
-            "sc-sci",
-            "Scientific",
-            Some(ScenarioId::ScientificComputing),
-        ),
-        ("sc-dl", "Deep Learning", Some(ScenarioId::DeepLearning)),
-        ("sc-custom", "Custom", Some(ScenarioId::Custom)),
-    ];
-
-    let mut row = div().h_flex().items_center().gap_1p5().flex_wrap().child(
-        Label::new("Scenario:")
-            .text_xs()
-            .text_color(cx.theme().muted_foreground),
-    );
-    for (id, label, value) in options {
-        let mut btn = Button::new(id).small().label(label);
-        btn = if active == value {
-            btn.primary()
-        } else {
-            btn.outline()
-        };
-        row = row.child(btn.on_click(cx.listener(move |this, _, _, cx| {
-            this.batch_filter_scenario = value;
-            cx.notify();
-        })));
-    }
-    row
-}
-
-fn render_tag_filter_row(
-    unique_tags: &[String],
-    active_tag: Option<&str>,
-    cx: &mut Context<CaliperApp>,
-) -> impl IntoElement {
-    let mut row = div().h_flex().items_center().gap_1p5().flex_wrap().child(
-        Label::new("Tags:")
-            .text_xs()
-            .text_color(cx.theme().muted_foreground),
-    );
-
-    let mut all_btn = Button::new("tag-filter-all").small().label("All");
-    all_btn = if active_tag.is_none() {
-        all_btn.primary()
-    } else {
-        all_btn.outline()
-    };
-    row = row.child(all_btn.on_click(cx.listener(|this, _, _, cx| {
-        this.batch_filter_tag = None;
-        cx.notify();
-    })));
-
-    for (idx, tag) in unique_tags.iter().enumerate() {
-        let is_active = active_tag.is_some_and(|cur| cur.eq_ignore_ascii_case(tag));
-        let tag_clone = tag.clone();
-        let mut btn = Button::new(("tag-filter-pill", idx))
-            .small()
-            .label(tag.clone());
-        btn = if is_active {
-            btn.primary()
-        } else {
-            btn.outline()
-        };
-        row = row.child(btn.on_click(cx.listener(move |this, _, _, cx| {
-            if this
+        let mut tags = div().h_flex().items_center().gap_1p5().flex_wrap();
+        for (idx, tag) in unique_tags.iter().enumerate() {
+            let active = app
                 .batch_filter_tag
                 .as_deref()
-                .is_some_and(|cur| cur.eq_ignore_ascii_case(&tag_clone))
-            {
-                this.batch_filter_tag = None;
-            } else {
-                this.batch_filter_tag = Some(tag_clone.clone());
-            }
-            cx.notify();
-        })));
+                .is_some_and(|cur| cur.eq_ignore_ascii_case(tag));
+            let tag_clone = tag.clone();
+            tags = tags.child(chip(("tag-filter", idx), tag.clone(), active, cx).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    if this
+                        .batch_filter_tag
+                        .as_deref()
+                        .is_some_and(|cur| cur.eq_ignore_ascii_case(&tag_clone))
+                    {
+                        this.batch_filter_tag = None;
+                    } else {
+                        this.batch_filter_tag = Some(tag_clone.clone());
+                    }
+                    cx.notify();
+                }),
+            ));
+        }
+        body = body.child(tags);
     }
-    row
+    body
 }
 
-fn render_batches_list(
+fn render_list(
     app: &CaliperApp,
     filtered: &[&BenchmarkBatch],
     cx: &mut Context<CaliperApp>,
 ) -> impl IntoElement {
+    let lang = app.lang;
     if app.persisted_batches.is_empty() {
-        return surface_card(cx)
-            .child(section_title("Persisted Batches", cx))
-            .child(
-                Label::new("No local batches found yet. Run a benchmark on the Run tab to capture your first baseline, or preview the Hardware Diff drawer on sample data.")
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground),
-            )
+        return card(cx)
+            .items_start()
+            .child(caption(
+                t(
+                    lang,
+                    "No batches yet. Run a benchmark to capture your first baseline.",
+                ),
+                cx,
+            ))
             .child(
                 div()
                     .h_flex()
                     .gap_2()
-                    .flex_wrap()
                     .child(
                         Button::new("batches-go-run")
                             .primary()
                             .small()
-                            .label("Open Run Console")
+                            .label(t(lang, "Go to Run"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.active_tab = ActiveTab::Run;
                                 cx.notify();
@@ -334,9 +268,9 @@ fn render_batches_list(
                     )
                     .child(
                         Button::new("batches-preview-sample-diff")
-                            .outline()
+                            .ghost()
                             .small()
-                            .label("Preview Sample Hardware Diff")
+                            .label(t(lang, "Preview hardware diff"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_hardware_diff_drawer(
                                     "sample-01".into(),
@@ -349,197 +283,114 @@ fn render_batches_list(
     }
 
     if filtered.is_empty() {
-        return surface_card(cx)
-            .child(section_title("Persisted Batches", cx))
-            .child(
-                Label::new("No batches match the active search or tag/scenario filters.")
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .child(
-                div().child(
-                    Button::new("batches-empty-reset-filter")
-                        .outline()
-                        .small()
-                        .label("Reset Filters")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.clear_batch_filters(window, cx);
-                        })),
-                ),
-            );
+        return card(cx).items_start().child(caption(
+            t(lang, "No batches match the current filters."),
+            cx,
+        ));
     }
 
-    let mut list = div().v_flex().gap_3();
-    for (idx, batch) in filtered.iter().enumerate().rev() {
-        list = list.child(render_batch_card(app, batch, idx, cx));
+    let mut body = card(cx).gap_0().py_2();
+    for (pos, (idx, batch)) in filtered.iter().enumerate().rev().enumerate() {
+        if pos > 0 {
+            body = body.child(divider(cx));
+        }
+        body = body.child(render_batch_row(app, batch, idx, cx));
     }
+    body
+}
 
-    surface_card(cx)
+fn render_batch_row(
+    app: &CaliperApp,
+    batch: &BenchmarkBatch,
+    idx: usize,
+    cx: &mut Context<CaliperApp>,
+) -> impl IntoElement {
+    let lang = app.lang;
+    let theme = cx.theme();
+    let (fg, muted, info, warning, primary) = (
+        theme.foreground,
+        theme.muted_foreground,
+        theme.info,
+        theme.warning,
+        theme.primary,
+    );
+    let is_a = app.diff_baseline_id.as_deref() == Some(batch.id.as_str());
+    let is_b = app.diff_target_id.as_deref() == Some(batch.id.as_str());
+    let is_editing = app.editing_batch_id.as_deref() == Some(batch.id.as_str());
+    let is_pending_delete = app.pending_delete_batch_id.as_deref() == Some(batch.id.as_str());
+    let is_importing = app.argus_importing_batch_id.as_deref() == Some(batch.id.as_str());
+    let any_importing = app.argus_importing_batch_id.is_some();
+
+    let ram = batch
+        .hardware
+        .memory_configured_mt_s
+        .map_or_else(|| t(lang, "unknown").to_string(), |v| format!("{v} MT/s"));
+    let bios = if batch.hardware.bios_version.trim().is_empty() {
+        t(lang, "unknown").to_string()
+    } else {
+        batch.hardware.bios_version.trim().to_string()
+    };
+    let meta = format!(
+        "{} · {} · {} · BIOS {} · {}",
+        format_short_timestamp(&batch.created_at_utc),
+        scenario_title(lang, batch.scenario_id),
+        tf(lang, "{0} tests", &[&batch.results.len()]),
+        bios,
+        ram
+    );
+
+    let mut info_col = div()
+        .v_flex()
+        .flex_1()
+        .min_w(px(220.0))
+        .gap_1()
         .child(
             div()
                 .h_flex()
                 .items_center()
-                .justify_between()
                 .gap_2()
-                .child(section_title("Persisted Batches", cx))
+                .min_w_0()
                 .child(
-                    Label::new("Pick Diff A + Diff B on any two batches to inspect hardware fingerprint differences.")
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                ),
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_medium()
+                        .text_color(fg)
+                        .child(batch.label.clone()),
+                )
+                .when(is_a, |d| d.child(ab_badge("A", info)))
+                .when(is_b, |d| d.child(ab_badge("B", warning))),
         )
-        .child(list)
-}
+        .child(div().text_xs().text_color(muted).truncate().child(meta));
 
-fn render_batch_card(
-    app: &CaliperApp,
-    batch: &BenchmarkBatch,
-    idx: usize,
-    cx: &mut Context<CaliperApp>,
-) -> impl IntoElement {
-    let theme = cx.theme();
-    let is_diff_a = app.diff_baseline_id.as_deref() == Some(batch.id.as_str());
-    let is_diff_b = app.diff_target_id.as_deref() == Some(batch.id.as_str());
-    let is_editing = app.editing_batch_id.as_deref() == Some(batch.id.as_str());
-
-    let border_color = if is_diff_a {
-        theme.info
-    } else if is_diff_b {
-        theme.warning
-    } else {
-        theme.border
-    };
-
-    let mut card = div()
-        .v_flex()
-        .p_3()
-        .gap_2()
-        .rounded_md()
-        .bg(theme.background)
-        .border_1()
-        .border_color(border_color)
-        .child(render_batch_card_header(batch, is_diff_a, is_diff_b, cx))
-        .child(render_batch_card_meta(batch, cx));
-
-    if !batch.notes.trim().is_empty() {
-        card = card.child(
-            Label::new(format!("Notes: {}", batch.notes))
-                .text_xs()
-                .text_color(theme.muted_foreground),
-        );
-    }
-
-    card = card.child(render_batch_card_actions(
-        app, batch, idx, is_diff_a, is_diff_b, cx,
-    ));
-
-    if is_editing {
-        card = card.child(render_inline_editor(app, cx));
-    }
-
-    card
-}
-
-fn render_batch_card_header(
-    batch: &BenchmarkBatch,
-    is_diff_a: bool,
-    is_diff_b: bool,
-    cx: &App,
-) -> impl IntoElement {
-    let theme = cx.theme();
-    let score_txt = batch
-        .composite_score
-        .map_or_else(|| "n/a".into(), |s| format!("{s:.1} pts"));
-
-    let mut title_row = div()
-        .h_flex()
-        .items_center()
-        .gap_2()
-        .flex_wrap()
-        .child(
-            Label::new(batch.label.clone())
-                .text_sm()
-                .font_semibold()
-                .text_color(theme.foreground),
-        )
-        .child(
-            Label::new(batch.id.clone())
-                .text_xs()
-                .text_color(theme.muted_foreground),
-        );
-
-    if is_diff_a {
-        title_row = title_row.child(Tag::info().small().child("Diff A (Base)"));
-    }
-    if is_diff_b {
-        title_row = title_row.child(Tag::warning().small().child("Diff B (Target)"));
-    }
-
-    div()
-        .h_flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .flex_wrap()
-        .child(title_row)
-        .child(
-            Label::new(score_txt)
-                .text_sm()
-                .font_semibold()
-                .text_color(theme.foreground),
-        )
-}
-
-fn render_batch_card_meta(batch: &BenchmarkBatch, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    let bios_txt = if batch.hardware.bios_version.trim().is_empty() {
-        "n/a"
-    } else {
-        batch.hardware.bios_version.trim()
-    };
-    let ram_txt = batch
-        .hardware
-        .memory_configured_mt_s
-        .map_or_else(|| "unknown MT/s".into(), |v| format!("{v} MT/s"));
-
-    let mut badges = div().h_flex().gap_1().flex_wrap().child(
-        Tag::info()
-            .small()
-            .outline()
-            .child(batch.scenario_id.as_str()),
-    );
-    if let Some(tel_badge) = summarize_batch_telemetry_badge(batch) {
-        badges = badges.child(Tag::success().small().outline().child(tel_badge));
+    let mut tag_row = div().h_flex().items_center().gap_1().flex_wrap();
+    let mut has_tags = false;
+    if let Some(badge) = summarize_batch_telemetry_badge(batch) {
+        let text = if badge == "Telemetry" {
+            t(lang, "Telemetry").to_string()
+        } else {
+            badge
+        };
+        tag_row = tag_row.child(mini_tag(text, primary.opacity(0.12), fg));
+        has_tags = true;
     }
     for tag in &batch.tags {
-        badges = badges.child(Tag::secondary().small().outline().child(tag.clone()));
+        tag_row = tag_row.child(mini_tag(tag.clone(), theme.muted, muted));
+        has_tags = true;
     }
-
-    div().v_flex().gap_1().child(badges).child(
-        Label::new(format!(
-            "{} · {} workloads · BIOS {} · RAM {} · {}",
-            batch.created_at_utc,
-            batch.results.len(),
-            bios_txt,
-            ram_txt,
-            batch.hardware.cpu_model
-        ))
-        .text_xs()
-        .text_color(theme.muted_foreground),
-    )
-}
-
-fn render_batch_card_actions(
-    app: &CaliperApp,
-    batch: &BenchmarkBatch,
-    idx: usize,
-    is_diff_a: bool,
-    is_diff_b: bool,
-    cx: &mut Context<CaliperApp>,
-) -> impl IntoElement {
-    let is_pending_delete = app.pending_delete_batch_id.as_deref() == Some(batch.id.as_str());
-    let is_importing_this = app.argus_importing_batch_id.as_deref() == Some(batch.id.as_str());
-    let any_importing = app.argus_importing_batch_id.is_some();
+    if has_tags {
+        info_col = info_col.child(tag_row);
+    }
+    if !batch.notes.trim().is_empty() {
+        info_col = info_col.child(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .truncate()
+                .child(batch.notes.trim().to_string()),
+        );
+    }
 
     let id_a = batch.id.clone();
     let id_b = batch.id.clone();
@@ -548,46 +399,39 @@ fn render_batch_card_actions(
     let id_argus = batch.id.clone();
     let id_del = batch.id.clone();
 
-    let mut diff_a_btn = Button::new(("batch-diff-a", idx)).small().label("Diff A");
-    diff_a_btn = if is_diff_a {
-        diff_a_btn.primary()
-    } else {
-        diff_a_btn.outline()
-    };
-
-    let mut diff_b_btn = Button::new(("batch-diff-b", idx)).small().label("Diff B");
-    diff_b_btn = if is_diff_b {
-        diff_b_btn.primary()
-    } else {
-        diff_b_btn.outline()
-    };
-
-    let mut row = div()
+    let mut actions = div()
         .h_flex()
+        .flex_none()
         .items_center()
-        .gap_2()
-        .flex_wrap()
-        .pt_1()
-        .child(diff_a_btn.on_click(cx.listener(move |this, _, _, cx| {
-            this.select_diff_baseline(id_a.clone(), cx);
-        })))
-        .child(diff_b_btn.on_click(cx.listener(move |this, _, _, cx| {
-            this.select_diff_target(id_b.clone(), cx);
-        })))
+        .gap_0p5()
+        .child(
+            ab_toggle(("batch-diff-a", idx), "A", is_a)
+                .tooltip(t(lang, "Use as diff A"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_diff_baseline(id_a.clone(), cx);
+                })),
+        )
+        .child(
+            ab_toggle(("batch-diff-b", idx), "B", is_b)
+                .tooltip(t(lang, "Use as diff B"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_diff_target(id_b.clone(), cx);
+                })),
+        )
         .child(
             Button::new(("batch-compare-btn", idx))
-                .outline()
-                .small()
-                .label("Compare")
+                .ghost()
+                .xsmall()
+                .label(t(lang, "Compare"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.focus_batch_in_compare(id_cmp.clone(), cx);
                 })),
         )
         .child(
             Button::new(("batch-edit-btn", idx))
-                .outline()
-                .small()
-                .label("Edit")
+                .ghost()
+                .xsmall()
+                .label(t(lang, "Edit"))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if this.editing_batch_id.as_deref() == Some(id_edit.as_str()) {
                         this.cancel_edit_batch(cx);
@@ -598,14 +442,12 @@ fn render_batch_card_actions(
         )
         .child(
             Button::new(("batch-argus-btn", idx))
-                .outline()
-                .small()
+                .ghost()
+                .xsmall()
                 .disabled(any_importing)
-                .label(if is_importing_this {
-                    "Linking Argus..."
-                } else {
-                    "Link Argus .hist"
-                })
+                .loading(is_importing)
+                .label(t(lang, "Link Argus"))
+                .tooltip(t(lang, "Import matching Argus .hist telemetry"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.import_argus_for_batch(id_argus.clone(), cx);
                 })),
@@ -613,12 +455,12 @@ fn render_batch_card_actions(
 
     if is_pending_delete {
         let id_confirm = batch.id.clone();
-        row = row
+        actions = actions
             .child(
                 Button::new(("batch-confirm-del", idx))
                     .danger()
-                    .small()
-                    .label("Confirm Delete")
+                    .xsmall()
+                    .label(t(lang, "Delete"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.confirm_delete_batch(id_confirm.clone(), cx);
                     })),
@@ -626,151 +468,191 @@ fn render_batch_card_actions(
             .child(
                 Button::new(("batch-cancel-del", idx))
                     .ghost()
-                    .small()
-                    .label("Cancel")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.cancel_delete_batch(cx);
-                    })),
+                    .xsmall()
+                    .label(t(lang, "Cancel"))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_delete_batch(cx))),
             );
     } else {
-        row = row.child(
+        actions = actions.child(
             Button::new(("batch-del-btn", idx))
                 .ghost()
-                .small()
-                .label("Delete")
+                .xsmall()
+                .icon(IconName::Delete)
+                .tooltip(t(lang, "Delete"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.request_delete_batch(id_del.clone(), cx);
                 })),
         );
     }
 
+    let score = batch
+        .composite_score
+        .map_or_else(|| "—".to_string(), format_points_number);
+
+    let mut row = div().v_flex().py_3().child(
+        div()
+            .h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x_4()
+            .gap_y_2()
+            .child(info_col)
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(72.0))
+                    .text_right()
+                    .text_lg()
+                    .font_semibold()
+                    .text_color(fg)
+                    .child(score),
+            )
+            .child(actions),
+    );
+    if is_editing {
+        row = row.child(render_editor(app, cx));
+    }
     row
 }
 
-fn render_inline_editor(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
+fn ab_badge(label: &'static str, color: Hsla) -> Div {
+    div()
+        .flex_none()
+        .px_1p5()
+        .rounded(px(4.0))
+        .text_size(px(10.0))
+        .font_semibold()
+        .bg(color.opacity(0.18))
+        .text_color(color)
+        .child(label)
+}
+
+fn mini_tag(text: String, bg: Hsla, fg: Hsla) -> Div {
+    div()
+        .flex_none()
+        .px_1p5()
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .text_size(px(11.0))
+        .bg(bg)
+        .text_color(fg)
+        .child(text)
+}
+
+fn ab_toggle(id: impl Into<ElementId>, label: &'static str, active: bool) -> Button {
+    let btn = Button::new(id).xsmall().label(label);
+    if active { btn.primary() } else { btn.ghost() }
+}
+
+fn render_editor(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
+    let lang = app.lang;
     let theme = cx.theme();
     div()
         .v_flex()
-        .mt_2()
-        .p_3()
-        .gap_2()
+        .mt_3()
+        .p_4()
+        .gap_3()
         .rounded_md()
-        .bg(theme.group_box)
-        .border_1()
-        .border_color(theme.info)
-        .child(
-            Label::new("Edit Batch Metadata (results & telemetry are preserved atomically)")
-                .text_xs()
-                .font_semibold()
-                .text_color(theme.foreground),
-        )
+        .bg(theme.muted.opacity(0.35))
         .child(
             div()
-                .v_flex()
-                .gap_1()
-                .child(
-                    Label::new("Label")
-                        .text_xs()
-                        .text_color(theme.muted_foreground),
-                )
-                .child(Input::new(&app.edit_label_input).small()),
+                .h_flex()
+                .gap_3()
+                .child(field(
+                    t(lang, "Batch name"),
+                    Input::new(&app.edit_label_input).small(),
+                    cx,
+                ))
+                .child(field(
+                    t(lang, "Tags"),
+                    Input::new(&app.edit_tags_input).small(),
+                    cx,
+                )),
         )
-        .child(
-            div()
-                .v_flex()
-                .gap_1()
-                .child(
-                    Label::new("Tags (comma-separated)")
-                        .text_xs()
-                        .text_color(theme.muted_foreground),
-                )
-                .child(Input::new(&app.edit_tags_input).small()),
-        )
-        .child(
-            div()
-                .v_flex()
-                .gap_1()
-                .child(
-                    Label::new("Notes")
-                        .text_xs()
-                        .text_color(theme.muted_foreground),
-                )
-                .child(Input::new(&app.edit_notes_input).small()),
-        )
+        .child(field(
+            t(lang, "Notes"),
+            Input::new(&app.edit_notes_input).small(),
+            cx,
+        ))
         .child(
             div()
                 .h_flex()
                 .items_center()
+                .justify_end()
                 .gap_2()
-                .pt_1()
+                .child(
+                    Button::new("batch-edit-cancel-btn")
+                        .ghost()
+                        .small()
+                        .label(t(lang, "Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_edit_batch(cx))),
+                )
                 .child(
                     Button::new("batch-edit-save-btn")
                         .primary()
                         .small()
-                        .label("Save Changes")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.save_edit_batch(cx);
-                        })),
-                )
-                .child(
-                    Button::new("batch-edit-cancel-btn")
-                        .outline()
-                        .small()
-                        .label("Cancel")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.cancel_edit_batch(cx);
-                        })),
+                        .label(t(lang, "Save"))
+                        .on_click(cx.listener(|this, _, _, cx| this.save_edit_batch(cx))),
                 ),
         )
 }
 
-fn render_hardware_card(app: &CaliperApp, cx: &App) -> impl IntoElement {
+fn render_host(app: &CaliperApp, cx: &App) -> impl IntoElement {
+    let lang = app.lang;
     let theme = cx.theme();
     let fp = &app.hardware;
-    let items = [
+    let unknown = t(lang, "unknown");
+    let or_unknown = |s: &str| {
+        if s.trim().is_empty() {
+            unknown.to_string()
+        } else {
+            s.trim().to_string()
+        }
+    };
+    let list_or_unknown = |v: &[String]| {
+        if v.is_empty() {
+            unknown.to_string()
+        } else {
+            v.join(" | ")
+        }
+    };
+    let items: [(&'static str, String); 7] = [
         (
-            "CPU",
+            t(lang, "CPU"),
             format!(
-                "{} ({}C / {}T)",
-                fp.cpu_model, fp.physical_cores, fp.logical_processors
+                "{} · {}",
+                or_unknown(&fp.cpu_model),
+                tf(
+                    lang,
+                    "{0} cores / {1} threads",
+                    &[&fp.physical_cores, &fp.logical_processors]
+                )
             ),
         ),
         (
-            "Motherboard",
+            t(lang, "Motherboard"),
             format!(
-                "{} {} (BIOS {})",
-                fp.motherboard_vendor, fp.motherboard_product, fp.bios_version
+                "{} · BIOS {}",
+                or_unknown(&format!(
+                    "{} {}",
+                    fp.motherboard_vendor, fp.motherboard_product
+                )),
+                or_unknown(&fp.bios_version)
             ),
         ),
         (
-            "Memory",
+            t(lang, "Memory"),
             format!(
-                "{:.2} GiB @ {} MT/s ({} DIMMs)",
+                "{:.1} GiB · {}",
                 fp.memory_total_gib,
                 fp.memory_configured_mt_s
-                    .map_or_else(|| "unknown".into(), |v| v.to_string()),
-                fp.memory_dimm_count
-                    .map_or_else(|| "?".into(), |v| v.to_string())
+                    .map_or_else(|| unknown.to_string(), |v| format!("{v} MT/s"))
             ),
         ),
-        (
-            "GPUs",
-            if fp.gpu_adapters.is_empty() {
-                "n/a".into()
-            } else {
-                fp.gpu_adapters.join(" | ")
-            },
-        ),
-        (
-            "Storage",
-            if fp.storage_devices.is_empty() {
-                "n/a".into()
-            } else {
-                fp.storage_devices.join(" | ")
-            },
-        ),
-        ("OS", fp.os_version.clone()),
-        ("Power Plan", fp.power_plan.clone()),
+        (t(lang, "GPU"), list_or_unknown(&fp.gpu_adapters)),
+        (t(lang, "Storage"), list_or_unknown(&fp.storage_devices)),
+        (t(lang, "OS"), or_unknown(&fp.os_version)),
+        (t(lang, "Power Plan"), or_unknown(&fp.power_plan)),
     ];
 
     let mut rows = div().v_flex().gap_2();
@@ -778,17 +660,27 @@ fn render_hardware_card(app: &CaliperApp, cx: &App) -> impl IntoElement {
         rows = rows.child(
             div()
                 .h_flex()
+                .items_start()
                 .gap_4()
+                .text_xs()
                 .child(
                     div()
-                        .w(px(130.0))
-                        .child(Label::new(k).text_xs().text_color(theme.muted_foreground)),
+                        .flex_none()
+                        .w(px(96.0))
+                        .text_color(theme.muted_foreground)
+                        .child(k),
                 )
-                .child(Label::new(v).text_xs().text_color(theme.foreground)),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(theme.foreground)
+                        .child(v),
+                ),
         );
     }
 
-    surface_card(cx)
-        .child(section_title("Current Host Hardware Fingerprint", cx))
+    card(cx)
+        .child(caption(t(lang, "This computer"), cx))
         .child(rows)
 }
