@@ -12,8 +12,8 @@
 | **M1** | CPU 与内存基准引擎完善 | 全套 CPU 单/多核/线程扩展/科学计算校验核、缓存层级指针追逐延迟阶梯、跨 CCD 延迟矩阵 | ✅ 已完成 |
 | **M2** | 存储 Direct I/O 与 GPU 计算引擎 | Windows 无缓存直通 SSD 测试、基于 `wgpu`（DX12/Vulkan）的 GPU Compute 基准（FP32/FP16 GEMM、显存带宽、PCIe 传输、模拟帧时间） | ✅ 已完成 |
 | **M3** | 原生遥测与日志生态融合 | Windows PDH/PCW 逐核频率与功耗采集、NVML/DXGI GPU 传感、时钟拉伸检测、**Argus `.hist` & HWiNFO `.csv` 一键导入关联** | ✅ 已完成 |
-| **M4** | GPUI Kit 现代桌面 UI 与多批次图表 | 完整 4 页现代原生界面（Run / Compare / Batches / Settings）、交互式分组柱状图/折线图/雷达图/能效散点图、硬件差异高亮 | 🔜 下一阶段 |
-| **M5** | 五大场景化套装与报告中心 | 游戏 / 视频渲染 / 科学计算 / 深度学习 / 超频调优完整权重校准、自定义场景编排、Markdown/HTML/PNG 对比报告导出 | ⏳ 规划中 |
+| **M4** | GPUI Kit 现代桌面 UI 与多批次图表 | 完整 4 页现代原生界面（Run / Compare / Batches / Settings）、交互式分组柱状图/折线图/雷达图/能效散点图、硬件差异高亮 | ✅ 已完成 |
+| **M5** | 五大场景化套装与报告中心 | 游戏 / 视频渲染 / 科学计算 / 深度学习 / 超频调优完整权重校准、自定义场景编排、Markdown/HTML/PNG 对比报告导出 | 🔜 下一阶段 |
 | **M6** | 稳定性工程与 Windows 发布 | 自动化 UI 回归探针、Benchmark 可重复性基准门禁（CV < 2%）、NSIS/MSI 安装包、CI 自动化构建与签名 | ⏳ 规划中 |
 
 ---
@@ -78,7 +78,7 @@
     - 线程扩展 / 缓存延迟阶梯 / 温频时序多批次叠加折线图
     - 六维硬件能力归一化雷达图
     - 性能 vs 功耗 / 温度能效散点图
-- [ ] **WP-403** `feat(desktop): add batch library and hardware fingerprint diff drawer`
+- [x] **WP-403** `feat(desktop): add batch library and hardware fingerprint diff drawer`
   - 实现历史批次搜索/标签过滤/重命名/删除，以及选中两批次时的 **Hardware Diff 面板**（红色/琥珀色自动标出 BIOS、内存频率、电源计划等变量差异）。
 - **M4 验收标准**：应用在 120 FPS 下流畅响应，静止时内存占用 < 80 MB、CPU 占用 < 0.5%；图表交互无卡顿，支持暗/亮主题切换。
 
