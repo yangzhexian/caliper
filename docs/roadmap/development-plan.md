@@ -72,7 +72,7 @@
 ### M4：GPUI Kit 现代桌面 UI 与多批次可视化对比
 - [x] **WP-401** `feat(desktop): build minimalist navigation shell and scenario runner page`
   - 采用 `gpui-kit` 实现现代暗/亮自适应四栏导航（Run / Compare / Batches / Settings）、五大场景卡片、批次标签/备注编辑、实时执行进度与测试期低开销渲染节流。
-- [ ] **WP-402** `feat(desktop): implement interactive multi-batch comparison charts`
+- [x] **WP-402** `feat(desktop): implement interactive multi-batch comparison charts`
   - 接入 `caliper-view-logic` 数据投影，基于 `gpui-kit` 图表原语实现：
     - 多批次分组柱状图（含 Baseline 锚定与 Delta% 悬浮 Tooltip）
     - 线程扩展 / 缓存延迟阶梯 / 温频时序多批次叠加折线图
