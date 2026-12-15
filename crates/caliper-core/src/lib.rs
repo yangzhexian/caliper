@@ -1,4 +1,5 @@
 pub mod compare;
+pub mod config;
 pub mod model;
 pub mod scenarios;
 pub mod stats;
@@ -9,6 +10,7 @@ pub use compare::{
     BatchDelta, ComparisonReport, HardwareDiffItem, Significance, WorkloadComparisonRow,
     compare_batches, diff_hardware,
 };
+pub use config::{AppConfig, ThemePreference, app_config_path, load_app_config, save_app_config};
 pub use model::{
     BenchmarkBatch, HardwareFingerprint, MetricUnit, SCHEMA_VERSION, SampleStats, ScenarioId,
     ScoreDirection, SeriesPoint, Subsystem, TelemetrySample, TelemetrySummary, VerificationStatus,

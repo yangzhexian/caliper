@@ -1,3 +1,10 @@
+pub mod runtime;
+
+pub use runtime::{
+    RunProgressView, compute_run_progress, format_compact_telemetry, format_compact_telemetry_bar,
+    format_tags, normalize_optional_setting, parse_cooldown_ms, parse_tags, resolve_batch_label,
+};
+
 use caliper_core::{
     BenchmarkBatch, ComparisonReport, HardwareFingerprint, MetricUnit, SCHEMA_VERSION, ScenarioId,
     ScoreDirection, SeriesPoint, Significance, Subsystem, TelemetrySummary, VerificationStatus,
