@@ -348,6 +348,66 @@ mod imp {
         String::from_utf16_lossy(&buf[..end]).trim().to_string()
     }
 
+    fn enumerate_dxgi_adapter_handles(module: HMODULE) -> Vec<(DxgiAdapterInfo, *mut c_void)> {
+        let Some(create_factory): Option<FnCreateDxgiFactory1> =
+            (unsafe { load_symbol(module, b"CreateDXGIFactory1\0") })
+        else {
+            return Vec::new();
+        };
+
+        let mut factory: *mut c_void = ptr::null_mut();
+        let hr = unsafe { create_factory(&IID_DXGI_FACTORY1, &mut factory) };
+        if hr < 0 || factory.is_null() {
+            return Vec::new();
+        }
+
+        let mut adapters: Vec<(DxgiAdapterInfo, *mut c_void)> = Vec::new();
+        let enum_adapters1: FnEnumAdapters1 = unsafe { com_vtable_fn(factory, 12) };
+
+        for idx in 0..32u32 {
+            let mut adapter1: *mut c_void = ptr::null_mut();
+            let rc = unsafe { enum_adapters1(factory, idx, &mut adapter1) };
+            if rc < 0 || adapter1.is_null() {
+                break;
+            }
+            let mut desc: DxgiAdapterDesc1 = unsafe { zeroed() };
+            let get_desc1: FnGetDesc1 = unsafe { com_vtable_fn(adapter1, 10) };
+            if unsafe { get_desc1(adapter1, &mut desc) } >= 0 {
+                let info = DxgiAdapterInfo {
+                    name: utf16_array_to_string(&desc.description),
+                    vendor_id: desc.vendor_id,
+                    dedicated_video_memory: desc.dedicated_video_memory as u64,
+                    luid_high: desc.adapter_luid.high_part,
+                    luid_low: desc.adapter_luid.low_part,
+                    is_software: (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0,
+                };
+                adapters.push((info, adapter1));
+            } else {
+                unsafe { com_release(adapter1) };
+            }
+        }
+        unsafe { com_release(factory) };
+        adapters
+    }
+
+    /// Enumerates all DXGI adapters via dynamically loaded `dxgi.dll`.
+    /// Never panics; returns an empty vector when `dxgi.dll` is unavailable.
+    pub(crate) fn enumerate_dxgi_adapters() -> Vec<DxgiAdapterInfo> {
+        let Some(module) = try_load_dll("dxgi.dll") else {
+            return Vec::new();
+        };
+        let handles = enumerate_dxgi_adapter_handles(module);
+        let mut out = Vec::with_capacity(handles.len());
+        for (info, ptr_adapter) in handles {
+            unsafe { com_release(ptr_adapter) };
+            out.push(info);
+        }
+        unsafe {
+            let _ = FreeLibrary(module);
+        }
+        out
+    }
+
     /// Dynamic DXGI adapter handle (`dxgi.dll`) providing adapter metadata, LUID, and VRAM usage.
     struct DxgiGpuHandle {
         module: HMODULE,
@@ -358,50 +418,13 @@ mod imp {
     impl DxgiGpuHandle {
         fn open(gpu_adapter_filter: Option<&str>) -> Option<Self> {
             let module = try_load_dll("dxgi.dll")?;
-            let Some(create_factory): Option<FnCreateDxgiFactory1> =
-                (unsafe { load_symbol(module, b"CreateDXGIFactory1\0") })
-            else {
-                unsafe {
-                    let _ = FreeLibrary(module);
-                }
-                return None;
-            };
-
-            let mut factory: *mut c_void = ptr::null_mut();
-            let hr = unsafe { create_factory(&IID_DXGI_FACTORY1, &mut factory) };
-            if hr < 0 || factory.is_null() {
+            let adapters = enumerate_dxgi_adapter_handles(module);
+            if adapters.is_empty() {
                 unsafe {
                     let _ = FreeLibrary(module);
                 }
                 return None;
             }
-
-            let mut adapters: Vec<(DxgiAdapterInfo, *mut c_void)> = Vec::new();
-            let enum_adapters1: FnEnumAdapters1 = unsafe { com_vtable_fn(factory, 12) };
-
-            for idx in 0..32u32 {
-                let mut adapter1: *mut c_void = ptr::null_mut();
-                let rc = unsafe { enum_adapters1(factory, idx, &mut adapter1) };
-                if rc < 0 || adapter1.is_null() {
-                    break;
-                }
-                let mut desc: DxgiAdapterDesc1 = unsafe { zeroed() };
-                let get_desc1: FnGetDesc1 = unsafe { com_vtable_fn(adapter1, 10) };
-                if unsafe { get_desc1(adapter1, &mut desc) } >= 0 {
-                    let info = DxgiAdapterInfo {
-                        name: utf16_array_to_string(&desc.description),
-                        vendor_id: desc.vendor_id,
-                        dedicated_video_memory: desc.dedicated_video_memory as u64,
-                        luid_high: desc.adapter_luid.high_part,
-                        luid_low: desc.adapter_luid.low_part,
-                        is_software: (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0,
-                    };
-                    adapters.push((info, adapter1));
-                } else {
-                    unsafe { com_release(adapter1) };
-                }
-            }
-            unsafe { com_release(factory) };
 
             let infos: Vec<DxgiAdapterInfo> = adapters.iter().map(|(i, _)| i.clone()).collect();
             let selected = select_dxgi_adapter_index(&infos, gpu_adapter_filter);
@@ -974,8 +997,12 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    use super::DXGI_PDH_BACKEND_NAME;
+    use super::{DXGI_PDH_BACKEND_NAME, DxgiAdapterInfo};
     use crate::gpu_nvml::GpuSensorSnapshot;
+
+    pub(crate) fn enumerate_dxgi_adapters() -> Vec<DxgiAdapterInfo> {
+        Vec::new()
+    }
 
     pub struct CrossVendorGpuCollector;
 
@@ -1004,6 +1031,7 @@ mod imp {
 }
 
 pub use imp::CrossVendorGpuCollector;
+pub(crate) use imp::enumerate_dxgi_adapters;
 
 /// Unified GPU telemetry collector selecting the best available backend:
 /// `NVML (NVIDIA) -> ADL (AMD) -> Windows PDH/DXGI (universal fallback)`.
