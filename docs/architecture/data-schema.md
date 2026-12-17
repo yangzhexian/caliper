@@ -42,8 +42,11 @@
 | `app_version` | `String` | 运行该批次的 Caliper 版本号 |
 | `hardware` | `HardwareFingerprint` | 运行时刻固化的整机硬件与系统配置快照 |
 | `results` | `Vec<WorkloadResult>` | 本批次执行的全部子测试结果 |
-| `composite_score` | `Option<f64>` | 场景加权几何均值综合分（以内置参照基线 = 1000 归一化） |
+| `composite_score` | `Option<f64>` | 场景或自定义预设的加权几何均值综合分（以当前 `BASELINE_VERSION` 参照基线 = 1000 归一化） |
 | `warnings` | `Vec<String>` | 运行期环境警告（如高后台占用、CV 超标、校验失败等） |
+| `baseline_version` | `Option<String>` | 计算本批次持久化归一化分所用的参照基线注册表版本（当前为 `"caliper-ref-2026-v1"`）；`#[serde(default, skip_serializing_if = "Option::is_none")]`，M0–M4 旧批次为 `None` |
+| `preset_id` | `Option<String>` | 若通过自定义场景预设执行，记录对应 `CustomPreset.id`；`#[serde(default, skip_serializing_if = "Option::is_none")]` |
+| `preset_name` | `Option<String>` | 若通过自定义场景预设执行，固化运行时刻的预设显示名称 `CustomPreset.name`（即使后续预设被删除/改名仍可追溯）；`#[serde(default, skip_serializing_if = "Option::is_none")]` |
 
 ### 2.2 `HardwareFingerprint`（硬件指纹快照）
 
@@ -151,9 +154,35 @@
 | `gpu_adapter_filter` | `Option<String>` | `None` | GPU 适配器名称筛选关键词 |
 | `argus_history_dir` | `Option<String>` | `None` | Argus `.hist` 历史目录覆盖 |
 
+### 2.8 `PresetCatalog` 与 `CustomPreset`（`<data_dir>/presets/custom-scenarios.json`）
+
+以原子写入（先写 `custom-scenarios.json.tmp` 再 `rename`）持久化用户自定义测试套装，缺文件时返回空目录；采用 Schema v1 兼容结构：
+
+**`PresetCatalog`（根对象）**：
+
+| 字段 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `schema_version` | `u32` | `1` | 固定为 `1`（高于当前支持版本时拒绝读取并返回 `UnsupportedSchema`） |
+| `presets` | `Vec<CustomPreset>` | `[]` | 已保存的自定义场景预设列表 |
+
+**`CustomPreset`（单条自定义预设）**：
+
+| 字段 | 类型 | 默认值 / 约束 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `id` | `String` | 自动生成唯一 slug | URL 安全的唯一预设标识（留空写入时由 `name` 生成，纯非 ASCII 名称生成 `preset-<8hex>`） |
+| `name` | `String` | 必填、非空、库内不区分大小写唯一 | 预设展示名称（如 `"CPU + Memory Tuning"`） |
+| `description` | `String` | `""` | 预设用途说明 |
+| `workloads` | `Vec<ScenarioWorkloadWeight>` | 至少 1 项，去重且正权重自动归一化总和为 `1.0` | 包含 `{ workload_id, weight }` 列表，按首次出现保序去重 |
+| `default_iterations` | `usize` | `3`（范围 `1..=20`） | 未在运行期显式覆盖时的默认迭代次数 |
+| `cooldown_ms` | `u64` | `500`（范围 `0..=60000`） | 正式模式下负载间冷却间隔（毫秒） |
+| `soak_duration_secs` | `Option<u64>` | `None`（若指定须 `>= 1`） | 包含持续浸泡类负载时的默认时长覆盖（秒）；`skip_serializing_if = "Option::is_none"` |
+| `created_at_utc` | `String` | RFC 3339 UTC | 创建时间戳（更新已有 `id` 时保持不变） |
+| `updated_at_utc` | `String` | RFC 3339 UTC | 最近更新时间戳 |
+
 ---
 
 ## 3. 版本演进与兼容性约束
 
 1. **只增不删（Additive-only）**：v1 内新增字段必须标记 `#[serde(default)]`，保证旧批次 JSON 永远可被新版 Caliper 无损打开。
 2. **基准算法变更必须升 workload 版本号**：如果修改了某个测试内核的算法导致同硬件得分变化，必须将 `workload_id` 升级（如 `cpu.fp64_gemm_mt.v2`），绝不允许用新算法得分直接和旧算法批次画在同一条柱状图上产生虚假增幅。
+3. **参照基线变更必须升 `BASELINE_VERSION` 且对比期统一重算**：参照基线集中定义于 `caliper-core::baselines`（详见 [scoring-baselines.md](./scoring-baselines.md)）；`compare_batches` 检测到参与对比的批次 `baseline_version` 不一致（含旧批次 `None`）时，自动追加告警并基于原始 `summary.primary()` 统一按当前基线重算对比分与 `Perf/Watt`。
