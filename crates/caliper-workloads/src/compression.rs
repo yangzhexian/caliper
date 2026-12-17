@@ -52,7 +52,7 @@ impl Workload for CompressionMixWorkload {
     }
 
     fn reference_value(&self) -> f64 {
-        8000.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn run_iteration(&self, config: &RunConfig) -> IterationMeasurement {
@@ -117,7 +117,7 @@ impl Workload for ThermalSoakWorkload {
     }
 
     fn reference_value(&self) -> f64 {
-        8000.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn is_sustained(&self) -> bool {

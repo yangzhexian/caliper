@@ -514,7 +514,7 @@ impl Workload for LlmDecodeQ4CpuWorkload {
     }
 
     fn reference_value(&self) -> f64 {
-        10.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn run_warmup(&self, config: &RunConfig) {
@@ -833,7 +833,7 @@ impl Workload for LlmDecodeQ4GpuWorkload {
     }
 
     fn reference_value(&self) -> f64 {
-        100.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn run_warmup(&self, config: &RunConfig) {

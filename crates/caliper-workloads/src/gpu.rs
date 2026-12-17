@@ -50,7 +50,7 @@ impl Workload for GpuFp32ComputeWorkload {
     }
 
     fn reference_value(&self) -> f64 {
-        15_000.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn run_warmup(&self, config: &RunConfig) {
@@ -88,7 +88,7 @@ impl Workload for GpuFp16GemmWorkload {
     }
 
     fn reference_value(&self) -> f64 {
-        12_000.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn run_warmup(&self, config: &RunConfig) {
@@ -126,7 +126,7 @@ impl Workload for GpuVramBandwidthWorkload {
     }
 
     fn reference_value(&self) -> f64 {
-        400.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn run_warmup(&self, config: &RunConfig) {
@@ -166,7 +166,7 @@ impl Workload for GpuPcieTransferWorkload {
     }
 
     fn reference_value(&self) -> f64 {
-        24.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn run_warmup(&self, config: &RunConfig) {
@@ -206,7 +206,7 @@ impl Workload for GpuFramePacingSimWorkload {
     }
 
     fn reference_value(&self) -> f64 {
-        180.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn run_warmup(&self, config: &RunConfig) {

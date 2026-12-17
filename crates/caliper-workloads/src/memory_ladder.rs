@@ -134,7 +134,7 @@ impl Workload for CacheLatencyLadderWorkload {
     }
 
     fn reference_value(&self) -> f64 {
-        75.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn run_iteration(&self, config: &RunConfig) -> IterationMeasurement {

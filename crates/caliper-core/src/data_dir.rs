@@ -420,6 +420,9 @@ mod tests {
             results: vec![],
             composite_score: Some(1000.0),
             warnings: vec![],
+            baseline_version: None,
+            preset_id: None,
+            preset_name: None,
         }
     }
 

@@ -216,6 +216,9 @@ mod tests {
             results: vec![],
             composite_score: Some(1000.0),
             warnings: vec![],
+            baseline_version: None,
+            preset_id: None,
+            preset_name: None,
         };
         store.save(&batch).unwrap();
         let loaded = store.load_all().unwrap();
@@ -331,6 +334,9 @@ mod tests {
             }],
             composite_score: Some(1750.0),
             warnings: vec!["minor warning".into()],
+            baseline_version: None,
+            preset_id: None,
+            preset_name: None,
         };
         store.save(&original).unwrap();
 
@@ -389,6 +395,9 @@ mod tests {
             results: vec![],
             composite_score: Some(1100.0),
             warnings: vec![],
+            baseline_version: None,
+            preset_id: None,
+            preset_name: None,
         };
         let b2 = BenchmarkBatch {
             id: "20261215-101100-del02".into(),

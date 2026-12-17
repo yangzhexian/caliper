@@ -29,7 +29,7 @@ impl Workload for ScalarBoostWorkload {
     }
 
     fn reference_value(&self) -> f64 {
-        1000.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn run_iteration(&self, config: &RunConfig) -> IterationMeasurement {
@@ -88,7 +88,7 @@ impl Workload for Fp64GemmMtWorkload {
     }
 
     fn reference_value(&self) -> f64 {
-        120.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn is_legacy(&self) -> bool {

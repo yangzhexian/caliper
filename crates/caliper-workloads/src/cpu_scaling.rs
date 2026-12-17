@@ -43,7 +43,7 @@ impl Workload for CpuThreadScalingWorkload {
     }
 
     fn reference_value(&self) -> f64 {
-        300.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn run_iteration(&self, config: &RunConfig) -> IterationMeasurement {

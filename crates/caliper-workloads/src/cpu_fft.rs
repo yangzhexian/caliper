@@ -37,7 +37,7 @@ impl Workload for Fp64FftMtWorkload {
     }
 
     fn reference_value(&self) -> f64 {
-        100.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn run_iteration(&self, config: &RunConfig) -> IterationMeasurement {

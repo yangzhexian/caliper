@@ -14,9 +14,10 @@ pub mod storage;
 pub mod storage_io;
 
 use caliper_core::{
-    BenchmarkBatch, HardwareFingerprint, MetricUnit, SCHEMA_VERSION, ScenarioId, ScoreDirection,
-    SeriesPoint, Subsystem, TelemetryProvider, TelemetrySample, VerificationStatus, WorkloadResult,
-    WorkloadTelemetryCapture, compute_sample_stats, find_scenario, normalized_score,
+    BASELINE_VERSION, BenchmarkBatch, CustomPreset, HardwareFingerprint, MetricUnit,
+    SCHEMA_VERSION, ScenarioId, ScoreDirection, SeriesPoint, Subsystem, TelemetryProvider,
+    TelemetrySample, VerificationStatus, WorkloadResult, WorkloadTelemetryCapture,
+    compute_sample_stats, find_scenario, lookup_baseline, normalized_score,
     weighted_geometric_mean,
 };
 use std::collections::BTreeMap;
@@ -86,6 +87,18 @@ impl IterationMeasurement {
             extra_metrics: BTreeMap::new(),
         }
     }
+}
+
+/// Resolves the canonical `1000 pts` reference value for a built-in workload ID from
+/// `caliper_core`'s versioned baseline registry (`BASELINE_VERSION`).
+pub(crate) fn baseline_reference_value(workload_id: &str) -> f64 {
+    lookup_baseline(workload_id)
+        .unwrap_or_else(|| {
+            panic!(
+                "builtin workload '{workload_id}' is missing from caliper_core baseline registry"
+            )
+        })
+        .reference_value
 }
 
 pub trait Workload: Send + Sync {
@@ -389,12 +402,80 @@ pub fn run_scenario_with_telemetry(
         .collect();
     run_workload_plan(
         profile.id,
+        None,
+        None,
         &plan,
         label,
         tags,
         notes,
         hardware,
         config,
+        on_progress,
+        telemetry,
+    )
+}
+
+/// Runs a saved `CustomPreset` using its configured workload weights and returns a `BenchmarkBatch`
+/// tagged with `ScenarioId::Custom`, `preset_id`, `preset_name`, and `baseline_version`.
+pub fn run_custom_preset(
+    preset: &CustomPreset,
+    label: impl Into<String>,
+    tags: Vec<String>,
+    notes: impl Into<String>,
+    hardware: HardwareFingerprint,
+    config: &RunConfig,
+    on_progress: impl FnMut(&str, usize, usize),
+) -> BenchmarkBatch {
+    run_custom_preset_with_telemetry(
+        preset,
+        label,
+        tags,
+        notes,
+        hardware,
+        config,
+        on_progress,
+        None,
+    )
+    .batch
+}
+
+/// Runs a saved `CustomPreset` with optional live telemetry capture, applying the preset's
+/// normalized workload weights and optional `soak_duration_secs` fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn run_custom_preset_with_telemetry(
+    preset: &CustomPreset,
+    label: impl Into<String>,
+    tags: Vec<String>,
+    notes: impl Into<String>,
+    hardware: HardwareFingerprint,
+    config: &RunConfig,
+    on_progress: impl FnMut(&str, usize, usize),
+    telemetry: Option<&dyn TelemetryProvider>,
+) -> BatchRunOutput {
+    let normalized_preset = preset.normalized().unwrap_or_else(|_| preset.clone());
+    let plan: Vec<(String, f64)> = normalized_preset
+        .workloads
+        .iter()
+        .map(|w| (w.workload_id.clone(), w.weight))
+        .collect();
+    let effective_cfg = RunConfig {
+        soak_duration_secs: config
+            .soak_duration_secs
+            .or(normalized_preset.soak_duration_secs),
+        ..config.clone()
+    };
+    let preset_id = (!normalized_preset.id.is_empty()).then_some(normalized_preset.id);
+    let preset_name = (!normalized_preset.name.is_empty()).then_some(normalized_preset.name);
+    run_workload_plan(
+        ScenarioId::Custom,
+        preset_id,
+        preset_name,
+        &plan,
+        label,
+        tags,
+        notes,
+        hardware,
+        &effective_cfg,
         on_progress,
         telemetry,
     )
@@ -442,6 +523,8 @@ pub fn run_workloads_with_telemetry(
     let plan: Vec<(String, f64)> = workload_ids.iter().map(|id| (id.clone(), weight)).collect();
     run_workload_plan(
         ScenarioId::Custom,
+        None,
+        None,
         &plan,
         label,
         tags,
@@ -456,6 +539,8 @@ pub fn run_workloads_with_telemetry(
 #[allow(clippy::too_many_arguments)]
 fn run_workload_plan(
     scenario_id: ScenarioId,
+    preset_id: Option<String>,
+    preset_name: Option<String>,
     plan: &[(String, f64)],
     label: impl Into<String>,
     tags: Vec<String>,
@@ -496,6 +581,8 @@ fn run_workload_plan(
 
     let batch = build_batch(
         scenario_id,
+        preset_id,
+        preset_name,
         label.into(),
         tags,
         notes.into(),
@@ -565,6 +652,8 @@ fn collect_result_warnings(res: &WorkloadResult, warnings: &mut Vec<String>) {
 #[allow(clippy::too_many_arguments)]
 fn build_batch(
     scenario_id: ScenarioId,
+    preset_id: Option<String>,
+    preset_name: Option<String>,
     label: String,
     tags: Vec<String>,
     notes: String,
@@ -602,6 +691,9 @@ fn build_batch(
         results,
         composite_score,
         warnings,
+        baseline_version: Some(BASELINE_VERSION.to_string()),
+        preset_id,
+        preset_name,
     }
 }
 
@@ -1232,5 +1324,97 @@ mod tests {
             "expected clock stretching warning, got {:?}",
             out.batch.warnings
         );
+    }
+
+    #[test]
+    fn all_builtin_workloads_match_registered_core_baselines_one_to_one() {
+        let workloads = builtin_workloads();
+        let baselines = caliper_core::all_baselines();
+        assert_eq!(workloads.len(), baselines.len());
+
+        for w in &workloads {
+            let entry = lookup_baseline(w.id()).unwrap_or_else(|| {
+                panic!(
+                    "builtin workload '{}' missing from baseline registry",
+                    w.id()
+                )
+            });
+            assert_eq!(entry.unit, w.unit(), "unit mismatch for {}", w.id());
+            assert_eq!(
+                entry.direction,
+                w.direction(),
+                "direction mismatch for {}",
+                w.id()
+            );
+            assert_eq!(
+                entry.is_legacy,
+                w.is_legacy(),
+                "is_legacy mismatch for {}",
+                w.id()
+            );
+            assert!(
+                (w.reference_value() - entry.reference_value).abs() < 1e-12,
+                "reference_value mismatch for {}",
+                w.id()
+            );
+        }
+    }
+
+    #[test]
+    fn run_custom_preset_with_telemetry_applies_weights_and_populates_batch_metadata() {
+        use caliper_core::ScenarioWorkloadWeight;
+
+        let preset = CustomPreset {
+            id: "cpu-mem-quick".into(),
+            name: "CPU + Memory Quick".into(),
+            description: "Weighted custom suite".into(),
+            workloads: vec![
+                ScenarioWorkloadWeight {
+                    workload_id: "cpu.scalar_boost.v1".into(),
+                    weight: 0.75,
+                },
+                ScenarioWorkloadWeight {
+                    workload_id: "mem.stream_triad.v1".into(),
+                    weight: 0.25,
+                },
+            ],
+            default_iterations: 1,
+            cooldown_ms: 0,
+            soak_duration_secs: None,
+            created_at_utc: "2026-12-17T00:00:00Z".into(),
+            updated_at_utc: "2026-12-17T00:00:00Z".into(),
+        };
+        let cfg = RunConfig {
+            iterations: 1,
+            quick: true,
+            cooldown_ms: 0,
+            threads_override: Some(2),
+            ..RunConfig::default()
+        };
+
+        let out = run_custom_preset_with_telemetry(
+            &preset,
+            "preset-unit-test",
+            vec!["custom".into()],
+            "preset note",
+            HardwareFingerprint::default(),
+            &cfg,
+            |_, _, _| {},
+            None,
+        );
+        let batch = out.batch;
+        assert_eq!(batch.scenario_id, ScenarioId::Custom);
+        assert_eq!(batch.baseline_version.as_deref(), Some(BASELINE_VERSION));
+        assert_eq!(batch.preset_id.as_deref(), Some("cpu-mem-quick"));
+        assert_eq!(batch.preset_name.as_deref(), Some("CPU + Memory Quick"));
+        assert_eq!(batch.display_scenario(), "CPU + Memory Quick");
+        assert_eq!(batch.results.len(), 2);
+
+        let expected_composite = weighted_geometric_mean(&[
+            (batch.results[0].normalized_score, 0.75),
+            (batch.results[1].normalized_score, 0.25),
+        ])
+        .expect("composite score");
+        assert!((batch.composite_score.unwrap() - expected_composite).abs() < 1e-9);
     }
 }

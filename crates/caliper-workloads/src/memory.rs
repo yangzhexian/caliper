@@ -29,7 +29,7 @@ impl Workload for StreamTriadWorkload {
     }
 
     fn reference_value(&self) -> f64 {
-        50.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn run_iteration(&self, config: &RunConfig) -> IterationMeasurement {
@@ -145,7 +145,7 @@ impl Workload for PointerChaseLatencyWorkload {
     }
 
     fn reference_value(&self) -> f64 {
-        75.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn is_legacy(&self) -> bool {

@@ -21,6 +21,10 @@ pub struct ScenarioProfile {
 
 pub fn builtin_scenarios() -> Vec<ScenarioProfile> {
     vec![
+        // Gaming (sum = 1.00):
+        // Emphasizes GPU frame pacing (25%) + shader compute (20%) = 45% GPU,
+        // single-core boost (25%) + cache/RAM latency (20%) = 45% CPU/Mem responsiveness,
+        // and Q1T1 random 4K asset loading (10%) = 10% Storage.
         ScenarioProfile {
             id: ScenarioId::Gaming,
             name: "Gaming".to_string(),
@@ -37,6 +41,10 @@ pub fn builtin_scenarios() -> Vec<ScenarioProfile> {
             default_iterations: 3,
             cooldown_ms: 500,
         },
+        // Video Rendering & Content Creation (sum = 1.00):
+        // Balances CPU multi-core encode/render/FFT (20% + 20% + 10% = 50% CPU),
+        // GPU compute effects/color pipeline (20% GPU),
+        // sustained memory stream bandwidth (15% Memory), and 4K/8K sequential 1M scratch I/O (15% Storage).
         ScenarioProfile {
             id: ScenarioId::VideoRendering,
             name: "Video Rendering".to_string(),
@@ -54,6 +62,9 @@ pub fn builtin_scenarios() -> Vec<ScenarioProfile> {
             default_iterations: 3,
             cooldown_ms: 1000,
         },
+        // Scientific Computing & Parallel Simulation (sum = 1.00):
+        // Dedicated CPU+Memory HPC suite: FP64 SIMD DGEMM (30%) + complex FFT (20%) + thread scaling (20%) = 70% CPU,
+        // paired with STREAM Triad bandwidth (20%) + cache/DRAM latency ladder (10%) = 30% Memory.
         ScenarioProfile {
             id: ScenarioId::ScientificComputing,
             name: "Scientific Computing".to_string(),
@@ -70,6 +81,9 @@ pub fn builtin_scenarios() -> Vec<ScenarioProfile> {
             default_iterations: 3,
             cooldown_ms: 1000,
         },
+        // Deep Learning & Local AI (sum = 1.00):
+        // Prioritizes GPU Prefill FP16 GEMM (25%) + GPU VRAM Q4 Decode (25%) + VRAM bandwidth (15%) + PCIe transfer (10%) = 75% GPU,
+        // plus CPU RAM Q4 Decode offload (15% Memory) and high-QD DataLoader random 4K reads (10% Storage).
         ScenarioProfile {
             id: ScenarioId::DeepLearning,
             name: "Deep Learning & Local AI".to_string(),
@@ -87,6 +101,11 @@ pub fn builtin_scenarios() -> Vec<ScenarioProfile> {
             default_iterations: 3,
             cooldown_ms: 1000,
         },
+        // Overclock & Thermal Tuning (sum = 1.00):
+        // Balanced A/B/C tuning regression suite:
+        // CPU single-core boost (15%) + verified FP64 GEMM (20%) + verified FFT (15%) = 50% CPU,
+        // Memory STREAM bandwidth (15%) + latency ladder (10%) = 25% Memory (EXPO/timings sensitive),
+        // GPU FP32 compute (15%) + VRAM bandwidth (10%) = 25% GPU.
         ScenarioProfile {
             id: ScenarioId::OverclockTuning,
             name: "Overclock & Tuning".to_string(),

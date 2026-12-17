@@ -334,6 +334,28 @@ pub struct BenchmarkBatch {
     pub composite_score: Option<f64>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Reference baseline registry version used to compute persisted normalized scores (e.g. `"caliper-ref-2026-v1"`).
+    /// Absent (`None`) in legacy M0–M4 v1 batches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_version: Option<String>,
+    /// Optional custom preset ID when executed via a saved `CustomPreset`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
+    /// Optional human-readable custom preset name when executed via a saved `CustomPreset`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_name: Option<String>,
+}
+
+impl BenchmarkBatch {
+    /// Returns the custom preset name when present and non-empty, otherwise falls back to
+    /// the canonical `scenario_id` string.
+    pub fn display_scenario(&self) -> &str {
+        self.preset_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.scenario_id.as_str())
+    }
 }
 
 #[cfg(test)]
@@ -420,5 +442,42 @@ mod tests {
         for invalid in ["", "  ", "nvme", "network", "all", "cpu,storage"] {
             assert_eq!(Subsystem::parse(invalid), None, "invalid={invalid}");
         }
+    }
+
+    #[test]
+    fn deserializes_legacy_v1_benchmark_batch_without_baseline_or_preset_fields() {
+        let legacy_batch_json = r#"{
+            "schema_version": 1,
+            "id": "20261214-160000-leg1",
+            "label": "Legacy M4 Batch",
+            "tags": ["bios:1402"],
+            "notes": "Recorded before WP-501",
+            "scenario_id": "overclock_tuning",
+            "created_at_utc": "2026-12-14T08:00:00Z",
+            "app_version": "0.1.0",
+            "hardware": {
+                "cpu_model": "AMD Ryzen 9 9950X",
+                "physical_cores": 16,
+                "logical_processors": 32,
+                "bios_version": "1402"
+            },
+            "results": [],
+            "composite_score": 1820.5,
+            "warnings": []
+        }"#;
+
+        let batch: BenchmarkBatch =
+            serde_json::from_str(legacy_batch_json).expect("legacy v1 batch json");
+        assert_eq!(batch.schema_version, SCHEMA_VERSION);
+        assert_eq!(batch.id, "20261214-160000-leg1");
+        assert_eq!(batch.baseline_version, None);
+        assert_eq!(batch.preset_id, None);
+        assert_eq!(batch.preset_name, None);
+        assert_eq!(batch.display_scenario(), "overclock_tuning");
+
+        let reserialized = serde_json::to_string(&batch).expect("serialize batch");
+        assert!(!reserialized.contains("baseline_version"));
+        assert!(!reserialized.contains("preset_id"));
+        assert!(!reserialized.contains("preset_name"));
     }
 }

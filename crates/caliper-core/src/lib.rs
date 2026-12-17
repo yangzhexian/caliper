@@ -1,12 +1,19 @@
+pub mod baselines;
 pub mod compare;
 pub mod config;
 pub mod data_dir;
 pub mod model;
+pub mod presets;
 pub mod scenarios;
 pub mod stats;
 pub mod storage;
 pub mod telemetry;
 
+pub use baselines::{
+    BASELINE_REFERENCE_PROFILE, BASELINE_REFERENCE_SPEC, BASELINE_VERSION,
+    BaselineReferenceProfile, WORKLOAD_BASELINES, WorkloadBaseline, all_baselines, lookup_baseline,
+    recompute_composite_score, recompute_normalized_score,
+};
 pub use compare::{
     BatchDelta, ComparisonReport, HardwareDiffItem, Significance, WorkloadComparisonRow,
     compare_batches, diff_hardware, hardware_fingerprint_entries,
@@ -25,6 +32,7 @@ pub use model::{
     ScoreDirection, SeriesPoint, Subsystem, TelemetrySample, TelemetrySummary, VerificationStatus,
     WorkloadResult,
 };
+pub use presets::{CustomPreset, PresetCatalog, PresetError, PresetStore};
 pub use scenarios::{ScenarioProfile, ScenarioWorkloadWeight, builtin_scenarios, find_scenario};
 pub use stats::{compute_sample_stats, normalized_score, weighted_geometric_mean};
 pub use storage::{BatchStore, StorageError};

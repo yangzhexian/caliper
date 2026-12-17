@@ -42,7 +42,7 @@ impl Workload for Seq1mQ8T1Workload {
     }
 
     fn reference_value(&self) -> f64 {
-        3500.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn run_warmup(&self, config: &RunConfig) {
@@ -80,7 +80,7 @@ impl Workload for Seq1mQ1T1Workload {
     }
 
     fn reference_value(&self) -> f64 {
-        2000.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn run_warmup(&self, config: &RunConfig) {
@@ -118,7 +118,7 @@ impl Workload for Rnd4kQ32T16Workload {
     }
 
     fn reference_value(&self) -> f64 {
-        250_000.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn run_warmup(&self, config: &RunConfig) {
@@ -156,7 +156,7 @@ impl Workload for Rnd4kQ1T1Workload {
     }
 
     fn reference_value(&self) -> f64 {
-        18_000.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn run_warmup(&self, config: &RunConfig) {
@@ -194,7 +194,7 @@ impl Workload for Mixed70r30w4kWorkload {
     }
 
     fn reference_value(&self) -> f64 {
-        120_000.0
+        crate::baseline_reference_value(self.id())
     }
 
     fn run_warmup(&self, config: &RunConfig) {

@@ -1,8 +1,8 @@
 use caliper_core::{
-    BenchmarkBatch, ComparisonReport, HardwareFingerprint, MetricUnit, SCHEMA_VERSION, ScenarioId,
-    ScoreDirection, SeriesPoint, Subsystem, TelemetrySample, TelemetrySummary, VerificationStatus,
-    WorkloadResult, compare_batches, compute_sample_stats, normalized_score,
-    weighted_geometric_mean,
+    BASELINE_VERSION, BenchmarkBatch, ComparisonReport, HardwareFingerprint, MetricUnit,
+    SCHEMA_VERSION, ScenarioId, ScoreDirection, SeriesPoint, Subsystem, TelemetrySample,
+    TelemetrySummary, VerificationStatus, WorkloadResult, compare_batches, compute_sample_stats,
+    lookup_baseline, normalized_score, weighted_geometric_mean,
 };
 use std::collections::BTreeMap;
 
@@ -40,6 +40,9 @@ fn make_workload_result(
 ) -> WorkloadResult {
     let samples = vec![val * 0.996, val, val * 1.004];
     let summary = compute_sample_stats(&samples);
+    let ref_v = lookup_baseline(wid)
+        .map(|b| b.reference_value)
+        .unwrap_or(ref_v);
     WorkloadResult {
         workload_id: wid.into(),
         display_name: name.into(),
@@ -294,6 +297,9 @@ fn build_sample_batch(spec: &SampleTuningSpec) -> BenchmarkBatch {
         results,
         composite_score: composite,
         warnings: vec![],
+        baseline_version: Some(BASELINE_VERSION.into()),
+        preset_id: None,
+        preset_name: None,
     }
 }
 

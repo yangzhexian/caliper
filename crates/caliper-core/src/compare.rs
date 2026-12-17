@@ -1,3 +1,4 @@
+use crate::baselines::{BASELINE_VERSION, recompute_composite_score, recompute_normalized_score};
 use crate::model::{
     BenchmarkBatch, HardwareFingerprint, MetricUnit, ScoreDirection, Subsystem, WorkloadResult,
 };
@@ -126,6 +127,40 @@ pub fn compare_batches(batches: &[BenchmarkBatch], baseline_id: &str) -> Option<
 
     let mut rows = Vec::new();
     let mut warnings = Vec::new();
+
+    // Detect cross-baseline comparison (e.g. legacy `None` mixed with `caliper-ref-2026-v1`).
+    // When baselines differ, recompute all per-workload scores, Perf/Watt, and composite scores
+    // from raw `summary.primary()` values under the active `BASELINE_VERSION` so identical
+    // hardware measurements never produce artificial score deltas.
+    let first_baseline_ver = batches[0].baseline_version.as_deref();
+    let has_baseline_mismatch = batches
+        .iter()
+        .any(|b| b.baseline_version.as_deref() != first_baseline_ver);
+    if has_baseline_mismatch {
+        let mut distinct_versions: Vec<&str> = Vec::new();
+        for b in batches {
+            let label = b
+                .baseline_version
+                .as_deref()
+                .unwrap_or("legacy/unversioned");
+            if !distinct_versions.contains(&label) {
+                distinct_versions.push(label);
+            }
+        }
+        warnings.push(format!(
+            "Baseline version mismatch across compared batches ({}); scores, composite scores, and Perf/Watt were recomputed from raw measurements under '{BASELINE_VERSION}' for consistent comparison.",
+            distinct_versions.join(" vs ")
+        ));
+    }
+
+    let effective_score = |res: &WorkloadResult| -> f64 {
+        if has_baseline_mismatch {
+            recompute_normalized_score(res)
+        } else {
+            res.normalized_score
+        }
+    };
+
     for wid in &workload_order {
         let Some(&(display_name, subsystem, unit, direction)) = workload_meta.get(wid) else {
             continue;
@@ -135,7 +170,8 @@ pub fn compare_batches(batches: &[BenchmarkBatch], baseline_id: &str) -> Option<
         };
         let base_val = base_res.summary.primary();
         let base_cv = base_res.summary.cv_percent;
-        let base_ppw = base_res.perf_per_watt();
+        let base_score = effective_score(base_res);
+        let base_ppw = perf_per_watt_for_score(base_res, base_score);
         let base_peak_temp = base_res.peak_temp_c();
 
         let mut entries = Vec::new();
@@ -180,7 +216,8 @@ pub fn compare_batches(batches: &[BenchmarkBatch], baseline_id: &str) -> Option<
                 if let Some(msg) = stretch_warning {
                     warnings.push(msg);
                 }
-                let perf_per_watt = res.perf_per_watt();
+                let norm_score = effective_score(res);
+                let perf_per_watt = perf_per_watt_for_score(res, norm_score);
                 let perf_per_watt_delta_percent =
                     compute_perf_per_watt_delta(idx == base_idx, base_ppw, perf_per_watt);
                 let avg_power_w = res.avg_power_w();
@@ -192,7 +229,7 @@ pub fn compare_batches(batches: &[BenchmarkBatch], baseline_id: &str) -> Option<
                     batch_id: batch.id.clone(),
                     batch_label: batch.label.clone(),
                     value: val,
-                    normalized_score: res.normalized_score,
+                    normalized_score: norm_score,
                     cv_percent: res.summary.cv_percent,
                     delta_percent,
                     significance,
@@ -219,11 +256,20 @@ pub fn compare_batches(batches: &[BenchmarkBatch], baseline_id: &str) -> Option<
         });
     }
 
-    let base_comp = baseline.composite_score;
+    let effective_composite = |b: &BenchmarkBatch| -> Option<f64> {
+        if has_baseline_mismatch {
+            recompute_composite_score(b, None).or(b.composite_score)
+        } else {
+            b.composite_score
+        }
+    };
+
+    let base_comp = effective_composite(baseline);
     let composite_deltas = batches
         .iter()
         .map(|b| {
-            let delta = match (base_comp, b.composite_score) {
+            let cur_comp = effective_composite(b);
+            let delta = match (base_comp, cur_comp) {
                 (Some(base), Some(cur)) if b.id != baseline.id => Some(relative_delta_percent(
                     base,
                     cur,
@@ -232,7 +278,7 @@ pub fn compare_batches(batches: &[BenchmarkBatch], baseline_id: &str) -> Option<
                 (Some(_), Some(_)) => Some(0.0),
                 _ => None,
             };
-            (b.id.clone(), b.label.clone(), b.composite_score, delta)
+            (b.id.clone(), b.label.clone(), cur_comp, delta)
         })
         .collect();
 
@@ -256,6 +302,15 @@ pub fn compare_batches(batches: &[BenchmarkBatch], baseline_id: &str) -> Option<
         hardware_diffs,
         warnings,
     })
+}
+
+fn perf_per_watt_for_score(res: &WorkloadResult, score: f64) -> Option<f64> {
+    let watts = res.avg_power_w()?;
+    if watts > 1.0 && score.is_finite() {
+        Some(score / watts)
+    } else {
+        None
+    }
 }
 
 fn compute_perf_per_watt_delta(
@@ -479,6 +534,9 @@ mod tests {
             ],
             composite_score: Some(1000.0 + gemm),
             warnings: vec![],
+            baseline_version: None,
+            preset_id: None,
+            preset_name: None,
         }
     }
 
@@ -700,5 +758,130 @@ mod tests {
         assert_eq!(diffs[3].target_value, "96.00");
         assert_eq!(diffs[6].baseline_value, "ASUSTeK TUF B850M-PLUS");
         assert_eq!(diffs[6].target_value, "MSI MAG X870E TOMAHAWK");
+    }
+
+    #[test]
+    fn cross_baseline_comparison_warns_and_eliminates_artificial_score_deltas() {
+        use crate::model::TelemetrySummary;
+
+        // Legacy batch (baseline_version = None) recorded with old pre-calibration reference values:
+        // gpu.frame_pacing_sim.v1 @ 900 FPS scored 5000 pts (old ref 180), cpu.fp64_gemm_mt.v2 @ 900 GFLOP/s scored 3000 pts (old ref 300).
+        let legacy_gemm = WorkloadResult {
+            workload_id: "cpu.fp64_gemm_mt.v2".into(),
+            display_name: "CPU Multi-Core FP64 GEMM (SIMD Verified)".into(),
+            subsystem: Subsystem::Cpu,
+            unit: MetricUnit::Gflops,
+            direction: ScoreDirection::HigherIsBetter,
+            samples: vec![900.0, 900.0, 900.0],
+            summary: compute_sample_stats(&[900.0, 900.0, 900.0]),
+            normalized_score: 3000.0, // stale pre-calibration score
+            duration_ms: 1000,
+            verification: VerificationStatus::Passed {
+                checksum: "ok".into(),
+            },
+            started_at_utc: None,
+            ended_at_utc: None,
+            telemetry: Some(TelemetrySummary {
+                avg_cpu_power_w: Some(180.0),
+                ..Default::default()
+            }),
+            series_points: vec![],
+            attributes: BTreeMap::new(),
+            extra_metrics: BTreeMap::new(),
+        };
+        let legacy_frame = WorkloadResult {
+            workload_id: "gpu.frame_pacing_sim.v1".into(),
+            display_name: "GPU Frame Pacing Simulation (Multi-Frame)".into(),
+            subsystem: Subsystem::Gpu,
+            unit: MetricUnit::Fps,
+            direction: ScoreDirection::HigherIsBetter,
+            samples: vec![900.0, 900.0, 900.0],
+            summary: compute_sample_stats(&[900.0, 900.0, 900.0]),
+            normalized_score: 5000.0, // stale inflated pre-calibration score
+            duration_ms: 400,
+            verification: VerificationStatus::Passed {
+                checksum: "ok".into(),
+            },
+            started_at_utc: None,
+            ended_at_utc: None,
+            telemetry: Some(TelemetrySummary {
+                avg_gpu_power_w: Some(200.0),
+                ..Default::default()
+            }),
+            series_points: vec![],
+            attributes: BTreeMap::new(),
+            extra_metrics: BTreeMap::new(),
+        };
+
+        let legacy_batch = BenchmarkBatch {
+            schema_version: SCHEMA_VERSION,
+            id: "b-legacy".into(),
+            label: "Legacy Pre-501".into(),
+            tags: vec![],
+            notes: String::new(),
+            scenario_id: ScenarioId::Custom,
+            created_at_utc: "2026-12-14T08:00:00Z".into(),
+            app_version: "0.1.0".into(),
+            hardware: HardwareFingerprint::default(),
+            results: vec![legacy_gemm.clone(), legacy_frame.clone()],
+            composite_score: Some(3872.98), // stale pre-calibration composite
+            warnings: vec![],
+            baseline_version: None,
+            preset_id: None,
+            preset_name: None,
+        };
+
+        // Calibrated batch with the EXACT same raw physical measurements & power, scored under caliper-ref-2026-v1.
+        let mut new_gemm = legacy_gemm;
+        new_gemm.normalized_score = recompute_normalized_score(&new_gemm);
+        let mut new_frame = legacy_frame;
+        new_frame.normalized_score = recompute_normalized_score(&new_frame);
+        let new_batch = BenchmarkBatch {
+            schema_version: SCHEMA_VERSION,
+            id: "b-new".into(),
+            label: "Calibrated 2026-v1".into(),
+            tags: vec![],
+            notes: String::new(),
+            scenario_id: ScenarioId::Custom,
+            created_at_utc: "2026-12-17T08:00:00Z".into(),
+            app_version: "0.1.0".into(),
+            hardware: HardwareFingerprint::default(),
+            results: vec![new_gemm, new_frame],
+            composite_score: Some((2000.0_f64 * 1000.0).sqrt()),
+            warnings: vec![],
+            baseline_version: Some(BASELINE_VERSION.into()),
+            preset_id: None,
+            preset_name: None,
+        };
+
+        let report = compare_batches(&[legacy_batch, new_batch], "b-legacy").unwrap();
+
+        // Emits a clear baseline mismatch warning.
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("Baseline version mismatch"));
+        assert!(report.warnings[0].contains("legacy/unversioned"));
+        assert!(report.warnings[0].contains(BASELINE_VERSION));
+
+        // Per-workload normalized scores, raw deltas, and Perf/Watt deltas are strictly 0.0%.
+        assert_eq!(report.rows.len(), 2);
+        for row in &report.rows {
+            let base = &row.entries[0];
+            let target = &row.entries[1];
+            assert!((base.normalized_score - target.normalized_score).abs() < 1e-9);
+            assert!(target.delta_percent.abs() < 1e-12);
+            assert_eq!(target.significance, Significance::WithinNoise);
+            assert!((base.perf_per_watt.unwrap() - target.perf_per_watt.unwrap()).abs() < 1e-9);
+            assert!(target.perf_per_watt_delta_percent.unwrap().abs() < 1e-12);
+        }
+        // GEMM 900 / 450 * 1000 = 2000; Frame Pacing 900 / 900 * 1000 = 1000.
+        assert!((report.rows[0].entries[0].normalized_score - 2000.0).abs() < 1e-9);
+        assert!((report.rows[1].entries[0].normalized_score - 1000.0).abs() < 1e-9);
+
+        // Composite scores are recomputed identically and composite Delta is strictly 0.0%.
+        let (_, _, base_comp, base_delta) = &report.composite_deltas[0];
+        let (_, _, new_comp, new_delta) = &report.composite_deltas[1];
+        assert!((base_comp.unwrap() - new_comp.unwrap()).abs() < 1e-9);
+        assert!(base_delta.unwrap().abs() < 1e-12);
+        assert!(new_delta.unwrap().abs() < 1e-12);
     }
 }
