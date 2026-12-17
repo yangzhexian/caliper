@@ -84,7 +84,9 @@
   - **人工验收反馈与 UI 重构打磨**：修复侧边栏宽度抖动、切换 Base 导致排版变动、雷达图超出视口溢出等问题；将默认数据目录迁移至应用安装目录；新增自绘顶部窗口标题栏与独立中/英语言切换（消除中英混排）；分数 points 统一整数展示；全面精简冗余信息并提升整体视觉层次与现代质感。
 - [x] **WP-405** `fix(desktop): simplify titlebar, anchor settings in sidebar footer, and silence startup console`
   - **二轮人工验收细化打磨**：移除标题栏右上角主题切换按钮（统一在设置页切换）与左上角当前模块名（仅保留应用图标与名称）；将「设置」入口移至左侧导航栏底部并移除原有左下角硬件/批次文字；将应用启动及硬件指纹采集时的命令行子进程弹窗改为后台完全静默运行。
-- **M4 验收标准**：应用在 120 FPS 下流畅响应，静止时内存占用 < 80 MB、CPU 占用 < 0.5%；图表交互无卡顿，支持暗/亮主题切换；通过人工试用验收清单并闭环 WP-404 / WP-405 反馈修复。
+- [x] **WP-406** `refactor(telemetry): replace PowerShell fingerprint with native Win32 APIs`
+  - **消除安全软件误报（火绒「隐藏执行 PowerShell」）**：彻底移除 `caliper-telemetry` 中的 `powershell.exe` 子进程硬件指纹采集，改用进程内纯原生 Win32 API（SMBIOS `GetSystemFirmwareTable`、注册表、`GetLogicalProcessorInformationEx`、`GetPhysicallyInstalledSystemMemory`、DXGI、SetupAPI、`powrprof`）实现全部 13 项硬件指纹零子进程、零特权、毫秒级采集。
+- **M4 验收标准**：应用在 120 FPS 下流畅响应，静止时内存占用 < 80 MB、CPU 占用 < 0.5%；图表交互无卡顿，支持暗/亮主题切换；通过人工试用验收清单并闭环 WP-404 / WP-405 / WP-406 反馈修复（零弹窗、零杀软误报）。
 
 ---
 
