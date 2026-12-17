@@ -104,6 +104,36 @@ pub fn collect_hardware_fingerprint() -> HardwareFingerprint {
     }
 }
 
+/// Win32 process creation flag that suppresses console window allocation for child processes.
+#[cfg(target_os = "windows")]
+pub const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Builds a background [`Command`] on Windows that never creates a visible console window.
+#[cfg(target_os = "windows")]
+pub fn silent_windows_command(program: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW)
+        .stdin(Stdio::null());
+    cmd
+}
+
+#[cfg(target_os = "windows")]
+fn windows_fingerprint_command(script: &str) -> Command {
+    let mut cmd = silent_windows_command("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        script,
+    ]);
+    cmd
+}
+
 #[cfg(target_os = "windows")]
 fn collect_windows_fingerprint() -> Option<HardwareFingerprint> {
     const SCRIPT: &str = r#"
@@ -132,13 +162,11 @@ $obj = [PSCustomObject]@{
     os_version = "$($os.Caption) ($($os.Version))"
     power_plan = $scheme.Trim()
 }
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $obj | ConvertTo-Json -Compress
 "#;
 
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .output()
-        .ok()?;
+    let output = windows_fingerprint_command(SCRIPT).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -170,5 +198,61 @@ mod tests {
         let fp = collect_hardware_fingerprint();
         assert!(!fp.cpu_model.is_empty());
         assert!(fp.logical_processors >= 1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_fingerprint_command_uses_hidden_noninteractive_powershell() {
+        assert_eq!(WINDOWS_CREATE_NO_WINDOW, 0x0800_0000);
+        let cmd = windows_fingerprint_command("Write-Output 'ok'");
+        assert_eq!(cmd.get_program(), "powershell");
+        let args: Vec<&str> = cmd.get_args().filter_map(|a| a.to_str()).collect();
+        assert_eq!(
+            args,
+            vec![
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Write-Output 'ok'",
+            ]
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn silent_windows_command_runs_without_visible_window() {
+        const PROBE: &str = r#"
+$sig = '[DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow(); [DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr hWnd);'
+$w = Add-Type -MemberDefinition $sig -Name 'CaliperWinProbe' -Namespace 'Win32' -PassThru
+$h = $w::GetConsoleWindow()
+$visible = if ($h -eq [System.IntPtr]::Zero) { $false } else { $w::IsWindowVisible($h) }
+$main = [System.Diagnostics.Process]::GetCurrentProcess().MainWindowHandle
+Write-Output ("visible={0};main={1}" -f $visible, $main)
+"#;
+        let output = windows_fingerprint_command(PROBE)
+            .output()
+            .expect("silent powershell probe should execute");
+        assert!(
+            output.status.success(),
+            "probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stdout.trim(), "visible=False;main=0");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_fingerprint_collects_host_metadata_silently() {
+        let fp = collect_windows_fingerprint().expect("windows CIM fingerprint should succeed");
+        assert!(!fp.cpu_model.is_empty());
+        assert!(fp.physical_cores >= 1);
+        assert!(fp.logical_processors >= fp.physical_cores);
+        assert!(fp.memory_total_gib > 0.0);
+        assert!(!fp.os_version.is_empty());
+        assert!(!fp.os_version.contains('\u{FFFD}'));
+        assert!(!fp.power_plan.contains('\u{FFFD}'));
     }
 }
