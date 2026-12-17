@@ -19,7 +19,6 @@ use caliper_view_logic::{
     sample_telemetry_streams, sample_tuning_batches, scenario_title, trf,
 };
 use caliper_workloads::RunConfig;
-use gpui_kit::component::button::*;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement;
@@ -32,6 +31,14 @@ use std::sync::{Arc, Mutex};
 pub const MIN_COMPARE_BATCHES: usize = 2;
 pub const MAX_COMPARE_BATCHES: usize = 6;
 const DEFAULT_COMPARE_COUNT: usize = 4;
+
+const PRIMARY_NAV_ITEMS: [(&str, IconName, ActiveTab); 3] = [
+    ("nav-run", IconName::Play, ActiveTab::Run),
+    ("nav-compare", IconName::ChartPie, ActiveTab::Compare),
+    ("nav-batches", IconName::Inbox, ActiveTab::Batches),
+];
+const FOOTER_NAV_ITEM: (&str, IconName, ActiveTab) =
+    ("nav-settings", IconName::Settings, ActiveTab::Settings);
 
 /// Command line options forwarded from `main`.
 #[derive(Debug, Clone, Default)]
@@ -980,15 +987,6 @@ impl CaliperApp {
         cx.notify();
     }
 
-    pub fn toggle_dark_light(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = if cx.theme().is_dark() {
-            ThemePreference::Light
-        } else {
-            ThemePreference::Dark
-        };
-        self.set_theme_preference(next, window, cx);
-    }
-
     pub fn set_language_preference(
         &mut self,
         pref: LanguagePreference,
@@ -1278,14 +1276,11 @@ impl CaliperApp {
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let lang = self.lang;
         let theme = cx.theme();
-        let is_dark = theme.is_dark();
-        let (bar_bg, bar_border, fg, muted, primary, primary_fg) = (
+        let (bar_bg, bar_border, fg, primary, primary_fg) = (
             theme.sidebar,
             theme.sidebar_border,
             theme.foreground,
-            theme.muted_foreground,
             theme.primary,
             theme.primary_foreground,
         );
@@ -1313,97 +1308,80 @@ impl CaliperApp {
                     .text_sm()
                     .font_semibold()
                     .text_color(fg),
-            )
-            .child(div().text_sm().text_color(muted.opacity(0.6)).child("/"))
-            .child(
-                Label::new(self.active_tab.title(lang))
-                    .text_sm()
-                    .text_color(muted),
             );
-
-        let theme_btn = Button::new("titlebar-theme-toggle")
-            .ghost()
-            .small()
-            .icon(if is_dark {
-                IconName::Sun
-            } else {
-                IconName::Moon
-            })
-            .tooltip(if is_dark {
-                t(lang, "Switch to light theme")
-            } else {
-                t(lang, "Switch to dark theme")
-            })
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_dark_light(window, cx)));
 
         TitleBar::new()
             .h(px(TITLE_BAR_HEIGHT))
             .bg(bar_bg)
             .border_color(bar_border)
             .child(brand)
-            .child(div().h_flex().items_center().pr_1().child(theme_btn))
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_nav_item(
+        &self,
+        id: &'static str,
+        icon: IconName,
+        tab: ActiveTab,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let lang = self.lang;
         let theme = cx.theme();
-        let (bg, border, fg, accent, accent_fg, muted, primary) = (
-            theme.sidebar,
-            theme.sidebar_border,
+        let (fg, accent, accent_fg, primary) = (
             theme.sidebar_foreground,
             theme.sidebar_accent,
             theme.sidebar_accent_foreground,
-            theme.muted_foreground,
             theme.primary,
         );
 
-        let nav_items = [
-            ("nav-run", IconName::Play, ActiveTab::Run),
-            ("nav-compare", IconName::ChartPie, ActiveTab::Compare),
-            ("nav-batches", IconName::Inbox, ActiveTab::Batches),
-            ("nav-settings", IconName::Settings, ActiveTab::Settings),
-        ];
+        let active = self.active_tab == tab;
+        let mut item = div()
+            .id(id)
+            .h_flex()
+            .items_center()
+            .gap_2p5()
+            .h(px(34.0))
+            .px_3()
+            .rounded_md()
+            .cursor_pointer()
+            .text_sm()
+            .child(Icon::new(icon).small())
+            .child(tab.title(lang));
+        item = if active {
+            item.bg(accent).text_color(accent_fg).font_medium().child(
+                div()
+                    .ml_auto()
+                    .flex_none()
+                    .w(px(3.0))
+                    .h(px(14.0))
+                    .rounded_full()
+                    .bg(primary),
+            )
+        } else {
+            item.text_color(fg.opacity(0.72))
+                .hover(move |s| s.bg(accent.opacity(0.55)).text_color(fg))
+        };
+        item.on_click(cx.listener(move |this, _, _, cx| {
+            this.active_tab = tab;
+            cx.notify();
+        }))
+    }
 
-        let mut nav = div().v_flex().gap_0p5();
-        for (id, icon, tab) in nav_items {
-            let active = self.active_tab == tab;
-            let mut item = div()
-                .id(id)
-                .h_flex()
-                .items_center()
-                .gap_2p5()
-                .h(px(34.0))
-                .px_3()
-                .rounded_md()
-                .cursor_pointer()
-                .text_sm()
-                .child(Icon::new(icon).small())
-                .child(tab.title(lang));
-            item = if active {
-                item.bg(accent).text_color(accent_fg).font_medium().child(
-                    div()
-                        .ml_auto()
-                        .flex_none()
-                        .w(px(3.0))
-                        .h(px(14.0))
-                        .rounded_full()
-                        .bg(primary),
-                )
-            } else {
-                item.text_color(fg.opacity(0.72))
-                    .hover(move |s| s.bg(accent.opacity(0.55)).text_color(fg))
-            };
-            nav = nav.child(item.on_click(cx.listener(move |this, _, _, cx| {
-                this.active_tab = tab;
-                cx.notify();
-            })));
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (bg, border) = (theme.sidebar, theme.sidebar_border);
+
+        let mut primary_nav = div().v_flex().gap_0p5();
+        for (id, icon, tab) in PRIMARY_NAV_ITEMS {
+            primary_nav = primary_nav.child(self.render_nav_item(id, icon, tab, cx));
         }
 
-        let cpu_line = if self.hardware_ready && !self.hardware.cpu_model.trim().is_empty() {
-            crate::ui::ellipsize(self.hardware.cpu_model.trim(), 26)
-        } else {
-            t(lang, "Detecting hardware…").to_string()
-        };
+        let (settings_id, settings_icon, settings_tab) = FOOTER_NAV_ITEM;
+        let footer_nav = div()
+            .v_flex()
+            .pt_2()
+            .border_t_1()
+            .border_color(border.opacity(0.6))
+            .child(self.render_nav_item(settings_id, settings_icon, settings_tab, cx));
 
         div()
             .v_flex()
@@ -1416,29 +1394,8 @@ impl CaliperApp {
             .bg(bg)
             .border_r_1()
             .border_color(border)
-            .child(nav)
-            .child(
-                div()
-                    .v_flex()
-                    .gap_1()
-                    .px_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(fg.opacity(0.85))
-                            .overflow_hidden()
-                            .child(cpu_line),
-                    )
-                    .child(div().text_xs().text_color(muted).child(tf(
-                        lang,
-                        "{0} cores / {1} threads · {2} batches",
-                        &[
-                            &self.hardware.physical_cores,
-                            &self.hardware.logical_processors,
-                            &self.persisted_batches.len(),
-                        ],
-                    ))),
-            )
+            .child(primary_nav)
+            .child(footer_nav)
     }
 }
 
@@ -1666,9 +1623,25 @@ pub fn apply_theme_preference(pref: ThemePreference, window: &mut Window, cx: &m
 mod tests {
     // Explicit imports: a glob of `super::*` would pull GPUI's `test` macro over `#[test]`.
     use super::{
-        ActiveTab, CompareChartMode, Lang, Notice, SmokeStep, ThemePreference,
-        build_smoke_walkthrough_steps,
+        ActiveTab, CompareChartMode, FOOTER_NAV_ITEM, Lang, Notice, PRIMARY_NAV_ITEMS, SmokeStep,
+        ThemePreference, build_smoke_walkthrough_steps,
     };
+
+    #[test]
+    fn sidebar_places_core_tabs_at_top_and_settings_in_footer() {
+        let primary_tabs: Vec<ActiveTab> = PRIMARY_NAV_ITEMS.iter().map(|(_, _, t)| *t).collect();
+        assert_eq!(
+            primary_tabs,
+            vec![ActiveTab::Run, ActiveTab::Compare, ActiveTab::Batches]
+        );
+        assert_eq!(FOOTER_NAV_ITEM.2, ActiveTab::Settings);
+        assert!(!primary_tabs.contains(&ActiveTab::Settings));
+
+        let mut ids: Vec<&str> = PRIMARY_NAV_ITEMS.iter().map(|(id, _, _)| *id).collect();
+        ids.push(FOOTER_NAV_ITEM.0);
+        let unique: std::collections::HashSet<&str> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), 4);
+    }
 
     #[test]
     fn smoke_walkthrough_covers_both_languages_themes_pages_and_charts() {
