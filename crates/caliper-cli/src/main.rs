@@ -1,7 +1,8 @@
 use caliper_core::{
-    BatchStore, MetricUnit, ScenarioId, Subsystem, TelemetryProvider, TelemetrySummary,
-    VerificationStatus, WorkloadResult, builtin_scenarios, compare_batches, default_data_dir,
-    find_scenario,
+    BASELINE_REFERENCE_PROFILE, BASELINE_VERSION, BatchStore, CustomPreset, MetricUnit,
+    PresetStore, ScenarioId, ScenarioWorkloadWeight, ScoreDirection, Subsystem, TelemetryProvider,
+    TelemetrySummary, VerificationStatus, WorkloadResult, all_baselines, builtin_scenarios,
+    compare_batches, default_data_dir, find_scenario,
 };
 use caliper_telemetry::{
     ARGUS_HIST_SOURCE, CorrelateOptions, DEFAULT_WINDOW_TOLERANCE_MS, HWINFO_CSV_SOURCE,
@@ -11,8 +12,8 @@ use caliper_telemetry::{
 };
 use caliper_view_logic::{format_points_number, render_comparison_text};
 use caliper_workloads::{
-    RunConfig, active_workloads_for_subsystems, find_workload, run_scenario_with_telemetry,
-    run_workloads_with_telemetry,
+    RunConfig, active_workloads_for_subsystems, find_workload, run_custom_preset_with_telemetry,
+    run_scenario_with_telemetry, run_workloads_with_telemetry,
 };
 use std::env;
 use std::path::PathBuf;
@@ -27,6 +28,8 @@ fn main() -> ExitCode {
 
     let result = match args[0].as_str() {
         "scenarios" => cmd_scenarios(),
+        "baselines" => cmd_baselines(&args[1..]),
+        "presets" => cmd_presets(&args[1..]),
         "inspect" => cmd_inspect(),
         "telemetry" => cmd_telemetry(&args[1..]),
         "run" => cmd_run(&args[1..]),
@@ -51,9 +54,14 @@ fn print_usage() {
          \n\
          USAGE:\n\
          \x20 caliper-cli scenarios\n\
+         \x20 caliper-cli baselines [--all]\n\
+         \x20 caliper-cli presets list [--data-dir <dir>]\n\
+         \x20 caliper-cli presets show <id_or_name> [--data-dir <dir>]\n\
+         \x20 caliper-cli presets create --name <name> (--workloads <id[:weight],...> | --from-scenario <id>) [--desc <text>] [--iterations N] [--cooldown-ms N] [--soak-secs N] [--data-dir <dir>]\n\
+         \x20 caliper-cli presets delete <id_or_name> [--data-dir <dir>]\n\
          \x20 caliper-cli inspect\n\
          \x20 caliper-cli telemetry [--gpu <name>]\n\
-         \x20 caliper-cli run [--scenario <id> | --workload <id1,id2>] [--subsystem <list>] [--storage-dir <dir>] [--gpu <name>] --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--threads N] [--soak-secs N] [--quick] [--no-telemetry] [--data-dir <dir>]\n\
+         \x20 caliper-cli run [--scenario <id> | --preset <id_or_name> | --workload <id1,id2>] [--subsystem <list>] [--storage-dir <dir>] [--gpu <name>] --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--threads N] [--soak-secs N] [--quick] [--no-telemetry] [--data-dir <dir>]\n\
          \x20 caliper-cli list [--data-dir <dir>]\n\
          \x20 caliper-cli compare [--baseline <id>] [--all | <id1> <id2> ...] [--data-dir <dir>]\n\
          \x20 caliper-cli import-telemetry --batch <id|latest> (--argus <auto|path> | --hwinfo <csv_path>) [--tz-offset-mins N] [--prefer-import] [--tolerance-ms N] [--data-dir <dir>]\n\
@@ -99,6 +107,448 @@ fn cmd_scenarios() -> Result<(), String> {
         println!("    Workloads: {}\n", wids.join(" | "));
     }
     Ok(())
+}
+
+fn format_baselines_report(include_legacy: bool) -> String {
+    let mut out = String::new();
+    let p = BASELINE_REFERENCE_PROFILE;
+    out.push_str(&format!(
+        "Caliper Scoring Reference Baselines ({BASELINE_VERSION})\n"
+    ));
+    out.push_str(&"=".repeat(96));
+    out.push('\n');
+    out.push_str(&format!(
+        "Reference Platform (= {} pts per workload):\n",
+        p.anchor_points
+    ));
+    out.push_str(&format!("  CPU     : {}\n", p.cpu));
+    out.push_str(&format!("  Memory  : {}\n", p.memory));
+    out.push_str(&format!("  GPU     : {}\n", p.gpu));
+    out.push_str(&format!("  Storage : {}\n\n", p.storage));
+
+    out.push_str(&format!(
+        "{:<30} {:<8} {:>12} {:<8} {:<6} {}\n",
+        "Workload ID", "Subsys", "Ref (1000p)", "Unit", "Dir", "Rationale"
+    ));
+    out.push_str(&"-".repeat(120));
+    out.push('\n');
+
+    let mut legacy_count = 0usize;
+    for entry in all_baselines() {
+        if entry.is_legacy {
+            legacy_count += 1;
+            if !include_legacy {
+                continue;
+            }
+        }
+        let subsystem = find_workload(entry.workload_id)
+            .map(|w| w.subsystem().display_name())
+            .unwrap_or("Other");
+        let dir = match entry.direction {
+            ScoreDirection::HigherIsBetter => "High",
+            ScoreDirection::LowerIsBetter => "Low",
+        };
+        let ref_str = format_baseline_reference(entry.reference_value, entry.unit);
+        let id_col = if entry.is_legacy {
+            format!("{} [legacy]", entry.workload_id)
+        } else {
+            entry.workload_id.to_string()
+        };
+        out.push_str(&format!(
+            "{:<30} {:<8} {:>12} {:<8} {:<6} {}\n",
+            id_col,
+            subsystem,
+            ref_str,
+            entry.unit.symbol(),
+            dir,
+            entry.rationale
+        ));
+    }
+
+    if !include_legacy && legacy_count > 0 {
+        out.push_str(&format!(
+            "\nNote: {legacy_count} legacy compatibility baselines hidden (pass --all to include).\n"
+        ));
+    }
+    out
+}
+
+fn format_baseline_reference(value: f64, unit: MetricUnit) -> String {
+    match unit {
+        MetricUnit::Points | MetricUnit::Iops | MetricUnit::MbPerSec => format!("{value:.0}"),
+        MetricUnit::Gflops if value >= 1000.0 => format!("{value:.0}"),
+        _ => format!("{value:.1}"),
+    }
+}
+
+fn cmd_baselines(args: &[String]) -> Result<(), String> {
+    let mut include_legacy = false;
+    for arg in args {
+        match arg.as_str() {
+            "--all" => include_legacy = true,
+            other => return Err(format!("unknown option '{other}' for baselines")),
+        }
+    }
+    print!("{}", format_baselines_report(include_legacy));
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum PresetCreateSource {
+    Workloads(Vec<ScenarioWorkloadWeight>),
+    FromScenario(ScenarioId),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PresetCreateOptions {
+    name: String,
+    source: PresetCreateSource,
+    description: Option<String>,
+    iterations: Option<usize>,
+    cooldown_ms: Option<u64>,
+    soak_secs: Option<u64>,
+    data_dir: Option<PathBuf>,
+}
+
+fn parse_weighted_workload_list(raw: &str) -> Result<Vec<ScenarioWorkloadWeight>, String> {
+    let mut out = Vec::new();
+    for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (id_raw, weight) = match token.split_once(':') {
+            Some((id_part, weight_part)) => {
+                let w = weight_part.trim().parse::<f64>().map_err(|_| {
+                    format!("invalid weight '{weight_part}' for workload '{id_part}'")
+                })?;
+                if !w.is_finite() || w <= 0.0 {
+                    return Err(format!(
+                        "weight for workload '{id_part}' must be finite and > 0 (got '{weight_part}')"
+                    ));
+                }
+                (id_part.trim(), w)
+            }
+            None => (token, 1.0),
+        };
+        if id_raw.is_empty() {
+            return Err("empty workload id in --workloads".into());
+        }
+        if find_workload(id_raw).is_none() {
+            return Err(format!("unknown workload '{id_raw}'"));
+        }
+        out.push(ScenarioWorkloadWeight {
+            workload_id: id_raw.to_string(),
+            weight,
+        });
+    }
+    if out.is_empty() {
+        return Err("--workloads must specify at least one workload".into());
+    }
+    Ok(out)
+}
+
+fn parse_preset_create_options(args: &[String]) -> Result<PresetCreateOptions, String> {
+    let mut name: Option<String> = None;
+    let mut workloads: Option<Vec<ScenarioWorkloadWeight>> = None;
+    let mut from_scenario: Option<ScenarioId> = None;
+    let mut description: Option<String> = None;
+    let mut iterations: Option<usize> = None;
+    let mut cooldown_ms: Option<u64> = None;
+    let mut soak_secs: Option<u64> = None;
+    let mut data_dir: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --name")?.trim();
+                if raw.is_empty() {
+                    return Err("empty value for --name".into());
+                }
+                name = Some(raw.to_string());
+            }
+            "--workloads" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --workloads")?;
+                let parsed = parse_weighted_workload_list(raw)?;
+                workloads.get_or_insert_with(Vec::new).extend(parsed);
+            }
+            "--from-scenario" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --from-scenario")?;
+                let scenario =
+                    ScenarioId::parse(raw).ok_or_else(|| format!("unknown scenario '{raw}'"))?;
+                if scenario == ScenarioId::Custom {
+                    return Err("--from-scenario requires a built-in scenario, not 'custom'".into());
+                }
+                from_scenario = Some(scenario);
+            }
+            "--desc" | "--description" => {
+                i += 1;
+                description = Some(args.get(i).ok_or("missing value for --desc")?.clone());
+            }
+            "--iterations" | "-n" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --iterations")?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --iterations '{raw}'"))?;
+                if !(1..=20).contains(&parsed) {
+                    return Err("--iterations must be within 1..=20".into());
+                }
+                iterations = Some(parsed);
+            }
+            "--cooldown-ms" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --cooldown-ms")?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --cooldown-ms '{raw}'"))?;
+                if parsed > 60_000 {
+                    return Err("--cooldown-ms must be <= 60000".into());
+                }
+                cooldown_ms = Some(parsed);
+            }
+            "--soak-secs" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --soak-secs")?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --soak-secs '{raw}'"))?;
+                if parsed == 0 {
+                    return Err("--soak-secs must be >= 1".into());
+                }
+                soak_secs = Some(parsed);
+            }
+            "--data-dir" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --data-dir")?.trim();
+                if raw.is_empty() {
+                    return Err("empty value for --data-dir".into());
+                }
+                data_dir = Some(PathBuf::from(raw));
+            }
+            other => return Err(format!("unknown option '{other}' for presets create")),
+        }
+        i += 1;
+    }
+
+    let name = name.ok_or("missing required --name <name>")?;
+    let source = match (workloads, from_scenario) {
+        (Some(_), Some(_)) => {
+            return Err("specify only one of --workloads or --from-scenario".into());
+        }
+        (None, None) => {
+            return Err(
+                "must specify either --workloads <id[:weight],...> or --from-scenario <id>".into(),
+            );
+        }
+        (Some(wl), None) => PresetCreateSource::Workloads(wl),
+        (None, Some(sc)) => PresetCreateSource::FromScenario(sc),
+    };
+
+    Ok(PresetCreateOptions {
+        name,
+        source,
+        description,
+        iterations,
+        cooldown_ms,
+        soak_secs,
+        data_dir,
+    })
+}
+
+fn parse_preset_target_and_data_dir(
+    args: &[String],
+    action: &str,
+) -> Result<(String, PathBuf), String> {
+    let mut target: Option<String> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-dir" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --data-dir")?.trim();
+                if raw.is_empty() {
+                    return Err("empty value for --data-dir".into());
+                }
+                data_dir = Some(PathBuf::from(raw));
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}' for presets {action}"));
+            }
+            val => {
+                if target.is_some() {
+                    return Err(format!(
+                        "unexpected extra argument '{val}' for presets {action}"
+                    ));
+                }
+                target = Some(val.to_string());
+            }
+        }
+        i += 1;
+    }
+    let query = target.ok_or_else(|| format!("missing <id_or_name> for presets {action}"))?;
+    Ok((query, data_dir.unwrap_or_else(default_data_dir)))
+}
+
+fn cmd_presets(args: &[String]) -> Result<(), String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err("missing presets subcommand (expected: list | show | create | delete)".into());
+    };
+    match sub {
+        "list" => cmd_presets_list(&args[1..]),
+        "show" => cmd_presets_show(&args[1..]),
+        "create" => cmd_presets_create(&args[1..]),
+        "delete" => cmd_presets_delete(&args[1..]),
+        other => Err(format!(
+            "unknown presets subcommand '{other}' (expected: list | show | create | delete)"
+        )),
+    }
+}
+
+fn cmd_presets_list(args: &[String]) -> Result<(), String> {
+    let mut data_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-dir" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --data-dir")?.trim();
+                if raw.is_empty() {
+                    return Err("empty value for --data-dir".into());
+                }
+                data_dir = Some(PathBuf::from(raw));
+            }
+            other => return Err(format!("unknown option '{other}' for presets list")),
+        }
+        i += 1;
+    }
+
+    let store = PresetStore::open(data_dir.unwrap_or_else(default_data_dir));
+    let presets = store.list().map_err(|e| e.to_string())?;
+    if presets.is_empty() {
+        println!(
+            "No custom presets found in {}",
+            store.catalog_path().display()
+        );
+        return Ok(());
+    }
+    println!(
+        "{:<24} {:<26} {:>9} {:>5} {:>8}  Description",
+        "Preset ID", "Name", "Workloads", "Iters", "Cooldown"
+    );
+    println!("{}", "-".repeat(100));
+    for p in presets {
+        println!(
+            "{:<24} {:<26} {:>9} {:>5} {:>6}ms  {}",
+            p.id,
+            p.name,
+            p.workloads.len(),
+            p.default_iterations,
+            p.cooldown_ms,
+            p.description
+        );
+    }
+    Ok(())
+}
+
+fn cmd_presets_show(args: &[String]) -> Result<(), String> {
+    let (query, data_dir) = parse_preset_target_and_data_dir(args, "show")?;
+    let store = PresetStore::open(data_dir);
+    let preset = store
+        .get(&query)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("preset '{query}' not found"))?;
+    print_preset_details(&preset);
+    Ok(())
+}
+
+fn cmd_presets_create(args: &[String]) -> Result<(), String> {
+    let opts = parse_preset_create_options(args)?;
+    let store = PresetStore::open(opts.data_dir.unwrap_or_else(default_data_dir));
+
+    let mut draft = match opts.source {
+        PresetCreateSource::Workloads(workloads) => {
+            CustomPreset::new(opts.name, opts.description.unwrap_or_default(), workloads)
+        }
+        PresetCreateSource::FromScenario(scenario_id) => {
+            let profile = find_scenario(scenario_id)
+                .ok_or_else(|| format!("unknown scenario '{}'", scenario_id.as_str()))?;
+            CustomPreset {
+                id: String::new(),
+                name: opts.name,
+                description: opts.description.unwrap_or(profile.description),
+                workloads: profile.workloads,
+                default_iterations: profile.default_iterations,
+                cooldown_ms: profile.cooldown_ms,
+                soak_duration_secs: None,
+                created_at_utc: String::new(),
+                updated_at_utc: String::new(),
+            }
+        }
+    };
+    if let Some(iters) = opts.iterations {
+        draft.default_iterations = iters;
+    }
+    if let Some(cd) = opts.cooldown_ms {
+        draft.cooldown_ms = cd;
+    }
+    if let Some(soak) = opts.soak_secs {
+        draft.soak_duration_secs = Some(soak);
+    }
+
+    let saved = store.upsert(draft).map_err(|e| e.to_string())?;
+    println!(
+        "Preset Created: {} ('{}') -> {}",
+        saved.id,
+        saved.name,
+        store.catalog_path().display()
+    );
+    print_preset_details(&saved);
+    Ok(())
+}
+
+fn cmd_presets_delete(args: &[String]) -> Result<(), String> {
+    let (query, data_dir) = parse_preset_target_and_data_dir(args, "delete")?;
+    let store = PresetStore::open(data_dir);
+    let deleted = store.delete(&query).map_err(|e| e.to_string())?;
+    if !deleted {
+        return Err(format!("preset '{query}' not found"));
+    }
+    println!("Preset Deleted: {query}");
+    Ok(())
+}
+
+fn print_preset_details(preset: &CustomPreset) {
+    println!("Custom Preset: {} ({})", preset.name, preset.id);
+    if !preset.description.is_empty() {
+        println!("  Description : {}", preset.description);
+    }
+    println!(
+        "  Execution   : iterations={}, cooldown={}ms, soak={}",
+        preset.default_iterations,
+        preset.cooldown_ms,
+        preset
+            .soak_duration_secs
+            .map_or_else(|| "default".into(), |s| format!("{s}s"))
+    );
+    if !preset.created_at_utc.is_empty() {
+        println!(
+            "  Timestamps  : created={}, updated={}",
+            preset.created_at_utc, preset.updated_at_utc
+        );
+    }
+    println!("  Workloads   :");
+    for w in &preset.workloads {
+        let meta = find_workload(&w.workload_id)
+            .map(|wl| format!("[{}] {}", wl.subsystem().display_name(), wl.display_name()));
+        println!(
+            "    - {:<30} {:>6.2}%  {}",
+            w.workload_id,
+            w.weight * 100.0,
+            meta.as_deref().unwrap_or("(unrecognized workload)")
+        );
+    }
 }
 
 fn cmd_inspect() -> Result<(), String> {
@@ -311,6 +761,7 @@ fn print_gpu_probe_lines(
 
 struct RunOptions {
     scenario: Option<ScenarioId>,
+    preset: Option<String>,
     workloads: Vec<String>,
     subsystems: Vec<Subsystem>,
     storage_dir: Option<PathBuf>,
@@ -318,7 +769,7 @@ struct RunOptions {
     label: String,
     tags: Vec<String>,
     notes: String,
-    iterations: usize,
+    iterations: Option<usize>,
     threads: Option<usize>,
     soak_secs: Option<u64>,
     quick: bool,
@@ -329,6 +780,7 @@ struct RunOptions {
 #[derive(Debug, PartialEq, Eq)]
 enum RunTarget {
     Scenario(ScenarioId),
+    Preset(String),
     Workloads(Vec<String>),
 }
 
@@ -352,6 +804,7 @@ fn parse_subsystem_list(raw: &str, out: &mut Vec<Subsystem>) -> Result<(), Strin
 fn parse_run_options(args: &[String]) -> Result<RunOptions, String> {
     let mut opts = RunOptions {
         scenario: None,
+        preset: None,
         workloads: Vec::new(),
         subsystems: Vec::new(),
         storage_dir: None,
@@ -359,7 +812,7 @@ fn parse_run_options(args: &[String]) -> Result<RunOptions, String> {
         label: "Unnamed Batch".to_string(),
         tags: Vec::new(),
         notes: String::new(),
-        iterations: 3,
+        iterations: None,
         threads: None,
         soak_secs: None,
         quick: false,
@@ -376,6 +829,14 @@ fn parse_run_options(args: &[String]) -> Result<RunOptions, String> {
                 opts.scenario = Some(
                     ScenarioId::parse(raw).ok_or_else(|| format!("unknown scenario '{raw}'"))?,
                 );
+            }
+            "--preset" | "-p" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --preset")?.trim();
+                if raw.is_empty() {
+                    return Err("empty value for --preset".into());
+                }
+                opts.preset = Some(raw.to_string());
             }
             "--workload" | "-w" => {
                 i += 1;
@@ -428,9 +889,13 @@ fn parse_run_options(args: &[String]) -> Result<RunOptions, String> {
             "--iterations" | "-n" => {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value for --iterations")?;
-                opts.iterations = raw
+                let parsed = raw
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --iterations '{raw}'"))?;
+                if parsed == 0 {
+                    return Err("--iterations must be >= 1".into());
+                }
+                opts.iterations = Some(parsed);
             }
             "--threads" => {
                 i += 1;
@@ -471,6 +936,15 @@ fn parse_run_options(args: &[String]) -> Result<RunOptions, String> {
 }
 
 fn resolve_run_target(opts: &RunOptions) -> Result<RunTarget, String> {
+    if let Some(ref preset_query) = opts.preset {
+        if opts.scenario.is_some() || !opts.workloads.is_empty() || !opts.subsystems.is_empty() {
+            return Err(
+                "--preset cannot be combined with --scenario, --workload, or --subsystem".into(),
+            );
+        }
+        return Ok(RunTarget::Preset(preset_query.clone()));
+    }
+
     if !opts.workloads.is_empty() {
         if opts.subsystems.is_empty() {
             return Ok(RunTarget::Workloads(opts.workloads.clone()));
@@ -559,6 +1033,23 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if let Some(ref storage_dir) = opts.storage_dir {
         prepare_storage_dir(storage_dir)?;
     }
+    let resolved_data_dir = opts.data_dir.unwrap_or_else(default_data_dir);
+    let resolved_preset = match &target {
+        RunTarget::Preset(query) => {
+            let preset_store = PresetStore::open(&resolved_data_dir);
+            let preset = preset_store
+                .get(query)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| {
+                    format!(
+                        "custom preset '{query}' not found in {}",
+                        preset_store.catalog_path().display()
+                    )
+                })?;
+            Some(preset)
+        }
+        _ => None,
+    };
 
     println!("Collecting hardware fingerprint...");
     let hardware = collect_hardware_fingerprint();
@@ -568,14 +1059,24 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         .as_ref()
         .map(|p| p as &dyn TelemetryProvider);
 
+    let default_iters = resolved_preset
+        .as_ref()
+        .map(|p| p.default_iterations)
+        .unwrap_or(3);
+    let base_iters = opts.iterations.unwrap_or(default_iters);
+    let base_cooldown = resolved_preset
+        .as_ref()
+        .map(|p| p.cooldown_ms)
+        .unwrap_or(500);
+
     let cfg = RunConfig {
         iterations: if opts.quick {
-            opts.iterations.clamp(1, 2)
+            base_iters.clamp(1, 2)
         } else {
-            opts.iterations
+            base_iters
         },
         quick: opts.quick,
-        cooldown_ms: if opts.quick { 0 } else { 500 },
+        cooldown_ms: if opts.quick { 0 } else { base_cooldown },
         threads_override: opts.threads,
         soak_duration_secs: opts.soak_secs,
         storage_dir: opts.storage_dir,
@@ -585,12 +1086,13 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let output = match target {
         RunTarget::Scenario(scenario_id) => {
             println!(
-                "Running scenario '{}' (label='{}', iterations={}, quick={}, telemetry={})...",
+                "Running scenario '{}' (label='{}', iterations={}, quick={}, telemetry={}, baseline={})...",
                 scenario_id.as_str(),
                 opts.label,
                 cfg.iterations,
                 cfg.quick,
-                !opts.no_telemetry
+                !opts.no_telemetry,
+                BASELINE_VERSION
             );
             run_scenario_with_telemetry(
                 scenario_id,
@@ -605,14 +1107,40 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 telemetry_ref,
             )
         }
+        RunTarget::Preset(_) => {
+            let preset = resolved_preset.expect("preset loaded above");
+            println!(
+                "Running custom preset '{}' [{}] (label='{}', iterations={}, quick={}, telemetry={}, baseline={})...",
+                preset.name,
+                preset.id,
+                opts.label,
+                cfg.iterations,
+                cfg.quick,
+                !opts.no_telemetry,
+                BASELINE_VERSION
+            );
+            run_custom_preset_with_telemetry(
+                &preset,
+                opts.label,
+                opts.tags,
+                opts.notes,
+                hardware,
+                &cfg,
+                |wid, step, total| {
+                    println!("  [{step}/{total}] Executing {wid}...");
+                },
+                telemetry_ref,
+            )
+        }
         RunTarget::Workloads(workloads) => {
             println!(
-                "Running workloads [{}] (label='{}', iterations={}, quick={}, telemetry={})...",
+                "Running workloads [{}] (label='{}', iterations={}, quick={}, telemetry={}, baseline={})...",
                 workloads.join(", "),
                 opts.label,
                 cfg.iterations,
                 cfg.quick,
-                !opts.no_telemetry
+                !opts.no_telemetry,
+                BASELINE_VERSION
             );
             run_workloads_with_telemetry(
                 &workloads,
@@ -630,11 +1158,20 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     };
 
     let batch = output.batch;
-    let store = BatchStore::open(opts.data_dir.unwrap_or_else(default_data_dir))
-        .map_err(|e| e.to_string())?;
+    let store = BatchStore::open(resolved_data_dir).map_err(|e| e.to_string())?;
     let path = store.save(&batch).map_err(|e| e.to_string())?;
 
     println!("\nBatch Saved: {} -> {}", batch.id, path.display());
+    if let Some(ref preset_name) = batch.preset_name {
+        println!(
+            "Custom Preset: {} ({})",
+            preset_name,
+            batch.preset_id.as_deref().unwrap_or("n/a")
+        );
+    }
+    if let Some(ref baseline_ver) = batch.baseline_version {
+        println!("Baseline Version: {baseline_ver}");
+    }
     if !output.telemetry_samples.is_empty() {
         let tel_path = store
             .save_telemetry_stream(&batch.id, &output.telemetry_samples)
@@ -834,7 +1371,7 @@ fn cmd_list(args: &[String]) -> Result<(), String> {
             "{:<24} {:<26} {:<18} {:>9} {:>9}",
             b.id,
             b.label,
-            b.scenario_id.as_str(),
+            b.display_scenario(),
             score,
             ram
         );
@@ -1431,5 +1968,156 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn baselines_report_includes_version_and_all_active_workloads() {
+        let active_report = format_baselines_report(false);
+        assert!(active_report.contains(BASELINE_VERSION));
+        for b in all_baselines().iter().filter(|b| !b.is_legacy) {
+            assert!(
+                active_report.contains(b.workload_id),
+                "missing active baseline {} in CLI report",
+                b.workload_id
+            );
+        }
+        assert!(!active_report.contains("cpu.fp64_gemm_mt.v1 [legacy]"));
+
+        let full_report = format_baselines_report(true);
+        assert!(full_report.contains("cpu.fp64_gemm_mt.v1 [legacy]"));
+        assert!(full_report.contains("mem.pointer_chase_latency.v1 [legacy]"));
+    }
+
+    #[test]
+    fn parses_presets_create_options_and_enforces_mutual_exclusion() {
+        let wl_opts = parse_preset_create_options(&[
+            "--name".into(),
+            "CPU+Mem Daily".into(),
+            "--workloads".into(),
+            "cpu.scalar_boost.v1:2,mem.stream_triad.v1".into(),
+            "--desc".into(),
+            "Quick daily check".into(),
+            "--iterations".into(),
+            "4".into(),
+            "--cooldown-ms".into(),
+            "250".into(),
+            "--soak-secs".into(),
+            "30".into(),
+        ])
+        .expect("valid workloads preset");
+        assert_eq!(wl_opts.name, "CPU+Mem Daily");
+        assert_eq!(wl_opts.description.as_deref(), Some("Quick daily check"));
+        assert_eq!(wl_opts.iterations, Some(4));
+        assert_eq!(wl_opts.cooldown_ms, Some(250));
+        assert_eq!(wl_opts.soak_secs, Some(30));
+        match wl_opts.source {
+            PresetCreateSource::Workloads(list) => {
+                assert_eq!(list.len(), 2);
+                assert_eq!(list[0].workload_id, "cpu.scalar_boost.v1");
+                assert!((list[0].weight - 2.0).abs() < 1e-12);
+                assert_eq!(list[1].workload_id, "mem.stream_triad.v1");
+                assert!((list[1].weight - 1.0).abs() < 1e-12);
+            }
+            _ => panic!("expected Workloads source"),
+        }
+
+        let sc_opts = parse_preset_create_options(&[
+            "--name".into(),
+            "My Gaming".into(),
+            "--from-scenario".into(),
+            "gaming".into(),
+        ])
+        .expect("valid from-scenario preset");
+        assert_eq!(
+            sc_opts.source,
+            PresetCreateSource::FromScenario(ScenarioId::Gaming)
+        );
+
+        // Mutual exclusion & validation failures.
+        assert!(
+            parse_preset_create_options(&[
+                "--name".into(),
+                "Both".into(),
+                "--workloads".into(),
+                "cpu.scalar_boost.v1".into(),
+                "--from-scenario".into(),
+                "gaming".into(),
+            ])
+            .is_err()
+        );
+        assert!(parse_preset_create_options(&["--name".into(), "Neither".into()]).is_err());
+        assert!(
+            parse_preset_create_options(&[
+                "--name".into(),
+                "Unknown".into(),
+                "--workloads".into(),
+                "cpu.nonexistent.v1:1".into(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_preset_create_options(&[
+                "--name".into(),
+                "BadWeight".into(),
+                "--workloads".into(),
+                "cpu.scalar_boost.v1:0".into(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_preset_create_options(&[
+                "--name".into(),
+                "CustomClone".into(),
+                "--from-scenario".into(),
+                "custom".into(),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_run_preset_and_rejects_conflicting_target_flags() {
+        let ok_opts = parse_run_options(&[
+            "--preset".into(),
+            "CPU+Mem Daily".into(),
+            "--label".into(),
+            "test-run".into(),
+        ])
+        .expect("valid --preset");
+        assert_eq!(
+            resolve_run_target(&ok_opts).expect("resolve preset"),
+            RunTarget::Preset("CPU+Mem Daily".into())
+        );
+
+        // Mutually exclusive with --scenario, --workload, --subsystem.
+        let with_scenario = parse_run_options(&[
+            "--preset".into(),
+            "my-preset".into(),
+            "--scenario".into(),
+            "gaming".into(),
+        ])
+        .expect("parse conflict scenario");
+        assert!(resolve_run_target(&with_scenario).is_err());
+
+        let with_workload = parse_run_options(&[
+            "--preset".into(),
+            "my-preset".into(),
+            "--workload".into(),
+            "cpu.scalar_boost.v1".into(),
+        ])
+        .expect("parse conflict workload");
+        assert!(resolve_run_target(&with_workload).is_err());
+
+        let with_subsystem = parse_run_options(&[
+            "--preset".into(),
+            "my-preset".into(),
+            "--subsystem".into(),
+            "cpu".into(),
+        ])
+        .expect("parse conflict subsystem");
+        assert!(resolve_run_target(&with_subsystem).is_err());
+
+        assert!(parse_run_options(&["--preset".into(), "   ".into()]).is_err());
+        assert!(parse_run_options(&["--preset".into()]).is_err());
     }
 }
