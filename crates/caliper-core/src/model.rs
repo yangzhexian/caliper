@@ -206,6 +206,15 @@ pub struct TelemetrySummary {
     pub sample_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Average motherboard / system temperature (Argus or HWiNFO import only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_board_temp_c: Option<f64>,
+    /// Peak motherboard / system temperature (Argus or HWiNFO import only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_board_temp_c: Option<f64>,
+    /// Average GPU engine utilization percentage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_gpu_util_pct: Option<f64>,
 }
 
 /// Single time-series telemetry sample serialized as one line in `<batch_id>.tel.jsonl`.
@@ -244,6 +253,12 @@ pub struct TelemetrySample {
     pub per_core_util_pct: Vec<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub per_core_clock_mhz: Vec<f64>,
+    /// Motherboard / system temperature (Argus or HWiNFO import only; `None` natively).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_temp_c: Option<f64>,
+    /// GPU engine utilization percentage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_util_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -344,6 +359,10 @@ pub struct BenchmarkBatch {
     /// Optional human-readable custom preset name when executed via a saved `CustomPreset`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset_name: Option<String>,
+    /// How the run was scheduled (quick / standard / custom rounds / stress loop).
+    /// Absent (`None`) in batches recorded before WP-504.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_profile: Option<crate::run_strategy::RunProfile>,
 }
 
 impl BenchmarkBatch {
@@ -473,11 +492,41 @@ mod tests {
         assert_eq!(batch.baseline_version, None);
         assert_eq!(batch.preset_id, None);
         assert_eq!(batch.preset_name, None);
+        assert_eq!(batch.run_profile, None);
         assert_eq!(batch.display_scenario(), "overclock_tuning");
 
         let reserialized = serde_json::to_string(&batch).expect("serialize batch");
         assert!(!reserialized.contains("baseline_version"));
         assert!(!reserialized.contains("preset_id"));
         assert!(!reserialized.contains("preset_name"));
+        assert!(!reserialized.contains("run_profile"));
+    }
+
+    #[test]
+    fn legacy_samples_and_summaries_lack_board_and_gpu_util_fields_losslessly() {
+        let legacy_line =
+            r#"{"timestamp_utc":"2026-12-14T08:00:00Z","elapsed_ms":500,"cpu_temp_c":71.5}"#;
+        let sample: TelemetrySample = serde_json::from_str(legacy_line).expect("legacy sample");
+        assert_eq!(sample.cpu_temp_c, Some(71.5));
+        assert!(sample.board_temp_c.is_none());
+        assert!(sample.gpu_util_pct.is_none());
+        let out = serde_json::to_string(&sample).unwrap();
+        assert!(!out.contains("board_temp_c"));
+        assert!(!out.contains("gpu_util_pct"));
+
+        let with_new = TelemetrySample {
+            board_temp_c: Some(41.0),
+            gpu_util_pct: Some(97.0),
+            ..sample
+        };
+        let round: TelemetrySample =
+            serde_json::from_str(&serde_json::to_string(&with_new).unwrap()).unwrap();
+        assert_eq!(round.board_temp_c, Some(41.0));
+        assert_eq!(round.gpu_util_pct, Some(97.0));
+
+        let tel: TelemetrySummary = serde_json::from_str(r#"{"avg_cpu_temp_c":70.0}"#).unwrap();
+        assert!(tel.avg_board_temp_c.is_none());
+        assert!(tel.peak_board_temp_c.is_none());
+        assert!(tel.avg_gpu_util_pct.is_none());
     }
 }

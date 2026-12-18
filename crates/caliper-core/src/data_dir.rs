@@ -423,6 +423,7 @@ mod tests {
             baseline_version: None,
             preset_id: None,
             preset_name: None,
+            run_profile: None,
         }
     }
 

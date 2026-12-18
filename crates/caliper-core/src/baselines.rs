@@ -449,6 +449,7 @@ mod tests {
             baseline_version: None,
             preset_id: None,
             preset_name: None,
+            run_profile: None,
         };
         // Equal weights geometric mean of 1000 and 2000 = sqrt(2_000_000)
         let equal_comp = recompute_composite_score(&batch, None).unwrap();

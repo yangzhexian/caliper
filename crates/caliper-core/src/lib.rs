@@ -4,6 +4,7 @@ pub mod config;
 pub mod data_dir;
 pub mod model;
 pub mod presets;
+pub mod run_strategy;
 pub mod scenarios;
 pub mod stats;
 pub mod storage;
@@ -33,6 +34,9 @@ pub use model::{
     WorkloadResult,
 };
 pub use presets::{CustomPreset, PresetCatalog, PresetError, PresetStore};
+pub use run_strategy::{
+    MAX_RUN_ROUNDS, MAX_STRESS_MINUTES, MIN_RUN_ROUNDS, MIN_STRESS_MINUTES, RunProfile, RunStrategy,
+};
 pub use scenarios::{ScenarioProfile, ScenarioWorkloadWeight, builtin_scenarios, find_scenario};
 pub use stats::{compute_sample_stats, normalized_score, weighted_geometric_mean};
 pub use storage::{BatchStore, StorageError};

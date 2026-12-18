@@ -89,6 +89,9 @@ pub fn summarize_telemetry_samples(
     let avg_cpu_util_pct = mean_opt(samples.iter().filter_map(|s| s.cpu_util_pct));
     let avg_mem_used_gib = mean_opt(samples.iter().filter_map(|s| s.mem_used_gib));
     let ccd_temp_delta_c = mean_opt(samples.iter().filter_map(|s| s.ccd_temp_delta_c));
+    let avg_board_temp_c = mean_opt(samples.iter().filter_map(|s| s.board_temp_c));
+    let peak_board_temp_c = max_opt(samples.iter().filter_map(|s| s.board_temp_c));
+    let avg_gpu_util_pct = mean_opt(samples.iter().filter_map(|s| s.gpu_util_pct));
 
     let (clock_stretch_ratio, clock_stretching_detected) =
         match (avg_cpu_clock_mhz, avg_effective_clock_mhz) {
@@ -128,6 +131,9 @@ pub fn summarize_telemetry_samples(
         ccd_temp_delta_c,
         sample_count,
         source,
+        avg_board_temp_c,
+        peak_board_temp_c,
+        avg_gpu_util_pct,
     })
 }
 
@@ -229,6 +235,8 @@ mod tests {
                 gpu_fan_pct: Some(30.0),
                 per_core_util_pct: vec![95.0, 97.0],
                 per_core_clock_mhz: vec![5000.0, 5000.0],
+                board_temp_c: Some(40.0),
+                gpu_util_pct: None,
             },
             TelemetrySample {
                 timestamp_utc: "2026-12-14T08:00:01Z".into(),
@@ -248,6 +256,8 @@ mod tests {
                 gpu_fan_pct: Some(40.0),
                 per_core_util_pct: vec![100.0, 100.0],
                 per_core_clock_mhz: vec![5200.0, 5200.0],
+                board_temp_c: Some(44.0),
+                gpu_util_pct: Some(12.0),
             },
         ];
 
@@ -273,5 +283,8 @@ mod tests {
         assert_eq!(summary.clock_stretching_detected, Some(true));
         assert_eq!(summary.sample_count, Some(2));
         assert_eq!(summary.source.as_deref(), Some("windows_pdh_cpu"));
+        assert!((summary.avg_board_temp_c.unwrap() - 42.0).abs() < 1e-9);
+        assert!((summary.peak_board_temp_c.unwrap() - 44.0).abs() < 1e-9);
+        assert!((summary.avg_gpu_util_pct.unwrap() - 12.0).abs() < 1e-9);
     }
 }

@@ -219,6 +219,7 @@ mod tests {
             baseline_version: None,
             preset_id: None,
             preset_name: None,
+            run_profile: None,
         };
         store.save(&batch).unwrap();
         let loaded = store.load_all().unwrap();
@@ -337,6 +338,7 @@ mod tests {
             baseline_version: None,
             preset_id: None,
             preset_name: None,
+            run_profile: None,
         };
         store.save(&original).unwrap();
 
@@ -398,6 +400,7 @@ mod tests {
             baseline_version: None,
             preset_id: None,
             preset_name: None,
+            run_profile: None,
         };
         let b2 = BenchmarkBatch {
             id: "20261215-101100-del02".into(),

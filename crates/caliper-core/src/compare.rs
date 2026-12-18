@@ -537,6 +537,7 @@ mod tests {
             baseline_version: None,
             preset_id: None,
             preset_name: None,
+            run_profile: None,
         }
     }
 
@@ -829,6 +830,7 @@ mod tests {
             baseline_version: None,
             preset_id: None,
             preset_name: None,
+            run_profile: None,
         };
 
         // Calibrated batch with the EXACT same raw physical measurements & power, scored under caliper-ref-2026-v1.
@@ -852,6 +854,7 @@ mod tests {
             baseline_version: Some(BASELINE_VERSION.into()),
             preset_id: None,
             preset_name: None,
+            run_profile: None,
         };
 
         let report = compare_batches(&[legacy_batch, new_batch], "b-legacy").unwrap();
