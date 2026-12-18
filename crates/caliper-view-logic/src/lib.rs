@@ -1,5 +1,6 @@
 pub mod batches;
 pub mod chart_helpers;
+pub mod export;
 pub mod i18n;
 pub mod layout;
 pub mod runtime;
@@ -18,6 +19,13 @@ pub use chart_helpers::{
     format_scatter_tooltip_rows, list_curve_workloads, list_scatter_workloads,
     padded_linear_domain, summarize_radar_leaders,
 };
+pub use export::{
+    ChartArtifact, ExportError, ExportedFile, ReportBundle, ReportFormat, ReportInput,
+    ReportOptions, ReportTheme, export_bundle, export_csv, export_format, export_html,
+    export_markdown, export_svg_charts,
+};
+#[cfg(feature = "png-export")]
+pub use export::{export_png_charts, png_dimensions, render_svg_to_png};
 pub use i18n::{
     Lang, format_points, format_points_number, hardware_field_name, hardware_value,
     has_zh_translation, language_native_name, localize_display_value, scenario_description,

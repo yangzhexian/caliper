@@ -36,6 +36,7 @@ wgpu = "31"
 pollster = "1"
 bytemuck = { version = "1", features = ["derive"] }
 gpui-kit = "=0.11.0"
+resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 
 [profile.release]
 codegen-units = 1
