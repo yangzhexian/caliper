@@ -101,10 +101,10 @@
 | `peak_gpu_mem_used_mib` | `Option<f64>` | GPU 峰值显存占用（MiB） |
 | `avg_gpu_fan_pct` | `Option<f64>` | GPU 平均风扇转速占比（%） |
 | `avg_gpu_util_pct` | `Option<f64>` | GPU 平均引擎占用率（%，WP-504 新增，由原生 NVML/ADL/DXGI 或 Argus/HWiNFO 填充） |
-| `avg_board_temp_c` / `peak_board_temp_c` | `Option<f64>` | 主板/系统平均与峰值温度（°C，WP-504 新增，由 Argus/HWiNFO 日志导入填充；Windows 原生无特权模式下为 `None`） |
-| `ccd_temp_delta_c` | `Option<f64>` | 双 CCD 温差均值（`\|CCD1 - CCD2\|`，°C，由 WP-303 外部传感器日志聚合填充） |
+| `avg_board_temp_c` / `peak_board_temp_c` | `Option<f64>` | 主板/系统平均与峰值温度（°C，由管理员模式下 HWiNFO 共享内存 / LibreHardwareMonitor / ACPI 热区或 Argus/HWiNFO 日志导入填充；不可读时为 `None`） |
+| `ccd_temp_delta_c` | `Option<f64>` | 双 CCD 温差均值（`\|CCD1 - CCD2\|`，°C，由 HWiNFO 共享内存 / LibreHardwareMonitor 或 WP-303 外部传感器日志聚合填充） |
 | `sample_count` | `Option<u32>` | 参与聚合的遥测采样点数量 |
-| `source` | `Option<String>` | 遥测数据源标识：原生实时组合值包括 `"windows_pdh_nvml"`（PDH CPU + NVIDIA NVML）、`"windows_pdh_adl"`（PDH CPU + AMD ADL/DXGI）、`"windows_pdh_gpu"`（PDH CPU + Windows DXGI/PDH 跨厂商兜底）、`"windows_pdh_cpu"`（仅 CPU PDH）、`"nvml"` / `"adl"` / `"windows_gpu"`（仅 GPU 实时）；外部日志导入值包括 `"argus_hist"`、`"hwinfo_csv"`；与实时遥测按时间窗合并后以 `+` 拼接去重（如 `"windows_pdh_nvml+argus_hist"`、`"windows_pdh_nvml+hwinfo_csv"`） |
+| `source` | `Option<String>` | 遥测数据源标识：原生实时组合值包括 `"windows_pdh_nvml"`、`"windows_pdh_adl"`、`"windows_pdh_gpu"`、`"windows_pdh_cpu"`、`"nvml"` / `"adl"` / `"windows_gpu"`；进程内提权/共享内存采集后缀包括 `"+hwinfo_shm"`（HWiNFO64 Shared Memory v2）、`"+lhm_wmi"`（LibreHardwareMonitor / OpenHardwareMonitor COM WMI）、`"+acpi_wmi"`（Windows ACPI 热区 COM WMI）；外部日志导入值包括 `"argus_hist"`、`"hwinfo_csv"`；按时间窗合并后以 `+` 拼接去重（如 `"windows_pdh_nvml+hwinfo_shm"`、`"windows_pdh_nvml+argus_hist"`） |
 
 ### 2.5 `TelemetrySample`（`<batch_id>.tel.jsonl` 时序流单行格式）
 
@@ -154,6 +154,7 @@
 | `cooldown_ms` | `u64` | `500` | 测试项间冷却间隔毫秒（`0..=60000`） |
 | `quick_mode` | `bool` | `false` | 默认是否启用快速模式 |
 | `enable_telemetry` | `bool` | `true` | 默认是否启用实时遥测 |
+| `run_as_admin` | `bool` | `false` | 可选启动时主动请求 Windows UAC 管理员权限（`#[serde(default)]`，默认关闭，标准用户启动） |
 | `storage_dir` | `Option<String>` | `None` | 存储测试暂存目录覆盖 |
 | `gpu_adapter_filter` | `Option<String>` | `None` | GPU 适配器名称筛选关键词 |
 | `argus_history_dir` | `Option<String>` | `None` | Argus `.hist` 历史目录覆盖 |
