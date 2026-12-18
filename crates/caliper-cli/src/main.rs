@@ -6,10 +6,10 @@ use caliper_core::{
 };
 use caliper_telemetry::{
     ARGUS_HIST_SOURCE, CorrelateOptions, DEFAULT_WINDOW_TOLERANCE_MS, HWINFO_CSV_SOURCE,
-    LiveTelemetryProvider, batch_time_window_utc, collect_hardware_fingerprint,
+    LiveTelemetryProvider, PawnIoStatus, batch_time_window_utc, collect_hardware_fingerprint,
     correlate_batch_telemetry, default_argus_history_dir, find_argus_hist_files_for_window,
     is_process_elevated, merge_telemetry_streams, parse_argus_hist_file, parse_hwinfo_csv_file,
-    probe_live_telemetry,
+    probe_live_telemetry, probe_pawnio_status,
 };
 use caliper_view_logic::{
     Lang, ReportFormat, ReportInput, ReportOptions, ReportTheme, export_format,
@@ -627,7 +627,20 @@ fn cmd_telemetry(args: &[String]) -> Result<(), String> {
     } else {
         "standard"
     };
-    println!("Live Telemetry Probe (source={source}, samples={count}, privilege={priv_level}):");
+    let pawnio_label = match probe_pawnio_status() {
+        PawnIoStatus::Ready {
+            major,
+            minor,
+            patch,
+        } => format!("ready (v{major}.{minor}.{patch})"),
+        PawnIoStatus::NeedsAdmin => "installed (requires administrator)".to_string(),
+        PawnIoStatus::ServiceStopped => "stopped".to_string(),
+        PawnIoStatus::NotInstalled => "not installed".to_string(),
+        PawnIoStatus::Unsupported => "unsupported".to_string(),
+    };
+    println!(
+        "Live Telemetry Probe (source={source}, samples={count}, privilege={priv_level}, pawnio={pawnio_label}):"
+    );
     print_cpu_probe_lines(summary, probe.samples.last());
     print_gpu_probe_lines(summary, &probe);
     Ok(())
