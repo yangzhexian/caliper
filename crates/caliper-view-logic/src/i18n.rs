@@ -858,16 +858,16 @@ static ZH_ENTRIES: &[(&str, &str)] = &[
     ("GPU Utilization Timeline", "GPU 占用率时序"),
     ("Motherboard Temperature Timeline", "主板温度时序"),
     (
-        "No CPU temperature sensor was readable. Run as administrator, enable HWiNFO Shared Memory, or link Argus/HWiNFO logs.",
-        "未读取到 CPU 温度传感器，可以管理员身份运行、开启 HWiNFO 共享内存或关联 Argus/HWiNFO 日志。",
+        "No CPU temperature sensor was readable. Run as administrator with PawnIO, enable HWiNFO Shared Memory, or link Argus/HWiNFO logs.",
+        "未读取到 CPU 温度传感器，可以管理员身份运行并启用 PawnIO、开启 HWiNFO 共享内存，或关联 Argus/HWiNFO 日志。",
     ),
     (
         "No GPU temperature was reported by this adapter. Enable HWiNFO Shared Memory or link Argus/HWiNFO logs.",
         "该显卡未上报温度，可开启 HWiNFO 共享内存或关联 Argus/HWiNFO 日志补全。",
     ),
     (
-        "No motherboard temperature sensor was readable. Run as administrator with HWiNFO Shared Memory / LibreHardwareMonitor, or link Argus/HWiNFO logs.",
-        "未读取到主板温度传感器，可以管理员身份运行并配合 HWiNFO 共享内存 / LibreHardwareMonitor，或关联 Argus/HWiNFO 日志。",
+        "No motherboard temperature sensor was readable. Run as administrator with PawnIO, HWiNFO Shared Memory, or link Argus/HWiNFO logs.",
+        "未读取到主板温度传感器，可以管理员身份运行并配合 PawnIO / HWiNFO 共享内存，或关联 Argus/HWiNFO 日志。",
     ),
     ("Based on {0}", "基于{0}模板"),
     ("My presets", "我的预设"),
@@ -1011,6 +1011,36 @@ static ZH_ENTRIES: &[(&str, &str)] = &[
         "Could not restart as administrator: {0}",
         "无法以管理员身份重启：{0}",
     ),
+    ("Run as administrator", "以管理员身份运行"),
+    (
+        "Triggers Windows UAC immediately and keeps administrator elevation on startup.",
+        "开启后立即触发 Windows 管理员授权（UAC），并在后续启动时保持管理员权限。",
+    ),
+    ("Waiting for Windows UAC…", "等待 Windows 管理员授权…"),
+    ("Kernel sensor driver (PawnIO)", "内核传感器驱动（PawnIO）"),
+    ("PawnIO v{0}.{1}.{2} active", "PawnIO v{0}.{1}.{2} 已就绪"),
+    ("Installed (needs admin)", "已安装（需管理员权限）"),
+    ("Driver stopped", "驱动未运行"),
+    ("Not installed", "未安装"),
+    (
+        "Direct CPU temperature, package power, CCD delta, and motherboard thermal sensors are active.",
+        "已启用 CPU 温度、封装功耗、双 CCD 温差与主板温度硬件直采。",
+    ),
+    (
+        "PawnIO driver is installed. Elevate as administrator to read live CPU and motherboard temperatures.",
+        "已检测到 PawnIO 驱动，提升为管理员权限后即可实时读取 CPU 与主板温度。",
+    ),
+    (
+        "Install the official signed PawnIO driver (same as Argus) to read CPU and motherboard temperatures directly.",
+        "安装官方签名 PawnIO 驱动（与 Argus 一致）后，即可直采 CPU 与主板温度。",
+    ),
+    (
+        "PawnIO service is registered but not running. Repair or reinstall PawnIO to enable direct sensors.",
+        "PawnIO 驱动服务未运行，请修复或重新安装 PawnIO 以启用硬件直采。",
+    ),
+    ("Download PawnIO", "获取 PawnIO"),
+    ("Refresh", "刷新状态"),
+    ("Could not open link: {0}", "无法打开链接：{0}"),
 ];
 
 #[cfg(test)]

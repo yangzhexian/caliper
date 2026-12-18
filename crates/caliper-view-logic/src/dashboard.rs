@@ -121,6 +121,23 @@ impl LiveTelemetryBuffer {
             .collect()
     }
 
+    /// Downsampled value history (at most `max_points` samples) for lightweight KPI sparklines.
+    pub fn sparkline_values(&self, metric: TelemetryTimelineMetric, max_points: usize) -> Vec<f64> {
+        let raw: Vec<f64> = self
+            .points
+            .iter()
+            .filter_map(|p| metric.extract(&p.sample))
+            .collect();
+        let cap = max_points.max(2);
+        if raw.len() <= cap {
+            return raw;
+        }
+        let step = (raw.len() - 1) as f64 / (cap - 1) as f64;
+        (0..cap)
+            .map(|i| raw[((i as f64 * step).round() as usize).min(raw.len() - 1)])
+            .collect()
+    }
+
     /// `true` when any retained or latest sample has a reading for `metric`.
     pub fn has_metric(&self, metric: TelemetryTimelineMetric) -> bool {
         self.peaks.contains_key(metric.id())
@@ -609,6 +626,10 @@ mod tests {
         assert_eq!(
             buf.series(TelemetryTimelineMetric::CpuTempC),
             vec![(0.0, 60.0), (1.0, 80.0)]
+        );
+        assert_eq!(
+            buf.sparkline_values(TelemetryTimelineMetric::CpuTempC, 16),
+            vec![60.0, 80.0]
         );
     }
 }

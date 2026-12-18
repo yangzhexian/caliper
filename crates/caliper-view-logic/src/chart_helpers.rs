@@ -556,3 +556,340 @@ pub fn direction_hint(direction: ScoreDirection) -> &'static str {
         ScoreDirection::LowerIsBetter => "Lower is better",
     }
 }
+
+/// Builds an O(1)-indexed dense matrix `[series_idx][tick_idx] -> Option<f64>` once per line chart
+/// model so painting and hover scrubbing never allocate maps or scan `series.points` per frame.
+pub fn build_dense_series_grid(model: &MultiBatchLineChartModel) -> Vec<Vec<Option<f64>>> {
+    let x_len = model.x_labels.len();
+    let label_index: std::collections::HashMap<&str, usize> = model
+        .x_labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.as_str(), i))
+        .collect();
+    model
+        .series
+        .iter()
+        .map(|series| {
+            let mut row = vec![None; x_len];
+            for pt in &series.points {
+                if let Some(&idx) = label_index.get(pt.x_label.as_str())
+                    && pt.y_value.is_finite()
+                {
+                    row[idx] = Some(pt.y_value);
+                }
+            }
+            row
+        })
+        .collect()
+}
+
+/// Fast O(S) multi-batch hover readout using a precomputed dense grid from [`build_dense_series_grid`].
+pub fn align_line_hover_slice_dense(
+    model: &MultiBatchLineChartModel,
+    dense_ys: &[Vec<Option<f64>>],
+    tick_idx: usize,
+    baseline_batch_id: Option<&str>,
+    lang: Lang,
+) -> Option<LineHoverSlice> {
+    let x_label = model.x_labels.get(tick_idx)?.clone();
+    let baseline_idx = baseline_batch_id
+        .and_then(|bid| model.series.iter().position(|s| s.batch_id == bid))
+        .unwrap_or(0);
+    let base_y = dense_ys
+        .get(baseline_idx)
+        .and_then(|row| row.get(tick_idx).copied().flatten());
+
+    let mut entries = Vec::with_capacity(model.series.len());
+    for (idx, series) in model.series.iter().enumerate() {
+        let Some(y_val) = dense_ys
+            .get(idx)
+            .and_then(|row| row.get(tick_idx).copied().flatten())
+        else {
+            continue;
+        };
+        let (delta_text, delta_tone) = if idx == baseline_idx {
+            (Some(tr(lang, "Base").to_string()), TooltipTone::Info)
+        } else if let Some(by) = base_y {
+            let d = relative_delta_percent(by, y_val, model.direction);
+            let tone = if d > 0.5 {
+                TooltipTone::Positive
+            } else if d < -0.5 {
+                TooltipTone::Negative
+            } else {
+                TooltipTone::Neutral
+            };
+            (Some(format!("{d:+.1}%")), tone)
+        } else {
+            (None, TooltipTone::Neutral)
+        };
+
+        entries.push(LineHoverEntry {
+            batch_id: series.batch_id.clone(),
+            batch_label: series.batch_label.clone(),
+            color_hex: series.color_hex,
+            y_value: y_val,
+            value_text: format_chart_value(y_val, &model.unit_symbol),
+            delta_text,
+            delta_tone,
+        });
+    }
+
+    if entries.is_empty() {
+        None
+    } else {
+        Some(LineHoverSlice { x_label, entries })
+    }
+}
+
+/// One cubic Bezier segment `(p0 -> c1 -> c2 -> p1)` produced by Fritsch-Carlson monotone
+/// cubic Hermite interpolation (strictly preserves monotonicity without overshoot).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CubicSegment {
+    pub p0: (f32, f32),
+    pub c1: (f32, f32),
+    pub c2: (f32, f32),
+    pub p1: (f32, f32),
+}
+
+/// Computes Fritsch-Carlson monotone cubic Bezier segments through `(x, y)` points sorted by `x`.
+///
+/// Guarantees zero overshoot on sharp step loads (e.g. 0% -> 100% CPU utilization or thermal ramps).
+pub fn monotone_cubic_segments(points: &[(f32, f32)]) -> Vec<CubicSegment> {
+    let n = points.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let mut dx = Vec::with_capacity(n - 1);
+    let mut secant = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        let d = (points[i + 1].0 - points[i].0).max(1e-4);
+        dx.push(d);
+        secant.push((points[i + 1].1 - points[i].1) / d);
+    }
+
+    let mut m = vec![0.0_f32; n];
+    m[0] = secant[0];
+    m[n - 1] = secant[n - 2];
+    for i in 1..(n - 1) {
+        if secant[i - 1] * secant[i] <= 0.0 {
+            m[i] = 0.0;
+        } else {
+            let w1 = 2.0 * dx[i] + dx[i - 1];
+            let w2 = dx[i] + 2.0 * dx[i - 1];
+            m[i] = (w1 + w2) / (w1 / secant[i - 1] + w2 / secant[i]);
+        }
+    }
+
+    // Fritsch-Carlson radius-3 clamping prevents local extrema overshoot.
+    for i in 0..(n - 1) {
+        if secant[i].abs() < 1e-6 {
+            m[i] = 0.0;
+            m[i + 1] = 0.0;
+        } else {
+            let a = m[i] / secant[i];
+            let b = m[i + 1] / secant[i];
+            let mag2 = a * a + b * b;
+            if mag2 > 9.0 {
+                let scale = 3.0 / mag2.sqrt();
+                m[i] = scale * a * secant[i];
+                m[i + 1] = scale * b * secant[i];
+            }
+        }
+    }
+
+    let mut segs = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        let p0 = points[i];
+        let p1 = points[i + 1];
+        let step = dx[i] / 3.0;
+        segs.push(CubicSegment {
+            p0,
+            c1: (p0.0 + step, p0.1 + m[i] * step),
+            c2: (p1.0 - step, p1.1 - m[i + 1] * step),
+            p1,
+        });
+    }
+    segs
+}
+
+/// Evaluates the monotone cubic curve at pixel `x` for continuous curve-riding hover dots.
+pub fn eval_monotone_cubic(segs: &[CubicSegment], x: f32) -> Option<f32> {
+    let first = segs.first()?;
+    let last = segs.last()?;
+    if x < first.p0.0 - 0.5 || x > last.p1.0 + 0.5 {
+        return None;
+    }
+    let idx = segs
+        .binary_search_by(|s| {
+            if x < s.p0.0 {
+                std::cmp::Ordering::Greater
+            } else if x > s.p1.0 {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .unwrap_or_else(|i| i.min(segs.len() - 1));
+    let s = &segs[idx];
+    let span = (s.p1.0 - s.p0.0).max(1e-4);
+    let t = ((x - s.p0.0) / span).clamp(0.0, 1.0);
+    let u = 1.0 - t;
+    // Uniform-x cubic Bezier parameter t == (x - x0) / (x1 - x0) because c1.x = x0 + dx/3, c2.x = x1 - dx/3.
+    let y = u * u * u * s.p0.1
+        + 3.0 * u * u * t * s.c1.1
+        + 3.0 * u * t * t * s.c2.1
+        + t * t * t * s.p1.1;
+    Some(y)
+}
+
+/// Horizontal text alignment chosen for a scatter point label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScatterLabelAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// Non-overlapping screen-space placement for a scatter chart point label.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScatterLabelPlacement {
+    pub x: f32,
+    pub y: f32,
+    pub align: ScatterLabelAlign,
+}
+
+/// Greedy 2D label placement for scatter points `(px_x, px_y, approx_label_w)` inside
+/// `(left, right, top, bottom)`. Avoids overlapping neighboring labels and dots.
+pub fn place_scatter_labels(
+    points: &[(f32, f32, f32)],
+    plot_bounds: (f32, f32, f32, f32),
+) -> Vec<ScatterLabelPlacement> {
+    const LABEL_H: f32 = 14.0;
+    const DOT_R: f32 = 9.0;
+    let (left, right, top, bottom) = plot_bounds;
+
+    let mut occupied: Vec<(f32, f32, f32, f32)> = points
+        .iter()
+        .map(|&(x, y, _)| (x - DOT_R, y - DOT_R, x + DOT_R, y + DOT_R))
+        .collect();
+    // Reserve top-left sweet-spot label area so point labels don't collide with it.
+    occupied.push((left + 4.0, top + 2.0, left + 96.0, top + 22.0));
+
+    let overlap_area = |a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)| -> f32 {
+        let ox = (a.2.min(b.2) - a.0.max(b.0)).max(0.0);
+        let oy = (a.3.min(b.3) - a.1.max(b.1)).max(0.0);
+        ox * oy
+    };
+
+    let mut placements = Vec::with_capacity(points.len());
+    for &(px_x, px_y, label_w) in points {
+        let w = label_w.max(24.0);
+        let candidates = [
+            // Right of dot
+            (
+                ScatterLabelPlacement {
+                    x: px_x + 11.0,
+                    y: px_y - 6.0,
+                    align: ScatterLabelAlign::Left,
+                },
+                (px_x + 11.0, px_y - 7.0, px_x + 11.0 + w, px_y + 7.0),
+            ),
+            // Left of dot
+            (
+                ScatterLabelPlacement {
+                    x: px_x - 11.0,
+                    y: px_y - 6.0,
+                    align: ScatterLabelAlign::Right,
+                },
+                (px_x - 11.0 - w, px_y - 7.0, px_x - 11.0, px_y + 7.0),
+            ),
+            // Above dot
+            (
+                ScatterLabelPlacement {
+                    x: px_x,
+                    y: px_y - 21.0,
+                    align: ScatterLabelAlign::Center,
+                },
+                (
+                    px_x - w * 0.5,
+                    px_y - 22.0,
+                    px_x + w * 0.5,
+                    px_y - 22.0 + LABEL_H,
+                ),
+            ),
+            // Below dot
+            (
+                ScatterLabelPlacement {
+                    x: px_x,
+                    y: px_y + 11.0,
+                    align: ScatterLabelAlign::Center,
+                },
+                (
+                    px_x - w * 0.5,
+                    px_y + 10.0,
+                    px_x + w * 0.5,
+                    px_y + 10.0 + LABEL_H,
+                ),
+            ),
+        ];
+
+        let mut best_idx = 0usize;
+        let mut best_cost = f32::INFINITY;
+        for (i, &(_, rect)) in candidates.iter().enumerate() {
+            let out_pen = ((left - rect.0).max(0.0)
+                + (rect.2 - right).max(0.0)
+                + (top - rect.1).max(0.0)
+                + (rect.3 - bottom).max(0.0))
+                * 500.0;
+            let ov_pen: f32 = occupied.iter().map(|&occ| overlap_area(rect, occ)).sum();
+            let cost = out_pen + ov_pen + (i as f32) * 0.01;
+            if cost < best_cost {
+                best_cost = cost;
+                best_idx = i;
+            }
+        }
+        let (chosen, chosen_rect) = candidates[best_idx];
+        occupied.push(chosen_rect);
+        placements.push(chosen);
+    }
+    placements
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monotone_cubic_never_overshoots_sharp_step_changes() {
+        let pts = [
+            (0.0_f32, 0.0),
+            (10.0, 0.0),
+            (20.0, 100.0),
+            (30.0, 100.0),
+            (40.0, 40.0),
+        ];
+        let segs = monotone_cubic_segments(&pts);
+        assert_eq!(segs.len(), 4);
+        for x_step in 0..=400 {
+            let x = x_step as f32 * 0.1;
+            let y = eval_monotone_cubic(&segs, x).expect("evaluated");
+            assert!((-1e-3..=100.001).contains(&y), "overshoot at x={x}: y={y}");
+        }
+        // Flat plateaus remain strictly flat.
+        assert!((eval_monotone_cubic(&segs, 5.0).unwrap() - 0.0).abs() < 1e-4);
+        assert!((eval_monotone_cubic(&segs, 25.0).unwrap() - 100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn scatter_label_placer_separates_clustered_points() {
+        let pts = [(200.0, 140.0, 80.0), (206.0, 142.0, 80.0)];
+        let placed = place_scatter_labels(&pts, (50.0, 500.0, 20.0, 300.0));
+        assert_eq!(placed.len(), 2);
+        // Clustered pair: left point puts label on the left (Right-aligned) so it avoids the
+        // right neighbor's dot, and right point puts label on the right (Left-aligned).
+        assert_ne!(placed[0].align, placed[1].align);
+        assert_eq!(placed[0].align, ScatterLabelAlign::Right);
+        assert_eq!(placed[1].align, ScatterLabelAlign::Left);
+    }
+}

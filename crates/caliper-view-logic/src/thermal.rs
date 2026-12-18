@@ -5,7 +5,7 @@
 //! `TelemetrySummary` values persisted in the batch. A component with no readable sensor is
 //! reported as missing (never an error) so the UI can explain how to obtain it.
 
-use crate::telemetry_timeline::{SensorComponent, TelemetryTimelineMetric};
+use crate::telemetry_timeline::{SensorComponent, TelemetryTimelineMetric, TimedTelemetrySample};
 use crate::{BATCH_PALETTE_HEX, TooltipTone};
 use caliper_core::{BenchmarkBatch, TelemetrySample, TelemetrySummary};
 use serde::{Deserialize, Serialize};
@@ -96,14 +96,29 @@ impl ThermalComparisonModel {
 pub fn missing_sensor_hint(component: SensorComponent) -> &'static str {
     match component {
         SensorComponent::Cpu => {
-            "No CPU temperature sensor was readable. Run as administrator, enable HWiNFO Shared Memory, or link Argus/HWiNFO logs."
+            "No CPU temperature sensor was readable. Run as administrator with PawnIO, enable HWiNFO Shared Memory, or link Argus/HWiNFO logs."
         }
         SensorComponent::Gpu => {
             "No GPU temperature was reported by this adapter. Enable HWiNFO Shared Memory or link Argus/HWiNFO logs."
         }
         SensorComponent::Board => {
-            "No motherboard temperature sensor was readable. Run as administrator with HWiNFO Shared Memory / LibreHardwareMonitor, or link Argus/HWiNFO logs."
+            "No motherboard temperature sensor was readable. Run as administrator with PawnIO, HWiNFO Shared Memory, or link Argus/HWiNFO logs."
         }
+    }
+}
+
+/// Builds the thermal comparison from pre-parsed [`TimedTelemetrySample`] streams.
+pub fn build_thermal_comparison_preparsed(
+    streams: &[(&BenchmarkBatch, &[TimedTelemetrySample])],
+    baseline_id: &str,
+) -> ThermalComparisonModel {
+    let rows = SensorComponent::ALL
+        .into_iter()
+        .map(|component| build_row_preparsed(streams, baseline_id, component))
+        .collect();
+    ThermalComparisonModel {
+        baseline_batch_id: baseline_id.to_string(),
+        rows,
     }
 }
 
@@ -141,13 +156,11 @@ fn summary_temps(
     }
 }
 
-fn batch_temps(
+fn batch_temps_values(
     batch: &BenchmarkBatch,
-    samples: &[TelemetrySample],
+    values: Vec<f64>,
     component: SensorComponent,
 ) -> (Option<f64>, Option<f64>, ThermalSource) {
-    let metric = temp_metric(component);
-    let values: Vec<f64> = samples.iter().filter_map(|s| metric.extract(s)).collect();
     if !values.is_empty() {
         let avg = values.iter().sum::<f64>() / values.len() as f64;
         let peak = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -175,12 +188,53 @@ fn batch_temps(
     }
 }
 
+fn batch_temps(
+    batch: &BenchmarkBatch,
+    samples: &[TelemetrySample],
+    component: SensorComponent,
+) -> (Option<f64>, Option<f64>, ThermalSource) {
+    let metric = temp_metric(component);
+    let values: Vec<f64> = samples.iter().filter_map(|s| metric.extract(s)).collect();
+    batch_temps_values(batch, values, component)
+}
+
+fn build_row_preparsed(
+    streams: &[(&BenchmarkBatch, &[TimedTelemetrySample])],
+    baseline_id: &str,
+    component: SensorComponent,
+) -> ThermalComponentRow {
+    let metric = temp_metric(component);
+    let cells: Vec<ThermalCell> = streams
+        .iter()
+        .enumerate()
+        .map(|(idx, &(batch, samples))| {
+            let values: Vec<f64> = samples
+                .iter()
+                .filter_map(|s| metric.extract(&s.sample))
+                .collect();
+            let (avg_c, peak_c, source) = batch_temps_values(batch, values, component);
+            ThermalCell {
+                batch_id: batch.id.clone(),
+                batch_label: batch.label.clone(),
+                color_hex: BATCH_PALETTE_HEX[idx % BATCH_PALETTE_HEX.len()],
+                avg_c,
+                peak_c,
+                delta_peak_c: None,
+                delta_avg_c: None,
+                is_baseline: batch.id == baseline_id,
+                source,
+            }
+        })
+        .collect();
+    finalize_row(cells, component)
+}
+
 fn build_row(
     streams: &[(&BenchmarkBatch, &[TelemetrySample])],
     baseline_id: &str,
     component: SensorComponent,
 ) -> ThermalComponentRow {
-    let mut cells: Vec<ThermalCell> = streams
+    let cells: Vec<ThermalCell> = streams
         .iter()
         .enumerate()
         .map(|(idx, &(batch, samples))| {
@@ -198,7 +252,10 @@ fn build_row(
             }
         })
         .collect();
+    finalize_row(cells, component)
+}
 
+fn finalize_row(mut cells: Vec<ThermalCell>, component: SensorComponent) -> ThermalComponentRow {
     let (base_peak, base_avg) = cells
         .iter()
         .find(|c| c.is_baseline)

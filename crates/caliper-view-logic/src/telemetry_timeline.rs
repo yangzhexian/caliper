@@ -240,6 +240,25 @@ impl TelemetryTimelineMetric {
     }
 }
 
+/// A [`TelemetrySample`] paired with its pre-parsed RFC 3339 Unix millisecond timestamp so
+/// interactive charts and hover passes never re-parse timestamps on every frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedTelemetrySample {
+    pub unix_ms: Option<i64>,
+    pub sample: TelemetrySample,
+}
+
+/// Parses RFC 3339 timestamps once for an entire telemetry stream.
+pub fn preparse_telemetry_stream(samples: &[TelemetrySample]) -> Vec<TimedTelemetrySample> {
+    samples
+        .iter()
+        .map(|s| TimedTelemetrySample {
+            unix_ms: sample_unix_ms(s),
+            sample: s.clone(),
+        })
+        .collect()
+}
+
 /// Parses an RFC 3339 sample timestamp into Unix milliseconds.
 pub fn sample_unix_ms(sample: &TelemetrySample) -> Option<i64> {
     let trimmed = sample.timestamp_utc.trim();
@@ -278,6 +297,40 @@ pub fn extract_relative_points(
                 stamp.unwrap_or_default()
             } else {
                 i64::try_from(s.elapsed_ms).unwrap_or(i64::MAX)
+            };
+            (t, *v)
+        })
+        .collect();
+    raw.sort_by_key(|(t, _)| *t);
+    let start = raw[0].0;
+    raw.into_iter()
+        .map(|(t, v)| (t.saturating_sub(start) as f64 / 1000.0, v))
+        .collect()
+}
+
+/// Fast path for [`extract_relative_points`] over pre-parsed [`TimedTelemetrySample`] streams
+/// (zero RFC 3339 timestamp parsing per call).
+pub fn extract_relative_points_preparsed(
+    samples: &[TimedTelemetrySample],
+    workload_id: Option<&str>,
+    metric: TelemetryTimelineMetric,
+) -> Vec<(f64, f64)> {
+    let matching: Vec<(&TimedTelemetrySample, f64)> = samples
+        .iter()
+        .filter(|s| matches_workload(&s.sample, workload_id))
+        .filter_map(|s| metric.extract(&s.sample).map(|v| (s, v)))
+        .collect();
+    if matching.is_empty() {
+        return Vec::new();
+    }
+    let use_stamps = matching.iter().all(|(s, _)| s.unix_ms.is_some());
+    let mut raw: Vec<(i64, f64)> = matching
+        .iter()
+        .map(|(s, v)| {
+            let t = if use_stamps {
+                s.unix_ms.unwrap_or_default()
+            } else {
+                i64::try_from(s.sample.elapsed_ms).unwrap_or(i64::MAX)
             };
             (t, *v)
         })
@@ -446,6 +499,52 @@ pub fn build_telemetry_timeline_chart(
     )
 }
 
+/// Projects pre-parsed `.tel.jsonl` streams into a [`MultiBatchLineChartModel`] with zero
+/// per-frame timestamp parsing.
+pub fn build_telemetry_timeline_chart_preparsed(
+    streams: &[(&BenchmarkBatch, &[TimedTelemetrySample])],
+    workload_id: Option<&str>,
+    metric: TelemetryTimelineMetric,
+) -> Option<MultiBatchLineChartModel> {
+    let raw: Vec<RawSeries> = streams
+        .iter()
+        .enumerate()
+        .map(|(idx, &(batch, samples))| RawSeries {
+            id: batch.id.clone(),
+            label: batch.label.clone(),
+            color_hex: BATCH_PALETTE_HEX[idx % BATCH_PALETTE_HEX.len()],
+            points: extract_relative_points_preparsed(samples, workload_id, metric),
+        })
+        .collect();
+    let title = match workload_id {
+        Some(wid) => format!("{} ({wid})", metric.title()),
+        None => metric.title().to_string(),
+    };
+    assemble_time_model(
+        raw,
+        LineModelMeta {
+            workload_id: metric.id().to_string(),
+            title,
+            subsystem: metric.subsystem(),
+            unit_symbol: metric.unit_symbol().to_string(),
+            direction: metric.direction(),
+        },
+    )
+}
+
+/// `true` when at least one pre-parsed stream has a finite reading for `metric`.
+pub fn metric_available_preparsed(
+    streams: &[(&BenchmarkBatch, &[TimedTelemetrySample])],
+    workload_id: Option<&str>,
+    metric: TelemetryTimelineMetric,
+) -> bool {
+    streams.iter().any(|(_, samples)| {
+        samples.iter().any(|s| {
+            matches_workload(&s.sample, workload_id) && metric.extract(&s.sample).is_some()
+        })
+    })
+}
+
 /// Returns the subset of telemetry metrics that have at least one valid sample across `streams`.
 pub fn list_available_telemetry_metrics(
     streams: &[(&BenchmarkBatch, &[TelemetrySample])],
@@ -556,6 +655,12 @@ mod tests {
         let pts = extract_relative_points(&samples, None, TelemetryTimelineMetric::CpuTempC);
         let xs: Vec<f64> = pts.iter().map(|p| p.0).collect();
         assert_eq!(xs, vec![0.0, 1.0, 30.0, 31.0]);
+
+        let parsed = preparse_telemetry_stream(&samples);
+        assert_eq!(
+            extract_relative_points_preparsed(&parsed, None, TelemetryTimelineMetric::CpuTempC),
+            pts
+        );
 
         // Without timestamps, elapsed_ms is the fallback axis.
         let bare: Vec<TelemetrySample> = samples

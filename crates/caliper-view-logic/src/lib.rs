@@ -24,15 +24,17 @@ pub use dashboard::{
 };
 pub use thermal::{
     THERMAL_NOISE_C, ThermalCell, ThermalComparisonModel, ThermalComponentRow, ThermalSource,
-    build_thermal_comparison, missing_sensor_hint,
+    build_thermal_comparison, build_thermal_comparison_preparsed, missing_sensor_hint,
 };
 
 pub use chart_helpers::{
-    LineHoverEntry, LineHoverSlice, RadarAxisLeader, ScatterXAxis, TooltipMetricRow, TooltipTone,
-    WorkloadOption, align_line_hover_slice, build_capability_radar, classify_capability_dimension,
-    direction_hint, format_axis_tick, format_bar_tooltip_rows, format_chart_value,
-    format_scatter_tooltip_rows, list_curve_workloads, list_scatter_workloads,
-    padded_linear_domain, summarize_radar_leaders,
+    CubicSegment, LineHoverEntry, LineHoverSlice, RadarAxisLeader, ScatterLabelAlign,
+    ScatterLabelPlacement, ScatterXAxis, TooltipMetricRow, TooltipTone, WorkloadOption,
+    align_line_hover_slice, align_line_hover_slice_dense, build_capability_radar,
+    build_dense_series_grid, classify_capability_dimension, direction_hint, eval_monotone_cubic,
+    format_axis_tick, format_bar_tooltip_rows, format_chart_value, format_scatter_tooltip_rows,
+    list_curve_workloads, list_scatter_workloads, monotone_cubic_segments, padded_linear_domain,
+    place_scatter_labels, summarize_radar_leaders,
 };
 pub use export::{
     BaselineTransparencyInfo, ChartArtifact, ComparisonWarningSummary, ExportError,
@@ -70,9 +72,10 @@ pub use runtime::{
 pub use sample_data::{sample_comparison_report, sample_telemetry_streams, sample_tuning_batches};
 pub use telemetry_timeline::{
     MAX_TIMELINE_POINTS, SensorComponent, TelemetryDimension, TelemetryTimelineMetric,
-    build_telemetry_timeline_chart, extract_relative_points, format_clock_secs,
-    format_timeline_label, list_available_telemetry_metrics, metric_available, sample_unix_ms,
-    timeline_bucket_secs,
+    TimedTelemetrySample, build_telemetry_timeline_chart, build_telemetry_timeline_chart_preparsed,
+    extract_relative_points, extract_relative_points_preparsed, format_clock_secs,
+    format_timeline_label, list_available_telemetry_metrics, metric_available,
+    metric_available_preparsed, preparse_telemetry_stream, sample_unix_ms, timeline_bucket_secs,
 };
 
 use caliper_core::{
