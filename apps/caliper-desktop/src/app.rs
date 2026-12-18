@@ -4,10 +4,9 @@ use crate::runner::{RunEvent, RunRequest, RunTarget, spawn_scenario_run};
 use crate::ui::{Lang, t, tf};
 use caliper_core::{
     AppConfig, BatchStore, BenchmarkBatch, ComparisonReport, CustomPreset, DataDirSource,
-    HardwareFingerprint, LanguagePreference, PresetStore, ScenarioId, ScenarioWorkloadWeight,
-    TelemetrySample, TelemetrySummary, ThemePreference, compare_batches, count_batch_files,
-    find_scenario, import_legacy_batches, legacy_data_dir, load_app_config, resolve_data_dir,
-    save_app_config,
+    HardwareFingerprint, LanguagePreference, PresetStore, RunStrategy, ScenarioId,
+    ScenarioWorkloadWeight, TelemetrySample, ThemePreference, compare_batches, count_batch_files,
+    import_legacy_batches, legacy_data_dir, load_app_config, resolve_data_dir, save_app_config,
 };
 use caliper_telemetry::{
     ARGUS_HIST_SOURCE, CorrelateOptions, batch_time_window_utc, collect_hardware_fingerprint,
@@ -15,14 +14,16 @@ use caliper_telemetry::{
     merge_telemetry_streams, parse_argus_hist_file,
 };
 use caliper_view_logic::{
-    ExportThemePreference, ExportWriteSummary, PresetFormInput, PresetValidationError,
-    ReportFormat, ReportInput, ReportOptions, ScatterXAxis, TITLE_BAR_HEIGHT,
-    TelemetryTimelineMetric, collect_unique_tags, current_export_timestamp_utc,
-    default_export_target, equalize_preset_weights, export_format, export_markdown, format_tags,
-    normalize_optional_setting, parse_cooldown_ms, parse_tags, resolve_batch_label,
-    sample_telemetry_streams, sample_tuning_batches, scenario_title, step_editable_weight,
-    template_from_builtin_scenario, trf, unique_clone_preset_name, validate_and_build_preset,
-    weights_to_editable_points, write_report_bundle_atomic,
+    ExportThemePreference, ExportWriteSummary, LiveTelemetryBuffer, PresetFormInput,
+    PresetValidationError, ReportFormat, ReportInput, ReportOptions, ScatterXAxis, SensorComponent,
+    TITLE_BAR_HEIGHT, TelemetryDimension, batch_scenario_key, collect_unique_tags,
+    current_export_timestamp_utc, default_export_target, equalize_preset_weights, export_format,
+    export_markdown, format_tags, live_buffer_from_stream, metric_available,
+    normalize_optional_setting, parse_cooldown_ms, parse_rounds_input, parse_stress_minutes_input,
+    parse_tags, pick_quick_compare_baseline, resolve_batch_label, sample_telemetry_streams,
+    sample_tuning_batches, scenario_title, step_editable_weight, template_from_builtin_scenario,
+    trf, unique_clone_preset_name, validate_and_build_preset, weights_to_editable_points,
+    write_report_bundle_atomic,
 };
 use caliper_workloads::RunConfig;
 use gpui_kit::component::input::InputState;
@@ -32,7 +33,9 @@ use gpui_kit::component::{Icon, IconName, TitleBar, *};
 use gpui_kit::*;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 pub const MIN_COMPARE_BATCHES: usize = 2;
 pub const MAX_COMPARE_BATCHES: usize = 6;
@@ -79,24 +82,39 @@ pub enum RightDrawer {
     ReportExport,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum SelectedRunTarget {
-    Builtin(ScenarioId),
-    CustomPreset(String),
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RunModeChoice {
+    Quick,
+    Standard,
+    Rounds,
+    Stress,
 }
+
+impl RunModeChoice {
+    pub const ALL: [Self; 4] = [Self::Quick, Self::Standard, Self::Rounds, Self::Stress];
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Quick => t(lang, "Quick pass"),
+            Self::Standard => t(lang, "Standard"),
+            Self::Rounds => t(lang, "Custom rounds"),
+            Self::Stress => t(lang, "Stress test"),
+        }
+    }
+}
+
+/// Quick round shortcuts offered next to the custom rounds input.
+pub const ROUNDS_PRESETS: [u32; 3] = [3, 5, 10];
+/// Stress duration shortcuts (minutes) offered next to the duration input.
+pub const STRESS_MINUTE_PRESETS: [u64; 3] = [10, 30, 60];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CompareChartMode {
     GroupedBar,
+    Thermals,
     MultiLine,
     Radar,
     Scatter,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum LineChartSource {
-    Workload(String),
-    Telemetry(TelemetryTimelineMetric),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -159,12 +177,34 @@ struct SmokeStep {
     lang: Lang,
     theme: ThemePreference,
     mode: CompareChartMode,
-    line_src: Option<LineChartSource>,
+    curve_workload: Option<&'static str>,
     x_axis: ScatterXAxis,
     drawer: Option<RightDrawer>,
     diff_pair: Option<(&'static str, &'static str)>,
     diff_only_changed: bool,
     baseline: Option<&'static str>,
+    /// Run tab shows the live dashboard (fed with a recorded sample stream).
+    dashboard: SmokeDashboard,
+    /// Whether the Run tab lists presets or shows the empty template state.
+    presets: SmokePresets,
+    /// Preset editor shows the template chooser step instead of the form.
+    template_step: bool,
+    thermal_dimension: TelemetryDimension,
+    thermal_component: SensorComponent,
+    run_mode: RunModeChoice,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SmokeDashboard {
+    Off,
+    Running,
+    Finished,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SmokePresets {
+    Listed,
+    Empty,
 }
 
 pub struct CaliperApp {
@@ -187,28 +227,45 @@ pub struct CaliperApp {
     pub baseline_batch_id: Option<String>,
     pub force_sample_preview: bool,
     pub compare_chart_mode: CompareChartMode,
-    pub selected_line_source: Option<LineChartSource>,
+    pub selected_curve_workload: Option<String>,
     pub selected_scatter_workload: Option<String>,
     pub scatter_x_axis: ScatterXAxis,
+    pub thermal_dimension: TelemetryDimension,
+    pub thermal_component: SensorComponent,
 
     pub custom_presets: Vec<CustomPreset>,
-    pub selected_run_target: SelectedRunTarget,
+    pub selected_preset_id: Option<String>,
     pub label_input: Entity<InputState>,
     pub tags_input: Entity<InputState>,
     pub notes_input: Entity<InputState>,
-    pub run_quick_mode: bool,
+    pub run_mode: RunModeChoice,
+    pub rounds_input: Entity<InputState>,
+    pub stress_minutes_input: Entity<InputState>,
+    pub run_mode_error: Option<&'static str>,
     pub run_enable_telemetry: bool,
     pub is_running: bool,
     pub run_completed: bool,
     pub run_step: usize,
     pub run_total: usize,
+    pub run_pass: u32,
+    pub run_elapsed_ms: u64,
     pub run_current_workload: Option<String>,
-    pub live_telemetry: Option<TelemetrySummary>,
+    pub run_strategy: RunStrategy,
+    pub run_title: String,
+    pub run_telemetry_active: bool,
+    pub dashboard_open: bool,
+    pub dashboard_dimension: TelemetryDimension,
+    pub live_buffer: LiveTelemetryBuffer,
+    pub stop_requested: bool,
+    run_started_at: Option<Instant>,
+    run_cancel: Option<Arc<AtomicBool>>,
     pub last_completed_batch: Option<BenchmarkBatch>,
     pub run_notices: Vec<Notice>,
     active_run_task: Option<Task<()>>,
+    _run_ticker: Option<Task<()>>,
 
     pub preset_editing_id: Option<String>,
+    pub preset_template_step: bool,
     pub preset_name_input: Entity<InputState>,
     pub preset_desc_input: Entity<InputState>,
     pub preset_iters_input: Entity<InputState>,
@@ -235,7 +292,7 @@ pub struct CaliperApp {
     pub settings_notice: Option<Notice>,
 
     pub batch_search_input: Entity<InputState>,
-    pub batch_filter_scenario: Option<ScenarioId>,
+    pub batch_filter_scenario_key: Option<String>,
     pub batch_filter_tag: Option<String>,
     pub editing_batch_id: Option<String>,
     pub edit_label_input: Entity<InputState>,
@@ -307,6 +364,8 @@ impl CaliperApp {
         let preset_iters_input = input(window, cx, "3", Some("3".to_string()));
         let preset_cooldown_input = input(window, cx, "500", Some("500".to_string()));
         let preset_soak_input = input(window, cx, t(lang, "Default"), None);
+        let rounds_input = input(window, cx, "5", Some("5".to_string()));
+        let stress_minutes_input = input(window, cx, "30", Some("30".to_string()));
         let export_title_input = input(window, cx, t(lang, "Auto-generated title"), None);
         let cooldown_input = input(window, cx, "500", Some(config.cooldown_ms.to_string()));
         let storage_dir_input = input(
@@ -371,6 +430,13 @@ impl CaliperApp {
             ..Default::default()
         };
 
+        let selected_preset_id = custom_presets.first().map(|p| p.id.clone());
+        let run_mode = if config.quick_mode {
+            RunModeChoice::Quick
+        } else {
+            RunModeChoice::Standard
+        };
+
         let mut app = Self {
             active_tab: ActiveTab::Run,
             lang,
@@ -378,7 +444,7 @@ impl CaliperApp {
             data_dir_source: resolution.source,
             legacy_dir,
             legacy_batch_count,
-            run_quick_mode: config.quick_mode,
+            run_mode,
             run_enable_telemetry: config.enable_telemetry,
             config,
             hardware,
@@ -393,24 +459,41 @@ impl CaliperApp {
             baseline_batch_id: None,
             force_sample_preview: false,
             compare_chart_mode: CompareChartMode::GroupedBar,
-            selected_line_source: None,
+            selected_curve_workload: None,
             selected_scatter_workload: None,
             scatter_x_axis: ScatterXAxis::AvgPowerW,
+            thermal_dimension: TelemetryDimension::Temperature,
+            thermal_component: SensorComponent::Cpu,
             custom_presets,
-            selected_run_target: SelectedRunTarget::Builtin(ScenarioId::OverclockTuning),
+            selected_preset_id,
             label_input,
             tags_input,
             notes_input,
+            rounds_input,
+            stress_minutes_input,
+            run_mode_error: None,
             is_running: false,
             run_completed: false,
             run_step: 0,
             run_total: 0,
+            run_pass: 0,
+            run_elapsed_ms: 0,
             run_current_workload: None,
-            live_telemetry: None,
+            run_strategy: RunStrategy::Standard,
+            run_title: String::new(),
+            run_telemetry_active: false,
+            dashboard_open: false,
+            dashboard_dimension: TelemetryDimension::Temperature,
+            live_buffer: LiveTelemetryBuffer::new(),
+            stop_requested: false,
+            run_started_at: None,
+            run_cancel: None,
             last_completed_batch: None,
             run_notices: Vec::new(),
             active_run_task: None,
+            _run_ticker: None,
             preset_editing_id: None,
+            preset_template_step: false,
             preset_name_input,
             preset_desc_input,
             preset_iters_input,
@@ -434,7 +517,7 @@ impl CaliperApp {
             argus_dir_input,
             settings_notice: None,
             batch_search_input,
-            batch_filter_scenario: None,
+            batch_filter_scenario_key: None,
             batch_filter_tag: None,
             editing_batch_id: None,
             edit_label_input,
@@ -620,7 +703,7 @@ impl CaliperApp {
         self.force_sample_preview = !self.force_sample_preview;
         self.selected_compare_ids.clear();
         self.baseline_batch_id = None;
-        self.selected_line_source = None;
+        self.selected_curve_workload = None;
         self.selected_scatter_workload = None;
         self.sync_compare_selection();
         cx.notify();
@@ -664,10 +747,12 @@ impl CaliperApp {
 
     pub fn reload_custom_presets(&mut self) {
         self.custom_presets = PresetStore::open(&self.data_dir).list().unwrap_or_default();
-        if let SelectedRunTarget::CustomPreset(ref pid) = self.selected_run_target
-            && !self.custom_presets.iter().any(|p| p.id == *pid)
-        {
-            self.selected_run_target = SelectedRunTarget::Builtin(ScenarioId::OverclockTuning);
+        let still_valid = self
+            .selected_preset_id
+            .as_ref()
+            .is_some_and(|pid| self.custom_presets.iter().any(|p| p.id == *pid));
+        if !still_valid {
+            self.selected_preset_id = self.custom_presets.first().map(|p| p.id.clone());
         }
         if let Some(ref del_id) = self.pending_delete_preset_id
             && !self.custom_presets.iter().any(|p| p.id == *del_id)
@@ -769,6 +854,7 @@ impl CaliperApp {
         self.preset_editing_id = None;
         self.preset_editor_error = None;
         self.pending_delete_preset_id = None;
+        self.preset_template_step = true;
         self.preset_name_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.preset_desc_input
@@ -806,6 +892,7 @@ impl CaliperApp {
         self.preset_editing_id = Some(preset.id.clone());
         self.preset_editor_error = None;
         self.pending_delete_preset_id = None;
+        self.preset_template_step = false;
         self.preset_name_input
             .update(cx, |s, cx| s.set_value(preset.name.clone(), window, cx));
         self.preset_desc_input.update(cx, |s, cx| {
@@ -843,41 +930,126 @@ impl CaliperApp {
         self.preset_cooldown_input
             .update(cx, |s, cx| s.set_value(cooldown_ms.to_string(), window, cx));
         if self.preset_name_input.read(cx).value().trim().is_empty() {
-            let suggested = unique_clone_preset_name(scenario_id, &self.custom_presets, self.lang);
+            let base = scenario_title(self.lang, scenario_id);
+            let suggested = if self
+                .custom_presets
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(base))
+            {
+                unique_clone_preset_name(scenario_id, &self.custom_presets, self.lang)
+            } else {
+                base.to_string()
+            };
             self.preset_name_input
                 .update(cx, |s, cx| s.set_value(suggested, window, cx));
         }
         self.preset_editor_error = None;
+        self.preset_template_step = false;
         cx.notify();
     }
 
-    pub fn clone_builtin_scenario_to_preset(
+    /// Leaves the template chooser with an empty draft ("blank preset").
+    pub fn start_blank_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preset_draft_workloads.clear();
+        self.preset_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.preset_editor_error = None;
+        self.preset_template_step = false;
+        cx.notify();
+    }
+
+    pub fn back_to_template_step(&mut self, cx: &mut Context<Self>) {
+        if self.preset_editing_id.is_none() {
+            self.preset_template_step = true;
+            cx.notify();
+        }
+    }
+
+    pub fn select_preset(&mut self, preset_id: String, cx: &mut Context<Self>) {
+        if !self.is_running {
+            self.selected_preset_id = Some(preset_id);
+            self.run_notices.clear();
+            cx.notify();
+        }
+    }
+
+    pub fn set_run_mode(&mut self, mode: RunModeChoice, cx: &mut Context<Self>) {
+        if !self.is_running {
+            self.run_mode = mode;
+            self.run_mode_error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn set_rounds_value(&mut self, rounds: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.rounds_input
+            .update(cx, |s, cx| s.set_value(rounds.to_string(), window, cx));
+        self.run_mode_error = None;
+        cx.notify();
+    }
+
+    pub fn set_stress_minutes(
         &mut self,
-        scenario_id: ScenarioId,
+        minutes: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_running {
+        self.stress_minutes_input
+            .update(cx, |s, cx| s.set_value(minutes.to_string(), window, cx));
+        self.run_mode_error = None;
+        cx.notify();
+    }
+
+    pub fn set_compare_chart_mode(&mut self, mode: CompareChartMode, cx: &mut Context<Self>) {
+        self.compare_chart_mode = mode;
+        if mode == CompareChartMode::Thermals {
+            self.prefer_available_thermal_component();
+        }
+        cx.notify();
+    }
+
+    pub fn set_thermal_dimension(&mut self, dimension: TelemetryDimension, cx: &mut Context<Self>) {
+        self.thermal_dimension = dimension;
+        self.prefer_available_thermal_component();
+        cx.notify();
+    }
+
+    /// Keeps `thermal_component` if it exists in `thermal_dimension` and has data; otherwise
+    /// prefers the first component in that dimension with live readings (e.g. GPU on native
+    /// Windows where CPU/board temp needs Argus/HWiNFO), falling back to CPU.
+    fn prefer_available_thermal_component(&mut self) {
+        let dim = self.thermal_dimension;
+        let (selected, using_sample) = self.selected_compare_batches();
+        let streams = self.cached_telemetry_streams(&selected, using_sample);
+        if let Some(m) = dim.metric_for(self.thermal_component)
+            && metric_available(&streams, None, m)
+        {
             return;
         }
-        let suggested = unique_clone_preset_name(scenario_id, &self.custom_presets, self.lang);
-        let store = PresetStore::open(&self.data_dir);
-        match store.clone_from_scenario(scenario_id, suggested) {
-            Ok(cloned) => {
-                self.reload_custom_presets();
-                self.selected_run_target = SelectedRunTarget::CustomPreset(cloned.id.clone());
-                self.run_notices = vec![Notice::success(
-                    "Cloned preset “{0}”.",
-                    vec![cloned.name.clone()],
-                )];
-                self.open_edit_preset_editor(&cloned.id, window, cx);
-            }
-            Err(err) => {
-                self.run_notices = vec![Notice::error(
-                    "Could not clone preset: {0}",
-                    vec![err.to_string()],
-                )];
-                cx.notify();
+        if let Some(first_with_data) = dim
+            .metrics()
+            .iter()
+            .copied()
+            .find(|&m| metric_available(&streams, None, m))
+        {
+            self.thermal_component = first_with_data.component();
+        } else if dim.metric_for(self.thermal_component).is_none() {
+            self.thermal_component = SensorComponent::Cpu;
+        }
+    }
+
+    /// Resolves the selected run mode and its inputs into a [`RunStrategy`].
+    pub fn resolve_run_strategy(&self, cx: &App) -> Result<RunStrategy, &'static str> {
+        match self.run_mode {
+            RunModeChoice::Quick => Ok(RunStrategy::Quick),
+            RunModeChoice::Standard => Ok(RunStrategy::Standard),
+            RunModeChoice::Rounds => parse_rounds_input(&self.rounds_input.read(cx).value())
+                .map(RunStrategy::rounds)
+                .ok_or("Enter 1 to 50 rounds."),
+            RunModeChoice::Stress => {
+                parse_stress_minutes_input(&self.stress_minutes_input.read(cx).value())
+                    .map(RunStrategy::stress_minutes)
+                    .ok_or("Enter 1 to 480 minutes.")
             }
         }
     }
@@ -954,7 +1126,7 @@ impl CaliperApp {
         match store.upsert(validated) {
             Ok(saved) => {
                 self.reload_custom_presets();
-                self.selected_run_target = SelectedRunTarget::CustomPreset(saved.id);
+                self.selected_preset_id = Some(saved.id);
                 self.preset_editing_id = None;
                 self.preset_editor_error = None;
                 self.active_drawer = None;
@@ -1143,7 +1315,7 @@ impl CaliperApp {
     pub fn clear_batch_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.batch_search_input
             .update(cx, |state, cx| state.set_value("", window, cx));
-        self.batch_filter_scenario = None;
+        self.batch_filter_scenario_key = None;
         self.batch_filter_tag = None;
         cx.notify();
     }
@@ -1384,6 +1556,14 @@ impl CaliperApp {
     }
 
     fn prune_stale_batch_ui_state(&mut self) {
+        if let Some(ref key) = self.batch_filter_scenario_key
+            && !self
+                .persisted_batches
+                .iter()
+                .any(|b| batch_scenario_key(b) == *key)
+        {
+            self.batch_filter_scenario_key = None;
+        }
         if let Some(ref tag) = self.batch_filter_tag {
             let available = collect_unique_tags(&self.persisted_batches);
             if !available.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
@@ -1411,19 +1591,37 @@ impl CaliperApp {
         }
     }
 
-    /// Automated smoke walkthrough (`--smoke-compare`): cycles all 4 pages, all 4 Compare chart
-    /// modes (incl. baseline switching), the Preset Editor drawer, the Export Report drawer, and
-    /// the Hardware Diff drawer (diff & zero-diff, incl. mutual exclusion with Export) across
-    /// both languages and both themes on the real GPU renderer, then exits cleanly.
-    /// Language/theme changes here are in-memory only and never written to `config.json`.
+    /// Automated smoke walkthrough (`--smoke-compare`): cycles all 4 pages, the preset list (with
+    /// and without presets) and every run mode, the live run dashboard (running and finished),
+    /// the preset editor (template chooser and form), all 5 Compare chart modes including the
+    /// thermal view across every sensor dimension and component, the Export and Hardware Diff
+    /// drawers (also on the Batches page) across both languages and both themes on the real GPU
+    /// renderer, then exits cleanly. Everything here is in-memory only: language/theme changes are
+    /// never written to `config.json` and no preset or batch is persisted.
     pub fn start_smoke_compare_walkthrough(&mut self, cx: &mut Context<Self>) {
         let steps = build_smoke_walkthrough_steps();
+        let user_presets = self.custom_presets.clone();
+        let demo_presets = smoke_demo_presets();
+        let user_batches = self.persisted_batches.clone();
+        let demo_batches = smoke_demo_batches(&self.sample_batches);
+        let demo_stream = self
+            .sample_telemetry_cache
+            .get("sample-03")
+            .cloned()
+            .unwrap_or_default();
+        let demo_batch = self.sample_batches.last().cloned();
         let task = cx.spawn(async move |this, cx| {
             for step in steps {
                 let _ = this.update(cx, |app, cx| {
                     app.active_tab = step.tab;
                     app.lang = step.lang;
                     app.export_lang = step.lang;
+                    app.persisted_batches =
+                        if step.tab == ActiveTab::Batches && user_batches.is_empty() {
+                            demo_batches.clone()
+                        } else {
+                            user_batches.clone()
+                        };
                     if !app.compare_pool().1 {
                         app.force_sample_preview = true;
                         app.sync_compare_selection();
@@ -1431,10 +1629,21 @@ impl CaliperApp {
                     if let Some(base) = step.baseline {
                         app.baseline_batch_id = Some(base.to_string());
                     }
+                    app.custom_presets = match step.presets {
+                        SmokePresets::Empty => Vec::new(),
+                        SmokePresets::Listed if user_presets.is_empty() => demo_presets.clone(),
+                        SmokePresets::Listed => user_presets.clone(),
+                    };
+                    app.selected_preset_id = app.custom_presets.first().map(|p| p.id.clone());
+                    app.run_mode = step.run_mode;
                     app.compare_chart_mode = step.mode;
-                    app.selected_line_source = step.line_src.clone();
+                    app.selected_curve_workload = step.curve_workload.map(str::to_string);
                     app.scatter_x_axis = step.x_axis;
                     app.diff_only_changed = step.diff_only_changed;
+                    app.thermal_dimension = step.thermal_dimension;
+                    app.dashboard_dimension = step.thermal_dimension;
+                    app.thermal_component = step.thermal_component;
+                    app.apply_smoke_dashboard(step.dashboard, &demo_stream, demo_batch.as_ref());
                     match step.drawer {
                         Some(RightDrawer::HardwareDiff) => {
                             if let Some((a, b)) = step.diff_pair {
@@ -1444,7 +1653,9 @@ impl CaliperApp {
                             app.active_drawer = Some(RightDrawer::HardwareDiff);
                         }
                         Some(RightDrawer::PresetEditor) => {
-                            if app.preset_draft_workloads.is_empty()
+                            app.preset_template_step = step.template_step;
+                            if !step.template_step
+                                && app.preset_draft_workloads.is_empty()
                                 && let Some((workloads, _, _)) =
                                     template_from_builtin_scenario(ScenarioId::OverclockTuning)
                             {
@@ -1473,6 +1684,42 @@ impl CaliperApp {
             cx.update(|cx| cx.quit());
         });
         task.detach();
+    }
+
+    /// Puts the Run tab into a simulated dashboard state for the smoke walkthrough (no worker
+    /// thread is started and nothing is saved).
+    fn apply_smoke_dashboard(
+        &mut self,
+        state: SmokeDashboard,
+        stream: &[TelemetrySample],
+        batch: Option<&BenchmarkBatch>,
+    ) {
+        match state {
+            SmokeDashboard::Off => {
+                self.dashboard_open = false;
+                self.is_running = false;
+                self.run_completed = false;
+                self.last_completed_batch = None;
+            }
+            SmokeDashboard::Running | SmokeDashboard::Finished => {
+                if self.live_buffer.is_empty() {
+                    self.live_buffer = live_buffer_from_stream(stream);
+                }
+                let finished = state == SmokeDashboard::Finished;
+                self.dashboard_open = true;
+                self.is_running = !finished;
+                self.run_completed = finished;
+                self.run_strategy = RunStrategy::stress_minutes(30);
+                self.run_title = "BIOS 1402 | EXPO 6000 + CO -15".into();
+                self.run_total = 7;
+                self.run_step = if finished { 7 } else { 3 };
+                self.run_pass = 2;
+                self.run_elapsed_ms = if finished { 1_800_000 } else { 754_000 };
+                self.run_current_workload = (!finished).then(|| "cpu.fp64_gemm_mt.v2".to_string());
+                self.run_telemetry_active = true;
+                self.last_completed_batch = if finished { batch.cloned() } else { None };
+            }
+        }
     }
 
     pub fn set_theme_preference(
@@ -1546,7 +1793,13 @@ impl CaliperApp {
     pub fn set_default_quick_mode(&mut self, quick: bool, cx: &mut Context<Self>) {
         self.config.quick_mode = quick;
         if !self.is_running {
-            self.run_quick_mode = quick;
+            self.run_mode = if quick {
+                RunModeChoice::Quick
+            } else if self.run_mode == RunModeChoice::Quick {
+                RunModeChoice::Standard
+            } else {
+                self.run_mode
+            };
         }
         self.persist_config();
         cx.notify();
@@ -1585,7 +1838,11 @@ impl CaliperApp {
             ..AppConfig::default()
         };
         if !self.is_running {
-            self.run_quick_mode = self.config.quick_mode;
+            self.run_mode = if self.config.quick_mode {
+                RunModeChoice::Quick
+            } else {
+                RunModeChoice::Standard
+            };
             self.run_enable_telemetry = self.config.enable_telemetry;
         }
         let cooldown_str = self.config.cooldown_ms.to_string();
@@ -1622,85 +1879,69 @@ impl CaliperApp {
         if self.is_running {
             return;
         }
+        let Some(preset) = self
+            .selected_preset_id
+            .as_ref()
+            .and_then(|pid| self.custom_presets.iter().find(|p| p.id == *pid))
+            .cloned()
+        else {
+            self.run_notices = vec![Notice::warning("Select or create a preset first.", vec![])];
+            cx.notify();
+            return;
+        };
+        let strategy = match self.resolve_run_strategy(cx) {
+            Ok(s) => s,
+            Err(key) => {
+                self.run_mode_error = Some(key);
+                cx.notify();
+                return;
+            }
+        };
 
         let raw_label = self.label_input.read(cx).value().to_string();
         let raw_tags = self.tags_input.read(cx).value().to_string();
         let notes = self.notes_input.read(cx).value().trim().to_string();
 
-        let (target, title, total_workloads, default_iters, default_cooldown, soak_override) =
-            match &self.selected_run_target {
-                SelectedRunTarget::Builtin(sid) => {
-                    let scenario = find_scenario(*sid).unwrap_or_else(|| {
-                        find_scenario(ScenarioId::OverclockTuning).expect("builtin")
-                    });
-                    (
-                        RunTarget::Builtin(scenario.id),
-                        scenario_title(self.lang, scenario.id).to_string(),
-                        scenario.workloads.len(),
-                        self.config.default_iterations.clamp(1, 20),
-                        self.config.cooldown_ms,
-                        None,
-                    )
-                }
-                SelectedRunTarget::CustomPreset(pid) => {
-                    let Some(preset) = self.custom_presets.iter().find(|p| p.id == *pid).cloned()
-                    else {
-                        self.run_notices = vec![Notice::warning(
-                            "Selected preset is no longer available.",
-                            vec![],
-                        )];
-                        self.selected_run_target =
-                            SelectedRunTarget::Builtin(ScenarioId::OverclockTuning);
-                        cx.notify();
-                        return;
-                    };
-                    let title = preset.name.clone();
-                    let count = preset.workloads.len();
-                    let iters = preset.default_iterations.clamp(1, 20);
-                    let cd = preset.cooldown_ms;
-                    let soak = preset.soak_duration_secs;
-                    (
-                        RunTarget::CustomPreset(preset),
-                        title,
-                        count,
-                        iters,
-                        cd,
-                        soak,
-                    )
-                }
-            };
-
-        let fallback_label = if self.run_quick_mode {
-            tf(self.lang, "{0} · Quick", &[&title])
-        } else {
-            title
+        let title = preset.name.clone();
+        let fallback_label = match strategy {
+            RunStrategy::Quick => tf(self.lang, "{0} (Quick)", &[&title]),
+            RunStrategy::Stress { duration_secs } => tf(
+                self.lang,
+                "{0} (Stress {1} min)",
+                &[&title, &duration_secs.div_ceil(60)],
+            ),
+            _ => title.clone(),
         };
         let label = resolve_batch_label(&raw_label, &fallback_label, false);
         let tags = parse_tags(&raw_tags);
         let run_config = RunConfig {
-            iterations: if self.run_quick_mode {
-                1
-            } else {
-                default_iters
-            },
-            quick: self.run_quick_mode,
-            cooldown_ms: if self.run_quick_mode {
-                0
-            } else {
-                default_cooldown
-            },
+            iterations: preset.default_iterations.clamp(1, 20),
+            quick: false,
+            cooldown_ms: preset.cooldown_ms,
             threads_override: None,
-            soak_duration_secs: soak_override,
+            soak_duration_secs: preset.soak_duration_secs,
             storage_dir: self.config.storage_dir.as_ref().map(PathBuf::from),
             gpu_adapter_filter: self.config.gpu_adapter_filter.clone(),
         };
 
+        let cancel = Arc::new(AtomicBool::new(false));
         self.is_running = true;
         self.run_completed = false;
         self.run_step = 0;
-        self.run_total = total_workloads;
+        self.run_total = preset.workloads.len();
+        self.run_pass = 0;
+        self.run_elapsed_ms = 0;
         self.run_current_workload = None;
-        self.live_telemetry = None;
+        self.run_strategy = strategy;
+        self.run_title = label.clone();
+        self.run_telemetry_active = self.run_enable_telemetry;
+        self.run_mode_error = None;
+        self.dashboard_open = true;
+        self.stop_requested = false;
+        self.live_buffer.clear();
+        self.last_completed_batch = None;
+        self.run_started_at = Some(Instant::now());
+        self.run_cancel = Some(Arc::clone(&cancel));
         self.run_notices.clear();
         if self.active_drawer == Some(RightDrawer::PresetEditor) {
             self.active_drawer = None;
@@ -1708,14 +1949,16 @@ impl CaliperApp {
         cx.notify();
 
         let request = RunRequest {
-            target,
+            target: RunTarget::CustomPreset(preset),
             label,
             tags,
             notes,
             hardware: self.hardware.clone(),
             hardware_ready: self.hardware_ready,
             run_config,
+            strategy,
             enable_telemetry: self.run_enable_telemetry,
+            cancel,
         };
         let rx = Arc::new(Mutex::new(spawn_scenario_run(request)));
 
@@ -1731,12 +1974,13 @@ impl CaliperApp {
                     let _ = this.update(cx, |app, cx| {
                         app.is_running = false;
                         app.active_run_task = None;
+                        app._run_ticker = None;
                         cx.notify();
                     });
                     break;
                 };
 
-                let finished = matches!(event, RunEvent::Completed(_) | RunEvent::Failed(_));
+                let finished = matches!(event, RunEvent::Completed { .. } | RunEvent::Failed(_));
                 let updated = this.update(cx, |app, cx| {
                     app.handle_run_event(event);
                     cx.notify();
@@ -1748,6 +1992,87 @@ impl CaliperApp {
             }
         });
         self.active_run_task = Some(task);
+
+        // 1 Hz clock so elapsed time keeps moving even when telemetry is off.
+        let ticker = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let keep = this
+                    .update(cx, |app, cx| {
+                        if !app.is_running {
+                            return false;
+                        }
+                        app.refresh_run_elapsed();
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        });
+        self._run_ticker = Some(ticker);
+    }
+
+    fn refresh_run_elapsed(&mut self) {
+        if let Some(start) = self.run_started_at {
+            self.run_elapsed_ms = start.elapsed().as_millis() as u64;
+        }
+    }
+
+    /// Requests a graceful stop: the worker finishes the test in flight and returns.
+    pub fn stop_benchmark(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.run_cancel.as_ref()
+            && self.is_running
+        {
+            cancel.store(true, Ordering::Relaxed);
+            self.stop_requested = true;
+            cx.notify();
+        }
+    }
+
+    /// Leaves the finished dashboard and returns to the preset setup view.
+    pub fn close_dashboard(&mut self, cx: &mut Context<Self>) {
+        if !self.is_running {
+            self.dashboard_open = false;
+            cx.notify();
+        }
+    }
+
+    /// One-click hand-off from a finished run to Compare: selects the new batch plus the most
+    /// relevant earlier batch as baseline and opens the thermal view for stress runs.
+    pub fn compare_last_run(&mut self, cx: &mut Context<Self>) {
+        let Some(new_batch) = self.last_completed_batch.clone() else {
+            self.set_active_tab(ActiveTab::Compare, cx);
+            return;
+        };
+        if let Some(base_id) = pick_quick_compare_baseline(&self.persisted_batches, &new_batch.id) {
+            self.force_sample_preview = false;
+            self.selected_compare_ids = vec![base_id.clone(), new_batch.id.clone()];
+            self.baseline_batch_id = Some(base_id);
+            self.sync_compare_selection();
+        }
+        let is_stress = new_batch
+            .run_profile
+            .as_ref()
+            .is_some_and(|p| p.is_stress());
+        let mode = if is_stress {
+            CompareChartMode::Thermals
+        } else {
+            CompareChartMode::GroupedBar
+        };
+        self.set_compare_chart_mode(mode, cx);
+        self.set_active_tab(ActiveTab::Compare, cx);
+    }
+
+    /// `true` when the finished run has an earlier batch to compare against.
+    pub fn has_quick_compare_baseline(&self) -> bool {
+        self.last_completed_batch
+            .as_ref()
+            .is_some_and(|b| pick_quick_compare_baseline(&self.persisted_batches, &b.id).is_some())
     }
 
     fn handle_run_event(&mut self, event: RunEvent) {
@@ -1756,39 +2081,72 @@ impl CaliperApp {
                 workload_id,
                 step,
                 total,
+                pass,
+                elapsed_ms,
             } => {
                 self.run_current_workload = Some(workload_id);
                 self.run_step = step;
                 self.run_total = total;
+                self.run_pass = pass;
+                self.run_elapsed_ms = elapsed_ms;
             }
-            RunEvent::Telemetry(summary) => {
-                self.live_telemetry = Some(*summary);
+            RunEvent::LiveSample(sample) => {
+                let t_ms = self
+                    .run_started_at
+                    .map(|s| s.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
+                self.run_elapsed_ms = t_ms;
+                self.live_buffer.push(t_ms, *sample);
             }
-            RunEvent::Completed(output) => {
-                self.finish_run_with_output(*output);
+            RunEvent::Completed {
+                output,
+                stopped_early,
+                covered_all,
+            } => {
+                self.finish_run_with_output(*output, stopped_early, covered_all);
             }
             RunEvent::Failed(notice) => {
                 self.is_running = false;
                 self.active_run_task = None;
+                self._run_ticker = None;
+                self.run_cancel = None;
+                self.refresh_run_elapsed();
                 self.run_notices.push(notice);
             }
         }
     }
 
-    fn finish_run_with_output(&mut self, output: caliper_workloads::BatchRunOutput) {
+    fn finish_run_with_output(
+        &mut self,
+        output: caliper_workloads::BatchRunOutput,
+        stopped_early: bool,
+        covered_all: bool,
+    ) {
         self.is_running = false;
-        self.run_completed = true;
         self.active_run_task = None;
+        self._run_ticker = None;
+        self.run_cancel = None;
         self.run_current_workload = None;
-        self.run_step = self.run_total;
+        self.refresh_run_elapsed();
 
-        if self.live_telemetry.is_none() {
-            self.live_telemetry = output
-                .batch
-                .results
-                .iter()
-                .rev()
-                .find_map(|r| r.telemetry.clone());
+        // A stopped standard / rounds run is incomplete and would skew comparisons; a stopped
+        // stress loop keeps every completed pass (it covered all tests at least once).
+        let keep = !stopped_early || (self.run_strategy.is_stress() && covered_all);
+        if !keep {
+            self.run_completed = false;
+            self.run_notices.push(Notice::warning(
+                "Run stopped. Nothing was saved because not every test finished.",
+                vec![],
+            ));
+            return;
+        }
+        self.run_completed = true;
+        self.run_step = self.run_total;
+        if stopped_early {
+            self.run_notices.push(Notice::info(
+                "Stress test stopped early. The completed passes were saved.",
+                vec![],
+            ));
         }
 
         match BatchStore::open(&self.data_dir) {
@@ -1958,6 +2316,9 @@ impl Render for CaliperApp {
         self.viewport_h = viewport.height.as_f32();
 
         let content = match self.active_tab {
+            ActiveTab::Run if self.dashboard_open => {
+                pages::run_dashboard::render(self, cx).into_any_element()
+            }
             ActiveTab::Run => pages::run::render(self, cx).into_any_element(),
             ActiveTab::Compare => pages::compare::render(self, cx).into_any_element(),
             ActiveTab::Batches => pages::batches::render(self, cx).into_any_element(),
@@ -2152,22 +2513,55 @@ fn build_smoke_walkthrough_steps() -> Vec<SmokeStep> {
                 lang,
                 theme,
                 mode: CompareChartMode::GroupedBar,
-                line_src: None,
+                curve_workload: None,
                 x_axis: ScatterXAxis::AvgPowerW,
                 drawer: None,
                 diff_pair: None,
                 diff_only_changed: false,
                 baseline: Some("sample-01"),
+                dashboard: SmokeDashboard::Off,
+                presets: SmokePresets::Listed,
+                template_step: false,
+                thermal_dimension: TelemetryDimension::Temperature,
+                thermal_component: SensorComponent::Cpu,
+                run_mode: RunModeChoice::Standard,
             };
             let compare = |mode: CompareChartMode| SmokeStep {
                 tab: ActiveTab::Compare,
                 mode,
                 ..base.clone()
             };
-            steps.push(base.clone());
-            // Run page with Preset Editor drawer open
+            // Run setup: preset list with every run mode, then the empty (template) state.
+            for run_mode in RunModeChoice::ALL {
+                steps.push(SmokeStep {
+                    run_mode,
+                    ..base.clone()
+                });
+            }
+            steps.push(SmokeStep {
+                presets: SmokePresets::Empty,
+                ..base.clone()
+            });
+            // New preset: template chooser, then the form, both with the drawer open.
             steps.push(SmokeStep {
                 drawer: Some(RightDrawer::PresetEditor),
+                template_step: true,
+                ..base.clone()
+            });
+            steps.push(SmokeStep {
+                drawer: Some(RightDrawer::PresetEditor),
+                ..base.clone()
+            });
+            // Live dashboard while running (every sensor dimension) and after finishing.
+            for dim in TelemetryDimension::ALL {
+                steps.push(SmokeStep {
+                    dashboard: SmokeDashboard::Running,
+                    thermal_dimension: dim,
+                    ..base.clone()
+                });
+            }
+            steps.push(SmokeStep {
+                dashboard: SmokeDashboard::Finished,
                 ..base.clone()
             });
             steps.push(compare(CompareChartMode::GroupedBar));
@@ -2180,13 +2574,24 @@ fn build_smoke_walkthrough_steps() -> Vec<SmokeStep> {
                 baseline: Some("sample-03"),
                 ..compare(CompareChartMode::GroupedBar)
             });
-            for src in [
-                LineChartSource::Workload("cpu.thread_scaling.v1".into()),
-                LineChartSource::Workload("mem.cache_latency_ladder.v1".into()),
-                LineChartSource::Telemetry(TelemetryTimelineMetric::CpuTempC),
-            ] {
+            // Thermal comparison + four-dimension timelines for every component.
+            for dim in TelemetryDimension::ALL {
+                for component in SensorComponent::ALL {
+                    steps.push(SmokeStep {
+                        thermal_dimension: dim,
+                        thermal_component: component,
+                        ..compare(CompareChartMode::Thermals)
+                    });
+                }
+            }
+            steps.push(SmokeStep {
+                drawer: Some(RightDrawer::HardwareDiff),
+                diff_pair: Some(("sample-01", "sample-03")),
+                ..compare(CompareChartMode::Thermals)
+            });
+            for wid in ["cpu.thread_scaling.v1", "mem.cache_latency_ladder.v1"] {
                 steps.push(SmokeStep {
-                    line_src: Some(src),
+                    curve_workload: Some(wid),
                     ..compare(CompareChartMode::MultiLine)
                 });
             }
@@ -2210,6 +2615,10 @@ fn build_smoke_walkthrough_steps() -> Vec<SmokeStep> {
             });
             steps.push(SmokeStep {
                 tab: ActiveTab::Batches,
+                ..base.clone()
+            });
+            steps.push(SmokeStep {
+                tab: ActiveTab::Batches,
                 drawer: Some(RightDrawer::HardwareDiff),
                 diff_pair: Some(("sample-01", "sample-03")),
                 diff_only_changed: true,
@@ -2230,6 +2639,73 @@ fn build_smoke_walkthrough_steps() -> Vec<SmokeStep> {
     steps
 }
 
+/// In-memory presets (never persisted) used by the smoke walkthrough when the user has none.
+fn smoke_demo_presets() -> Vec<CustomPreset> {
+    caliper_view_logic::PRESET_TEMPLATE_SCENARIOS
+        .iter()
+        .take(3)
+        .enumerate()
+        .filter_map(|(idx, sid)| {
+            let (workloads, iters, cooldown) = template_from_builtin_scenario(*sid)?;
+            let mut preset = CustomPreset::new(
+                caliper_view_logic::scenario_title(Lang::En, *sid),
+                "",
+                workloads,
+            );
+            preset.id = format!("smoke-demo-{idx}");
+            preset.default_iterations = iters;
+            preset.cooldown_ms = cooldown;
+            Some(preset)
+        })
+        .collect()
+}
+
+/// In-memory batches spanning all 5 built-in scenarios plus a custom stress preset so the
+/// `--smoke-compare` walkthrough exercises the wrapping filter chip bar with the drawer open.
+fn smoke_demo_batches(samples: &[BenchmarkBatch]) -> Vec<BenchmarkBatch> {
+    let Some(base) = samples.first() else {
+        return Vec::new();
+    };
+    let scenarios = [
+        (
+            ScenarioId::OverclockTuning,
+            None,
+            "BIOS 1402 | CO -15",
+            None,
+        ),
+        (ScenarioId::Gaming, None, "Gaming Baseline", None),
+        (ScenarioId::VideoRendering, None, "Render Pass", None),
+        (ScenarioId::ScientificComputing, None, "Science FP64", None),
+        (ScenarioId::DeepLearning, None, "Local LLM", None),
+        (
+            ScenarioId::Custom,
+            Some("AIO 360 Thermal Stress"),
+            "30 min Cooler Check",
+            Some(caliper_core::RunProfile {
+                mode: "stress".into(),
+                iterations: 1,
+                passes: 6,
+                target_duration_secs: Some(1800),
+                elapsed_secs: 1804,
+                stopped_early: false,
+            }),
+        ),
+    ];
+    scenarios
+        .into_iter()
+        .enumerate()
+        .map(|(i, (sid, preset_name, label, profile))| {
+            let mut b = base.clone();
+            b.id = format!("smoke-batch-{i:02}");
+            b.label = label.into();
+            b.scenario_id = sid;
+            b.preset_name = preset_name.map(str::to_string);
+            b.run_profile = profile;
+            b
+        })
+        .collect()
+}
+
 pub fn apply_theme_preference(pref: ThemePreference, window: &mut Window, cx: &mut App) {
     let mode = match pref {
         ThemePreference::System => ThemeMode::from(window.appearance()),
@@ -2244,8 +2720,10 @@ mod tests {
     // Explicit imports: a glob of `super::*` would pull GPUI's `test` macro over `#[test]`.
     use super::{
         ActiveTab, CompareChartMode, FOOTER_NAV_ITEM, Lang, Notice, PRIMARY_NAV_ITEMS,
-        ReportFormat, ReportOptions, RightDrawer, SmokeStep, ThemePreference,
-        build_smoke_walkthrough_steps, spawn_report_export_thread,
+        ReportFormat, ReportOptions, RightDrawer, RunModeChoice, SensorComponent, SmokeDashboard,
+        SmokePresets, SmokeStep, TelemetryDimension, ThemePreference,
+        build_smoke_walkthrough_steps, smoke_demo_batches, smoke_demo_presets,
+        spawn_report_export_thread,
     };
 
     #[test]
@@ -2283,6 +2761,7 @@ mod tests {
                 }
                 for mode in [
                     CompareChartMode::GroupedBar,
+                    CompareChartMode::Thermals,
                     CompareChartMode::MultiLine,
                     CompareChartMode::Radar,
                     CompareChartMode::Scatter,
@@ -2293,6 +2772,52 @@ mod tests {
                             .any(|s| s.tab == ActiveTab::Compare && s.mode == mode)
                     );
                 }
+                for dim in TelemetryDimension::ALL {
+                    for component in SensorComponent::ALL {
+                        assert!(
+                            subset.iter().any(|s| {
+                                s.mode == CompareChartMode::Thermals
+                                    && s.tab == ActiveTab::Compare
+                                    && s.thermal_dimension == dim
+                                    && s.thermal_component == component
+                            }),
+                            "thermal timeline {dim:?}/{component:?} missing"
+                        );
+                    }
+                    assert!(
+                        subset.iter().any(|s| {
+                            s.tab == ActiveTab::Run
+                                && s.dashboard == SmokeDashboard::Running
+                                && s.thermal_dimension == dim
+                        }),
+                        "live dashboard {dim:?} missing"
+                    );
+                }
+                assert!(
+                    subset
+                        .iter()
+                        .any(|s| s.dashboard == SmokeDashboard::Finished)
+                );
+                for run_mode in RunModeChoice::ALL {
+                    assert!(subset.iter().any(|s| s.run_mode == run_mode));
+                }
+                assert!(subset.iter().any(|s| s.presets == SmokePresets::Empty));
+                assert!(
+                    subset.iter().any(|s| {
+                        s.drawer == Some(RightDrawer::PresetEditor) && s.template_step
+                    })
+                );
+                assert!(
+                    subset.iter().any(|s| {
+                        s.drawer == Some(RightDrawer::PresetEditor) && !s.template_step
+                    })
+                );
+                assert!(
+                    subset.iter().any(|s| {
+                        s.tab == ActiveTab::Batches && s.drawer == Some(RightDrawer::HardwareDiff)
+                    }),
+                    "batches page must be exercised with the drawer open"
+                );
                 assert!(
                     subset.iter().any(|s| {
                         s.tab == ActiveTab::Run && s.drawer == Some(RightDrawer::PresetEditor)
@@ -2327,6 +2852,20 @@ mod tests {
                 assert!(bases.len() >= 2, "baseline switching must be exercised");
             }
         }
+    }
+
+    #[test]
+    fn smoke_demo_presets_and_batches_cover_template_and_filter_bar_width() {
+        let presets = smoke_demo_presets();
+        assert_eq!(presets.len(), 3);
+        let ids: std::collections::HashSet<_> = presets.iter().map(|p| p.id.clone()).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(presets.iter().all(|p| !p.workloads.is_empty()));
+
+        let samples = caliper_view_logic::sample_tuning_batches();
+        let batches = smoke_demo_batches(&samples);
+        let opts = caliper_view_logic::collect_scenario_filter_options(&batches, Lang::Zh);
+        assert_eq!(opts.len(), 6);
     }
 
     #[test]

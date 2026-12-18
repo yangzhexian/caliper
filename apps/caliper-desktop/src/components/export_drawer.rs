@@ -39,14 +39,18 @@ pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> Option<AnyEleme
 
     let lang = app.lang;
     let baseline_info = summarize_comparison_baseline(&selected, lang);
-    let context_line = tf(
-        lang,
-        "{0} batches · Base: {1}",
-        &[&selected.len(), &report.baseline_label],
-    );
+    let batch_count_text = tf(lang, "{0} batches", &[&selected.len()]);
+    let baseline_text = tf(lang, "Baseline anchor: {0}", &[&report.baseline_label]);
 
-    let header =
-        render_header(lang, context_line, using_sample, &baseline_info, cx).into_any_element();
+    let header = render_header(
+        lang,
+        batch_count_text,
+        baseline_text,
+        using_sample,
+        &baseline_info,
+        cx,
+    )
+    .into_any_element();
     let body = render_body(app, has_telemetry, cx).into_any_element();
     let footer = render_footer(app, cx).into_any_element();
     let theme = cx.theme();
@@ -69,7 +73,8 @@ pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> Option<AnyEleme
 
 fn render_header(
     lang: Lang,
-    context_line: String,
+    batch_count_text: String,
+    baseline_text: String,
     using_sample: bool,
     baseline_info: &caliper_view_logic::BaselineTransparencyInfo,
     cx: &mut Context<CaliperApp>,
@@ -78,15 +83,27 @@ fn render_header(
     let tooltip_text = baseline_info.tooltip_text.clone();
     let badge_label = baseline_info.badge_label.clone();
 
-    let mut meta_row = div().h_flex().items_center().gap_2().min_w_0().child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .text_xs()
-            .text_color(theme.muted_foreground)
-            .child(context_line),
-    );
+    let mut meta_row = div()
+        .h_flex()
+        .items_center()
+        .gap_3()
+        .min_w_0()
+        .child(
+            div()
+                .flex_none()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(batch_count_text),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(baseline_text),
+        );
     if using_sample {
         meta_row = meta_row.child(
             Tag::warning()

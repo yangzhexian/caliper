@@ -9,6 +9,10 @@ const SOURCES: &[(&str, &str)] = &[
     ("runner.rs", include_str!("runner.rs")),
     ("ui.rs", include_str!("ui.rs")),
     ("pages/run.rs", include_str!("pages/run.rs")),
+    (
+        "pages/run_dashboard.rs",
+        include_str!("pages/run_dashboard.rs"),
+    ),
     ("pages/compare.rs", include_str!("pages/compare.rs")),
     ("pages/batches.rs", include_str!("pages/batches.rs")),
     ("pages/settings.rs", include_str!("pages/settings.rs")),
@@ -18,6 +22,10 @@ const SOURCES: &[(&str, &str)] = &[
         include_str!("charts/grouped_bar.rs"),
     ),
     ("charts/multi_line.rs", include_str!("charts/multi_line.rs")),
+    (
+        "charts/thermal_view.rs",
+        include_str!("charts/thermal_view.rs"),
+    ),
     (
         "charts/efficiency_scatter.rs",
         include_str!("charts/efficiency_scatter.rs"),
@@ -164,5 +172,23 @@ fn every_desktop_ui_string_has_a_simplified_chinese_translation() {
         "missing zh translations ({}):\n{}",
         missing.len(),
         missing.join("\n")
+    );
+}
+
+#[test]
+fn no_middle_dot_separator_in_desktop_sources() {
+    const DOT: char = '\u{00B7}';
+    let mut hits = Vec::new();
+    for (file, src) in SOURCES {
+        for (no, line) in src.lines().enumerate() {
+            if line.contains(DOT) {
+                hits.push(format!("{file}:{}: {}", no + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "middle dot separator found in desktop UI:\n{}",
+        hits.join("\n")
     );
 }

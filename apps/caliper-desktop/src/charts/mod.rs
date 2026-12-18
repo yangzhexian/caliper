@@ -2,6 +2,7 @@ pub mod capability_radar;
 pub mod efficiency_scatter;
 pub mod grouped_bar;
 pub mod multi_line;
+pub mod thermal_view;
 
 use crate::ui::{ellipsize, hex_hsla, swatch};
 use caliper_core::Significance;

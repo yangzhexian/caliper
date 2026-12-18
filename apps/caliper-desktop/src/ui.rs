@@ -141,7 +141,8 @@ pub fn segmented(
     };
     let mut row = div()
         .h_flex()
-        .flex_none()
+        .flex_wrap()
+        .max_w_full()
         .items_center()
         .p(px(3.0))
         .gap(px(2.0))

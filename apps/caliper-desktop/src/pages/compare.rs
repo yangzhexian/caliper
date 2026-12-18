@@ -1,21 +1,20 @@
 use crate::app::{
-    ActiveTab, CaliperApp, CompareChartMode, LineChartSource, MAX_COMPARE_BATCHES,
-    MIN_COMPARE_BATCHES,
+    ActiveTab, CaliperApp, CompareChartMode, MAX_COMPARE_BATCHES, MIN_COMPARE_BATCHES,
 };
 use crate::charts::capability_radar::render_capability_radar_card;
 use crate::charts::efficiency_scatter::render_efficiency_scatter_card;
 use crate::charts::grouped_bar::render_grouped_bar_card;
 use crate::charts::multi_line::render_multi_line_card;
+use crate::charts::thermal_view::render_thermal_section;
 use crate::ui::{
     Lang, SegmentItem, caption, card, chip, ellipsize, page, page_header, segmented, swatch, t, tf,
 };
 use caliper_core::{BenchmarkBatch, ComparisonReport};
 use caliper_view_logic::{
-    BATCH_PALETTE_HEX, ScatterXAxis, TelemetryTimelineMetric, build_capability_radar,
-    build_efficiency_scatter, build_series_line_chart, build_stable_grouped_bar_chart,
-    build_telemetry_timeline_chart, classify_comparison_warnings, format_batch_meta_tooltip,
-    format_points_number, list_available_telemetry_metrics, list_curve_workloads,
-    list_scatter_workloads, summarize_comparison_baseline, workload_name,
+    BATCH_PALETTE_HEX, ScatterXAxis, build_capability_radar, build_efficiency_scatter,
+    build_series_line_chart, build_stable_grouped_bar_chart, classify_comparison_warnings,
+    format_batch_meta_tooltip, format_points_number, list_curve_workloads, list_scatter_workloads,
+    summarize_comparison_baseline, workload_name,
 };
 use gpui_kit::component::button::*;
 use gpui_kit::component::tag::Tag;
@@ -549,14 +548,16 @@ fn render_chart_mode_tabs(
     active: CompareChartMode,
     cx: &mut Context<CaliperApp>,
 ) -> impl IntoElement {
-    const MODES: [CompareChartMode; 4] = [
+    const MODES: [CompareChartMode; 5] = [
         CompareChartMode::GroupedBar,
+        CompareChartMode::Thermals,
         CompareChartMode::MultiLine,
         CompareChartMode::Radar,
         CompareChartMode::Scatter,
     ];
     let labels = [
         t(lang, "Scores"),
+        t(lang, "Thermals"),
         t(lang, "Curves"),
         t(lang, "Radar"),
         t(lang, "Efficiency"),
@@ -566,10 +567,10 @@ fn render_chart_mode_tabs(
         .zip(labels)
         .map(|(mode, label)| SegmentItem::new(label, *mode == active))
         .collect();
-    div().h_flex().child(segmented(
+    div().h_flex().flex_wrap().child(segmented(
         "chart-mode",
         items,
-        |this: &mut CaliperApp, idx, _, _| this.compare_chart_mode = MODES[idx],
+        |this: &mut CaliperApp, idx, _, cx| this.set_compare_chart_mode(MODES[idx], cx),
         cx,
     ))
 }
@@ -593,9 +594,11 @@ fn render_active_chart(
             }
             render_grouped_bar_card(lang, chart, cx).into_any_element()
         }
+        CompareChartMode::Thermals => {
+            render_thermal_section(app, selected, baseline_id, using_sample, cx).into_any_element()
+        }
         CompareChartMode::MultiLine => {
-            render_multi_line_section(app, selected, baseline_id, using_sample, cx)
-                .into_any_element()
+            render_multi_line_section(app, selected, baseline_id, cx).into_any_element()
         }
         CompareChartMode::Radar => {
             let radar = build_capability_radar(report);
@@ -613,64 +616,37 @@ fn render_active_chart(
     }
 }
 
-fn line_source_label(lang: Lang, src: &LineChartSource, title: &str) -> String {
-    match src {
-        LineChartSource::Workload(wid) => workload_name(lang, wid, title).to_string(),
-        LineChartSource::Telemetry(metric) => {
-            workload_name(lang, metric.id(), metric.label()).to_string()
-        }
-    }
-}
-
 fn render_multi_line_section(
     app: &CaliperApp,
     selected: &[BenchmarkBatch],
     baseline_id: &str,
-    using_sample: bool,
     cx: &mut Context<CaliperApp>,
 ) -> impl IntoElement {
     let lang = app.lang;
     let curve_workloads = list_curve_workloads(selected);
-    let streams = app.cached_telemetry_streams(selected, using_sample);
-    let telemetry_metrics = list_available_telemetry_metrics(&streams, None);
-
-    let resolved_source = resolve_line_source(
-        app.selected_line_source.as_ref(),
-        &curve_workloads,
-        &telemetry_metrics,
-    );
+    let active_wid = app
+        .selected_curve_workload
+        .as_ref()
+        .filter(|wid| curve_workloads.iter().any(|w| &w.workload_id == *wid))
+        .cloned()
+        .or_else(|| curve_workloads.first().map(|w| w.workload_id.clone()));
 
     let mut pickers = div().h_flex().gap_1p5().flex_wrap();
     for (idx, opt) in curve_workloads.iter().enumerate() {
-        let src = LineChartSource::Workload(opt.workload_id.clone());
-        let active = resolved_source.as_ref() == Some(&src);
-        let label = line_source_label(lang, &src, &opt.title);
+        let wid = opt.workload_id.clone();
+        let active = active_wid.as_deref() == Some(wid.as_str());
+        let label = workload_name(lang, &opt.workload_id, &opt.title).to_string();
         pickers = pickers.child(chip(("line-src-wl", idx), label, active, cx).on_click(
             cx.listener(move |this, _, _, cx| {
-                this.selected_line_source = Some(src.clone());
-                cx.notify();
-            }),
-        ));
-    }
-    for (idx, &metric) in telemetry_metrics.iter().enumerate() {
-        let src = LineChartSource::Telemetry(metric);
-        let active = resolved_source.as_ref() == Some(&src);
-        let label = line_source_label(lang, &src, metric.label());
-        pickers = pickers.child(chip(("line-src-tel", idx), label, active, cx).on_click(
-            cx.listener(move |this, _, _, cx| {
-                this.selected_line_source = Some(LineChartSource::Telemetry(metric));
+                this.selected_curve_workload = Some(wid.clone());
                 cx.notify();
             }),
         ));
     }
 
-    let chart_model = match &resolved_source {
-        Some(LineChartSource::Workload(wid)) => build_series_line_chart(selected, wid),
-        Some(LineChartSource::Telemetry(metric)) => {
-            build_telemetry_timeline_chart(&streams, None, *metric)
-        }
-        None => None,
-    };
+    let chart_model = active_wid
+        .as_deref()
+        .and_then(|wid| build_series_line_chart(selected, wid));
 
     match chart_model {
         Some(model) => render_multi_line_card(
@@ -688,30 +664,6 @@ fn render_multi_line_section(
                 cx,
             ))
             .into_any_element(),
-    }
-}
-
-fn resolve_line_source(
-    current: Option<&LineChartSource>,
-    curve_workloads: &[caliper_view_logic::WorkloadOption],
-    telemetry_metrics: &[TelemetryTimelineMetric],
-) -> Option<LineChartSource> {
-    if let Some(src) = current {
-        let valid = match src {
-            LineChartSource::Workload(wid) => curve_workloads.iter().any(|w| &w.workload_id == wid),
-            LineChartSource::Telemetry(m) => telemetry_metrics.contains(m),
-        };
-        if valid {
-            return Some(src.clone());
-        }
-    }
-    if let Some(first) = curve_workloads.first() {
-        Some(LineChartSource::Workload(first.workload_id.clone()))
-    } else {
-        telemetry_metrics
-            .first()
-            .copied()
-            .map(LineChartSource::Telemetry)
     }
 }
 

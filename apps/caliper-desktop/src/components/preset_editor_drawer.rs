@@ -1,10 +1,10 @@
 use crate::app::CaliperApp;
-use crate::ui::{Lang, caption, chip, divider, field, t, tf};
-use caliper_core::ScenarioId;
+use crate::ui::{Lang, caption, divider, field, t, tf};
+use caliper_core::find_scenario;
 use caliper_view_logic::{
-    ActiveWorkloadEntry, DRAWER_WIDTH, active_workload_catalog, compute_normalized_weight_shares,
-    preset_contains_thermal_soak, preset_editor_subsystems, scenario_title, subsystem_name,
-    workload_name,
+    ActiveWorkloadEntry, DRAWER_WIDTH, PRESET_TEMPLATE_SCENARIOS, active_workload_catalog,
+    compute_normalized_weight_shares, preset_contains_thermal_soak, preset_editor_subsystems,
+    scenario_description, scenario_title, subsystem_name, workload_name,
 };
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::Input;
@@ -13,21 +13,22 @@ use gpui_kit::component::{Icon, IconName, *};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-const TEMPLATE_SCENARIOS: [ScenarioId; 5] = [
-    ScenarioId::OverclockTuning,
-    ScenarioId::Gaming,
-    ScenarioId::VideoRendering,
-    ScenarioId::ScientificComputing,
-    ScenarioId::DeepLearning,
-];
-
 /// Renders the fixed-width right-hand Custom Preset Editor drawer (Run page).
+///
+/// New presets start at a template chooser (5 built-in templates or blank preset), then move to
+/// the workload/parameter form with a Back button to re-pick a template.
 pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> AnyElement {
     let lang = app.lang;
     let is_edit = app.preset_editing_id.is_some();
-    let header = render_header(lang, is_edit, cx).into_any_element();
-    let body = render_body(app, cx).into_any_element();
-    let footer = render_footer(app, cx).into_any_element();
+    let template_step = !is_edit && app.preset_template_step;
+
+    let header = render_header(lang, is_edit, template_step, cx).into_any_element();
+    let body = if template_step {
+        render_template_chooser(lang, cx).into_any_element()
+    } else {
+        render_form_body(app, cx).into_any_element()
+    };
+    let footer = render_footer(app, template_step, cx).into_any_element();
     let theme = cx.theme();
 
     div()
@@ -44,13 +45,40 @@ pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> AnyElement {
         .into_any_element()
 }
 
-fn render_header(lang: Lang, is_edit: bool, cx: &mut Context<CaliperApp>) -> impl IntoElement {
+fn render_header(
+    lang: Lang,
+    is_edit: bool,
+    template_step: bool,
+    cx: &mut Context<CaliperApp>,
+) -> impl IntoElement {
     let theme = cx.theme();
     let title = if is_edit {
         t(lang, "Edit custom preset")
+    } else if template_step {
+        t(lang, "Choose a template")
     } else {
         t(lang, "New custom preset")
     };
+
+    let mut left = div().h_flex().items_center().gap_1p5();
+    if !is_edit && !template_step {
+        left = left.child(
+            Button::new("preset-editor-back-btn")
+                .ghost()
+                .xsmall()
+                .label(t(lang, "Back"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.back_to_template_step(cx);
+                })),
+        );
+    }
+    left = left.child(
+        div()
+            .text_sm()
+            .font_semibold()
+            .text_color(theme.foreground)
+            .child(title),
+    );
 
     div()
         .h_flex()
@@ -61,13 +89,7 @@ fn render_header(lang: Lang, is_edit: bool, cx: &mut Context<CaliperApp>) -> imp
         .pb_3()
         .border_b_1()
         .border_color(theme.sidebar_border)
-        .child(
-            div()
-                .text_sm()
-                .font_semibold()
-                .text_color(theme.foreground)
-                .child(title),
-        )
+        .child(left)
         .child(
             Button::new("preset-editor-close-btn")
                 .ghost()
@@ -80,27 +102,114 @@ fn render_header(lang: Lang, is_edit: bool, cx: &mut Context<CaliperApp>) -> imp
         )
 }
 
-fn render_body(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
+fn render_template_chooser(lang: Lang, cx: &mut Context<CaliperApp>) -> impl IntoElement {
+    let theme = cx.theme();
+    let (fg, muted, border, hover_bg, primary) = (
+        theme.foreground,
+        theme.muted_foreground,
+        theme.border,
+        theme.muted.opacity(0.55),
+        theme.primary,
+    );
+
+    let mut list = div()
+        .id("preset-template-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scrollbar()
+        .px_4()
+        .py_3()
+        .v_flex()
+        .gap_2()
+        .child(caption(
+            t(lang, "Start from a built-in template or a blank preset."),
+            cx,
+        ));
+
+    for (idx, sid) in PRESET_TEMPLATE_SCENARIOS.into_iter().enumerate() {
+        let count = find_scenario(sid).map_or(0, |p| p.workloads.len());
+        let item = div()
+            .id(("preset-tpl-card", idx))
+            .v_flex()
+            .gap_1()
+            .px_3()
+            .py_2p5()
+            .rounded_md()
+            .border_1()
+            .border_color(border.opacity(0.75))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg).border_color(primary.opacity(0.45)))
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_medium()
+                            .text_color(fg)
+                            .child(scenario_title(lang, sid)),
+                    )
+                    .child(div().flex_none().text_xs().text_color(muted).child(tf(
+                        lang,
+                        "{0} tests",
+                        &[&count],
+                    ))),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(scenario_description(lang, sid)),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.apply_builtin_scenario_template(sid, window, cx);
+            }));
+        list = list.child(item);
+    }
+
+    let blank_card = div()
+        .id("preset-tpl-blank")
+        .v_flex()
+        .gap_1()
+        .px_3()
+        .py_2p5()
+        .rounded_md()
+        .border_1()
+        .border_color(border.opacity(0.75))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).border_color(primary.opacity(0.45)))
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_1p5()
+                .text_sm()
+                .font_medium()
+                .text_color(fg)
+                .child(Icon::new(IconName::Plus).xsmall())
+                .child(t(lang, "Blank preset")),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child(t(lang, "Start from scratch and pick tests yourself.")),
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.start_blank_preset(window, cx);
+        }));
+
+    list.child(divider(cx)).child(blank_card)
+}
+
+fn render_form_body(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
     let lang = app.lang;
     let has_soak = preset_contains_thermal_soak(&app.preset_draft_workloads);
     let shares = compute_normalized_weight_shares(&app.preset_draft_workloads);
     let catalog = active_workload_catalog();
-
-    let mut template_chips = div().h_flex().gap_1p5().flex_wrap();
-    for (idx, sid) in TEMPLATE_SCENARIOS.iter().enumerate() {
-        let scenario_id = *sid;
-        template_chips = template_chips.child(
-            chip(
-                ("preset-tpl", idx),
-                scenario_title(lang, scenario_id),
-                false,
-                cx,
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.apply_builtin_scenario_template(scenario_id, window, cx);
-            })),
-        );
-    }
 
     let mut params_row = div()
         .h_flex()
@@ -179,7 +288,7 @@ fn render_body(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoEleme
         workload_groups = workload_groups.child(group);
     }
 
-    let mut scroll = div()
+    div()
         .id("preset-editor-scroll")
         .flex_1()
         .min_h_0()
@@ -187,21 +296,7 @@ fn render_body(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoEleme
         .px_4()
         .py_3()
         .v_flex()
-        .gap_3();
-
-    if app.preset_editing_id.is_none() {
-        scroll = scroll
-            .child(
-                div()
-                    .v_flex()
-                    .gap_1p5()
-                    .child(caption(t(lang, "Start from scenario"), cx))
-                    .child(template_chips),
-            )
-            .child(divider(cx));
-    }
-
-    scroll
+        .gap_3()
         .child(field(
             t(lang, "Preset name"),
             Input::new(&app.preset_name_input).small(),
@@ -331,7 +426,11 @@ fn render_workload_row(
     row
 }
 
-fn render_footer(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
+fn render_footer(
+    app: &CaliperApp,
+    template_step: bool,
+    cx: &mut Context<CaliperApp>,
+) -> impl IntoElement {
     let lang = app.lang;
     let theme = cx.theme();
     let mut footer = div()
@@ -342,7 +441,7 @@ fn render_footer(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoEle
         .border_t_1()
         .border_color(theme.sidebar_border);
 
-    if let Some(ref err) = app.preset_editor_error {
+    if !template_step && let Some(ref err) = app.preset_editor_error {
         footer = footer.child(
             div()
                 .text_xs()
@@ -351,29 +450,26 @@ fn render_footer(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoEle
         );
     }
 
-    footer.child(
-        div()
-            .h_flex()
-            .items_center()
-            .justify_end()
-            .gap_2()
-            .child(
-                Button::new("preset-editor-cancel-btn")
-                    .ghost()
-                    .small()
-                    .label(t(lang, "Cancel"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.close_right_drawer(cx);
-                    })),
-            )
-            .child(
-                Button::new("preset-editor-save-btn")
-                    .primary()
-                    .small()
-                    .label(t(lang, "Save preset"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.save_preset_editor(cx);
-                    })),
-            ),
-    )
+    let mut row = div().h_flex().items_center().justify_end().gap_2().child(
+        Button::new("preset-editor-cancel-btn")
+            .ghost()
+            .small()
+            .label(t(lang, "Cancel"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_right_drawer(cx);
+            })),
+    );
+    if !template_step {
+        row = row.child(
+            Button::new("preset-editor-save-btn")
+                .primary()
+                .small()
+                .label(t(lang, "Save preset"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.save_preset_editor(cx);
+                })),
+        );
+    }
+
+    footer.child(row)
 }

@@ -1,24 +1,23 @@
 use crate::app::Notice;
-use caliper_core::{
-    ActiveTelemetryWindow, CustomPreset, HardwareFingerprint, ScenarioId, TelemetryProvider,
-    TelemetrySummary, WorkloadTelemetryCapture,
-};
-use caliper_telemetry::{LiveTelemetryProvider, collect_hardware_fingerprint};
-use caliper_workloads::{
-    BatchRunOutput, RunConfig, run_custom_preset_with_telemetry, run_scenario_with_telemetry,
-};
+use caliper_core::{CustomPreset, HardwareFingerprint, RunStrategy, ScenarioId, TelemetrySample};
+use caliper_telemetry::{LiveSampleSink, LiveTelemetryProvider, collect_hardware_fingerprint};
+use caliper_workloads::{BatchRunOutput, PlanTarget, RunConfig, run_with_strategy};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const MIN_TELEMETRY_EMIT_INTERVAL: Duration = Duration::from_secs(1);
+/// Minimum spacing between live samples forwarded to the UI (keeps repaints at ~1 Hz so the
+/// dashboard never competes with the benchmark for CPU time).
+const MIN_LIVE_EMIT_INTERVAL: Duration = Duration::from_millis(900);
 
 /// Benchmark target dispatched to the background worker thread.
 #[derive(Debug, Clone)]
 pub enum RunTarget {
+    #[allow(dead_code)]
     Builtin(ScenarioId),
     CustomPreset(CustomPreset),
 }
@@ -30,8 +29,12 @@ pub struct RunRequest {
     pub notes: String,
     pub hardware: HardwareFingerprint,
     pub hardware_ready: bool,
+    /// Base config carrying the preset's default iterations and cooldown.
     pub run_config: RunConfig,
+    pub strategy: RunStrategy,
     pub enable_telemetry: bool,
+    /// Polled before every workload; set it to stop the run gracefully.
+    pub cancel: Arc<AtomicBool>,
 }
 
 pub enum RunEvent {
@@ -39,74 +42,41 @@ pub enum RunEvent {
         workload_id: String,
         step: usize,
         total: usize,
+        pass: u32,
+        elapsed_ms: u64,
     },
-    Telemetry(Box<TelemetrySummary>),
-    Completed(Box<BatchRunOutput>),
+    LiveSample(Box<TelemetrySample>),
+    Completed {
+        output: Box<BatchRunOutput>,
+        stopped_early: bool,
+        covered_all: bool,
+    },
     Failed(Notice),
 }
 
-/// Wraps `LiveTelemetryProvider` and forwards throttled (>= 1 s) telemetry summaries to the UI.
-struct ObservingTelemetryProvider {
-    inner: LiveTelemetryProvider,
-    tx: Sender<RunEvent>,
-    last_emit: Arc<Mutex<Option<Instant>>>,
-}
-
-impl ObservingTelemetryProvider {
-    fn new(inner: LiveTelemetryProvider, tx: Sender<RunEvent>) -> Self {
-        Self {
-            inner,
-            tx,
-            last_emit: Arc::new(Mutex::new(None)),
-        }
-    }
-}
-
-impl TelemetryProvider for ObservingTelemetryProvider {
-    fn preflight_check(&self) -> Vec<String> {
-        self.inner.preflight_check()
-    }
-
-    fn start_window(&self, workload_id: &str) -> Option<Box<dyn ActiveTelemetryWindow>> {
-        let inner = self.inner.start_window(workload_id)?;
-        Some(Box::new(ObservingTelemetryWindow {
-            inner,
-            tx: self.tx.clone(),
-            last_emit: Arc::clone(&self.last_emit),
-        }))
-    }
-}
-
-struct ObservingTelemetryWindow {
-    inner: Box<dyn ActiveTelemetryWindow>,
-    tx: Sender<RunEvent>,
-    last_emit: Arc<Mutex<Option<Instant>>>,
-}
-
-impl ActiveTelemetryWindow for ObservingTelemetryWindow {
-    fn stop(self: Box<Self>) -> WorkloadTelemetryCapture {
-        let capture = self.inner.stop();
-        if let Some(summary) = capture.summary.clone() {
-            let should_emit = {
-                let mut guard = self.last_emit.lock().unwrap_or_else(|e| e.into_inner());
-                let now = Instant::now();
-                let ready = guard
-                    .map(|prev| now.duration_since(prev) >= MIN_TELEMETRY_EMIT_INTERVAL)
-                    .unwrap_or(true);
-                if ready {
-                    *guard = Some(now);
-                }
-                ready
-            };
-            if should_emit {
-                let _ = self.tx.send(RunEvent::Telemetry(Box::new(summary)));
+/// Builds a throttled live sample sink forwarding readings to the UI channel.
+fn live_sink(tx: Sender<RunEvent>) -> LiveSampleSink {
+    let last_emit: Mutex<Option<Instant>> = Mutex::new(None);
+    Arc::new(move |sample: &TelemetrySample| {
+        let ready = {
+            let mut guard = last_emit.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let ready = guard.is_none_or(|prev| now.duration_since(prev) >= MIN_LIVE_EMIT_INTERVAL);
+            if ready {
+                *guard = Some(now);
             }
+            ready
+        };
+        if ready {
+            let mut slim = sample.clone();
+            slim.per_core_util_pct = Vec::new();
+            slim.per_core_clock_mhz = Vec::new();
+            let _ = tx.send(RunEvent::LiveSample(Box::new(slim)));
         }
-        capture
-    }
+    })
 }
 
-/// Launches a scenario benchmark on a dedicated background OS thread and streams progress events.
+/// Launches a benchmark on a dedicated background OS thread and streams progress events.
 pub fn spawn_scenario_run(request: RunRequest) -> Receiver<RunEvent> {
     let (tx, rx) = mpsc::channel();
     let worker_tx = tx.clone();
@@ -139,51 +109,50 @@ fn execute_in_worker(request: RunRequest, tx: Sender<RunEvent>) {
     };
 
     let provider = request.enable_telemetry.then(|| {
-        let live = LiveTelemetryProvider::new()
-            .with_gpu_filter(request.run_config.gpu_adapter_filter.clone());
-        ObservingTelemetryProvider::new(live, tx.clone())
+        LiveTelemetryProvider::new()
+            .with_gpu_filter(request.run_config.gpu_adapter_filter.clone())
+            .with_live_sink(live_sink(tx.clone()))
     });
-    let provider_ref = provider.as_ref().map(|p| p as &dyn TelemetryProvider);
+    let provider_ref = provider
+        .as_ref()
+        .map(|p| p as &dyn caliper_core::TelemetryProvider);
 
     let progress_tx = tx.clone();
-    let outcome = catch_unwind(AssertUnwindSafe(move || match request.target {
-        RunTarget::Builtin(scenario_id) => run_scenario_with_telemetry(
-            scenario_id,
+    let cancel = Arc::clone(&request.cancel);
+    let outcome = catch_unwind(AssertUnwindSafe(move || {
+        let target = match &request.target {
+            RunTarget::Builtin(sid) => PlanTarget::Scenario(*sid),
+            RunTarget::CustomPreset(preset) => PlanTarget::Preset(preset),
+        };
+        run_with_strategy(
+            target,
             request.label,
             request.tags,
             request.notes,
             hardware,
             &request.run_config,
-            |wid, step, total| {
+            request.strategy,
+            Some(cancel.as_ref()),
+            |p| {
                 let _ = progress_tx.send(RunEvent::Progress {
-                    workload_id: wid.to_string(),
-                    step,
-                    total,
+                    workload_id: p.workload_id.to_string(),
+                    step: p.step,
+                    total: p.total,
+                    pass: p.pass,
+                    elapsed_ms: p.elapsed_ms,
                 });
             },
             provider_ref,
-        ),
-        RunTarget::CustomPreset(preset) => run_custom_preset_with_telemetry(
-            &preset,
-            request.label,
-            request.tags,
-            request.notes,
-            hardware,
-            &request.run_config,
-            |wid, step, total| {
-                let _ = progress_tx.send(RunEvent::Progress {
-                    workload_id: wid.to_string(),
-                    step,
-                    total,
-                });
-            },
-            provider_ref,
-        ),
+        )
     }));
 
     match outcome {
-        Ok(output) => {
-            let _ = tx.send(RunEvent::Completed(Box::new(output)));
+        Ok(out) => {
+            let _ = tx.send(RunEvent::Completed {
+                output: Box::new(out.output),
+                stopped_early: out.stopped_early,
+                covered_all: out.covered_all_workloads,
+            });
         }
         Err(_) => {
             let _ = tx.send(RunEvent::Failed(Notice::error(
@@ -213,7 +182,35 @@ fn prepare_storage_dir(dir: &Path) -> Result<(), Notice> {
 mod tests {
     use super::*;
     use caliper_core::BatchStore;
+    use std::sync::atomic::Ordering;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn quick_config() -> RunConfig {
+        RunConfig {
+            iterations: 1,
+            quick: true,
+            cooldown_ms: 0,
+            threads_override: Some(2),
+            ..RunConfig::default()
+        }
+    }
+
+    fn collect(rx: Receiver<RunEvent>) -> (Vec<(usize, usize, u32)>, usize, Option<RunEvent>) {
+        let mut steps = Vec::new();
+        let mut live = 0;
+        while let Ok(event) = rx.recv() {
+            match event {
+                RunEvent::Progress {
+                    step, total, pass, ..
+                } => steps.push((step, total, pass)),
+                RunEvent::LiveSample(_) => live += 1,
+                done @ (RunEvent::Completed { .. } | RunEvent::Failed(_)) => {
+                    return (steps, live, Some(done));
+                }
+            }
+        }
+        (steps, live, None)
+    }
 
     #[test]
     fn prepare_storage_dir_rejects_regular_file_path() {
@@ -251,39 +248,33 @@ mod tests {
             notes: "automated runner test".into(),
             hardware: HardwareFingerprint::default(),
             hardware_ready: true,
-            run_config: RunConfig {
-                iterations: 1,
-                quick: true,
-                cooldown_ms: 0,
-                threads_override: Some(2),
-                ..RunConfig::default()
-            },
+            run_config: quick_config(),
+            strategy: RunStrategy::Quick,
             enable_telemetry: true,
+            cancel: Arc::new(AtomicBool::new(false)),
         };
 
-        let rx = spawn_scenario_run(request);
-        let mut progress_steps = Vec::new();
-        let mut completed = None;
+        let (steps, _live, done) = collect(spawn_scenario_run(request));
+        assert_eq!(steps.len(), 7);
+        assert_eq!(steps.first(), Some(&(1, 7, 1)));
+        assert_eq!(steps.last(), Some(&(7, 7, 1)));
 
-        while let Ok(event) = rx.recv() {
-            match event {
-                RunEvent::Progress { step, total, .. } => progress_steps.push((step, total)),
-                RunEvent::Telemetry(_) => {}
-                RunEvent::Completed(output) => {
-                    completed = Some(*output);
-                    break;
-                }
-                RunEvent::Failed(err) => panic!("runner failed unexpectedly: {err:?}"),
-            }
-        }
-
-        assert_eq!(progress_steps.len(), 7);
-        assert_eq!(progress_steps.first(), Some(&(1, 7)));
-        assert_eq!(progress_steps.last(), Some(&(7, 7)));
-
-        let output = completed.expect("runner emitted Completed event");
+        let Some(RunEvent::Completed {
+            output,
+            stopped_early,
+            covered_all,
+        }) = done
+        else {
+            panic!("runner did not complete");
+        };
+        assert!(!stopped_early);
+        assert!(covered_all);
         assert_eq!(output.batch.label, "desktop-runner-smoke");
         assert_eq!(output.batch.results.len(), 7);
+        assert_eq!(
+            output.batch.run_profile.as_ref().map(|p| p.mode.as_str()),
+            Some("quick")
+        );
 
         let store = BatchStore::open(&tmp_dir).unwrap();
         let batch_path = store.save(&output.batch).unwrap();
@@ -303,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn background_runner_executes_custom_preset_with_metadata_and_baseline() {
+    fn background_runner_executes_custom_preset_rounds_with_metadata_and_baseline() {
         use caliper_core::{BASELINE_VERSION, PresetStore, ScenarioWorkloadWeight};
 
         let nanos = SystemTime::now()
@@ -334,10 +325,6 @@ mod tests {
             ))
             .expect("save preset");
 
-        let reloaded = preset_store.list().expect("reload presets");
-        assert_eq!(reloaded.len(), 1);
-        assert_eq!(reloaded[0].id, saved_preset.id);
-
         let request = RunRequest {
             target: RunTarget::CustomPreset(saved_preset.clone()),
             label: "custom-preset-smoke".into(),
@@ -345,33 +332,18 @@ mod tests {
             notes: String::new(),
             hardware: HardwareFingerprint::default(),
             hardware_ready: true,
-            run_config: RunConfig {
-                iterations: 1,
-                quick: true,
-                cooldown_ms: 0,
-                threads_override: Some(2),
-                ..RunConfig::default()
-            },
+            run_config: quick_config(),
+            strategy: RunStrategy::rounds(2),
             enable_telemetry: false,
+            cancel: Arc::new(AtomicBool::new(false)),
         };
 
-        let rx = spawn_scenario_run(request);
-        let mut steps = Vec::new();
-        let mut completed = None;
-        while let Ok(event) = rx.recv() {
-            match event {
-                RunEvent::Progress { step, total, .. } => steps.push((step, total)),
-                RunEvent::Telemetry(_) => {}
-                RunEvent::Completed(output) => {
-                    completed = Some(*output);
-                    break;
-                }
-                RunEvent::Failed(err) => panic!("custom preset runner failed: {err:?}"),
-            }
-        }
-
-        assert_eq!(steps, vec![(1, 2), (2, 2)]);
-        let output = completed.expect("completed");
+        let (steps, live, done) = collect(spawn_scenario_run(request));
+        assert_eq!(steps, vec![(1, 2, 1), (2, 2, 1)]);
+        assert_eq!(live, 0, "telemetry disabled -> no live samples");
+        let Some(RunEvent::Completed { output, .. }) = done else {
+            panic!("custom preset runner failed");
+        };
         assert_eq!(output.batch.scenario_id, ScenarioId::Custom);
         assert_eq!(
             output.batch.preset_id.as_deref(),
@@ -383,8 +355,43 @@ mod tests {
             Some(BASELINE_VERSION)
         );
         assert_eq!(output.batch.results.len(), 2);
+        assert!(output.batch.results.iter().all(|r| r.samples.len() == 2));
+        let profile = output.batch.run_profile.expect("profile");
+        assert_eq!(profile.mode, "rounds");
+        assert_eq!(profile.iterations, 2);
         assert!(output.batch.composite_score.unwrap_or(0.0) > 0.0);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cancelled_runner_reports_stopped_early_without_results() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        cancel.store(true, Ordering::Relaxed);
+        let request = RunRequest {
+            target: RunTarget::Builtin(ScenarioId::OverclockTuning),
+            label: "cancel".into(),
+            tags: vec![],
+            notes: String::new(),
+            hardware: HardwareFingerprint::default(),
+            hardware_ready: true,
+            run_config: quick_config(),
+            strategy: RunStrategy::stress_minutes(5),
+            enable_telemetry: false,
+            cancel,
+        };
+        let (steps, _, done) = collect(spawn_scenario_run(request));
+        assert!(steps.is_empty());
+        let Some(RunEvent::Completed {
+            output,
+            stopped_early,
+            covered_all,
+        }) = done
+        else {
+            panic!("expected completion");
+        };
+        assert!(stopped_early);
+        assert!(!covered_all);
+        assert!(output.batch.results.is_empty());
     }
 }

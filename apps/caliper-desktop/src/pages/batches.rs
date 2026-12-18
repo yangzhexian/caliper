@@ -1,12 +1,11 @@
 use crate::app::{ActiveTab, CaliperApp, NoticeTone};
 use crate::ui::{
-    Lang, SegmentItem, caption, card, chip, divider, field, format_short_timestamp, page,
-    page_header, segmented, t, tf,
+    Lang, caption, card, chip, divider, field, format_short_timestamp, page, page_header, t, tf,
 };
-use caliper_core::{BenchmarkBatch, ScenarioId};
+use caliper_core::BenchmarkBatch;
 use caliper_view_logic::{
-    BatchFilterQuery, batch_display_scenario, collect_unique_tags, filter_batches,
-    format_points_number, scenario_title, summarize_batch_telemetry_badge,
+    BatchFilterQuery, batch_scenario_caption, collect_scenario_filter_options, collect_unique_tags,
+    describe_run_profile, filter_batches, format_points_number, summarize_batch_telemetry_badge,
 };
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::Input;
@@ -14,25 +13,17 @@ use gpui_kit::component::{IconName, *};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-const SCENARIO_FILTERS: [Option<ScenarioId>; 7] = [
-    None,
-    Some(ScenarioId::OverclockTuning),
-    Some(ScenarioId::Gaming),
-    Some(ScenarioId::VideoRendering),
-    Some(ScenarioId::ScientificComputing),
-    Some(ScenarioId::DeepLearning),
-    Some(ScenarioId::Custom),
-];
-
 pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
     let lang = app.lang;
     let search_text = app.batch_search_input.read(cx).value().to_string();
     let query = BatchFilterQuery {
         search_text,
         tag: app.batch_filter_tag.clone(),
-        scenario: app.batch_filter_scenario,
+        scenario: None,
+        scenario_key: app.batch_filter_scenario_key.clone(),
     };
     let filtered = filter_batches(&app.persisted_batches, &query);
+    let scenario_options = collect_scenario_filter_options(&app.persisted_batches, lang);
     let unique_tags = collect_unique_tags(&app.persisted_batches);
 
     let mut col = page().child(page_header(
@@ -46,6 +37,7 @@ pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElemen
     col.child(render_filters(
         app,
         &query,
+        &scenario_options,
         &unique_tags,
         filtered.len(),
         cx,
@@ -156,24 +148,14 @@ fn render_notice(
 fn render_filters(
     app: &CaliperApp,
     query: &BatchFilterQuery,
+    scenario_options: &[(String, String)],
     unique_tags: &[String],
     matched: usize,
     cx: &mut Context<CaliperApp>,
 ) -> impl IntoElement {
     let lang = app.lang;
     let has_filter =
-        !query.search_text.trim().is_empty() || query.scenario.is_some() || query.tag.is_some();
-
-    let scenario_items = SCENARIO_FILTERS
-        .iter()
-        .map(|sid| {
-            let label = match sid {
-                None => t(lang, "All"),
-                Some(id) => scenario_title(lang, *id),
-            };
-            SegmentItem::new(label, app.batch_filter_scenario == *sid)
-        })
-        .collect();
+        !query.search_text.trim().is_empty() || query.scenario_key.is_some() || query.tag.is_some();
 
     let mut top = div()
         .h_flex()
@@ -203,18 +185,54 @@ fn render_filters(
         );
     }
 
-    let mut body = card(cx)
-        .gap_3()
-        .child(top)
-        .child(div().h_flex().flex_wrap().child(segmented(
-            "batch-scenario-filter",
-            scenario_items,
-            |this: &mut CaliperApp, idx, _, _| this.batch_filter_scenario = SCENARIO_FILTERS[idx],
-            cx,
-        )));
+    let mut body = card(cx).gap_3().child(top);
+
+    if !scenario_options.is_empty() {
+        // Individual wrapping chips ensure the filter bar always fits inside the container even
+        // when the right-hand drawer is open or the window is narrowed to its minimum width.
+        let all_active = app.batch_filter_scenario_key.is_none();
+        let mut scenario_chips = div()
+            .h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_1p5()
+            .flex_wrap()
+            .child(
+                chip("batch-scenario-all", t(lang, "All"), all_active, cx).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.batch_filter_scenario_key = None;
+                        cx.notify();
+                    },
+                )),
+            );
+        for (idx, (key, label)) in scenario_options.iter().enumerate() {
+            let active = app.batch_filter_scenario_key.as_deref() == Some(key.as_str());
+            let key_clone = key.clone();
+            scenario_chips = scenario_chips.child(
+                chip(("batch-scenario-chip", idx), label.clone(), active, cx).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        if this.batch_filter_scenario_key.as_deref() == Some(key_clone.as_str()) {
+                            this.batch_filter_scenario_key = None;
+                        } else {
+                            this.batch_filter_scenario_key = Some(key_clone.clone());
+                        }
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        body = body.child(scenario_chips);
+    }
 
     if !unique_tags.is_empty() {
-        let mut tags = div().h_flex().items_center().gap_1p5().flex_wrap();
+        let mut tags = div()
+            .h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_1p5()
+            .flex_wrap();
         for (idx, tag) in unique_tags.iter().enumerate() {
             let active = app
                 .batch_filter_tag
@@ -325,23 +343,21 @@ fn render_batch_row(
     let is_importing = app.argus_importing_batch_id.as_deref() == Some(batch.id.as_str());
     let any_importing = app.argus_importing_batch_id.is_some();
 
-    let ram = batch
-        .hardware
-        .memory_configured_mt_s
-        .map_or_else(|| t(lang, "unknown").to_string(), |v| format!("{v} MT/s"));
-    let bios = if batch.hardware.bios_version.trim().is_empty() {
-        t(lang, "unknown").to_string()
-    } else {
-        batch.hardware.bios_version.trim().to_string()
-    };
-    let meta = format!(
-        "{} · {} · {} · BIOS {} · {}",
-        format_short_timestamp(&batch.created_at_utc),
-        batch_display_scenario(batch, lang),
-        tf(lang, "{0} tests", &[&batch.results.len()]),
-        bios,
-        ram
-    );
+    let mut meta_row = div()
+        .h_flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x_3()
+        .gap_y_0p5()
+        .text_xs()
+        .text_color(muted)
+        .child(format_short_timestamp(&batch.created_at_utc));
+    if let Some(scen) = batch_scenario_caption(batch, lang) {
+        meta_row = meta_row.child(scen);
+    }
+    if let Some(profile_text) = describe_run_profile(lang, batch.run_profile.as_ref()) {
+        meta_row = meta_row.child(profile_text);
+    }
 
     let mut info_col = div()
         .v_flex()
@@ -366,7 +382,7 @@ fn render_batch_row(
                 .when(is_a, |d| d.child(ab_badge("A", info)))
                 .when(is_b, |d| d.child(ab_badge("B", warning))),
         )
-        .child(div().text_xs().text_color(muted).truncate().child(meta));
+        .child(meta_row);
 
     let mut tag_row = div().h_flex().items_center().gap_1().flex_wrap();
     let mut has_tags = false;
@@ -606,61 +622,71 @@ fn render_host(app: &CaliperApp, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     let fp = &app.hardware;
     let unknown = t(lang, "unknown");
-    let or_unknown = |s: &str| {
-        if s.trim().is_empty() {
-            unknown.to_string()
-        } else {
-            s.trim().to_string()
-        }
+    let non_empty = |s: &str| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
     };
-    let list_or_unknown = |v: &[String]| {
-        if v.is_empty() {
-            unknown.to_string()
-        } else {
-            v.join(" | ")
-        }
-    };
-    let items: [(&'static str, String); 7] = [
+    let board_name = non_empty(&format!(
+        "{} {}",
+        fp.motherboard_vendor.trim(),
+        fp.motherboard_product.trim()
+    ))
+    .unwrap_or_else(|| unknown.to_string());
+
+    let items: [(&'static str, String, Option<String>); 5] = [
         (
             t(lang, "CPU"),
-            format!(
-                "{} · {}",
-                or_unknown(&fp.cpu_model),
-                tf(
-                    lang,
-                    "{0} cores / {1} threads",
-                    &[&fp.physical_cores, &fp.logical_processors]
-                )
-            ),
+            non_empty(&fp.cpu_model).unwrap_or_else(|| unknown.to_string()),
+            Some(tf(
+                lang,
+                "{0} cores / {1} threads",
+                &[&fp.physical_cores, &fp.logical_processors],
+            )),
         ),
         (
             t(lang, "Motherboard"),
-            format!(
-                "{} · BIOS {}",
-                or_unknown(&format!(
-                    "{} {}",
-                    fp.motherboard_vendor, fp.motherboard_product
-                )),
-                or_unknown(&fp.bios_version)
-            ),
+            board_name,
+            non_empty(&fp.bios_version).map(|v| format!("BIOS {v}")),
         ),
         (
             t(lang, "Memory"),
-            format!(
-                "{:.1} GiB · {}",
-                fp.memory_total_gib,
-                fp.memory_configured_mt_s
-                    .map_or_else(|| unknown.to_string(), |v| format!("{v} MT/s"))
-            ),
+            format!("{:.1} GiB", fp.memory_total_gib),
+            fp.memory_configured_mt_s.map(|v| format!("{v} MT/s")),
         ),
-        (t(lang, "GPU"), list_or_unknown(&fp.gpu_adapters)),
-        (t(lang, "Storage"), list_or_unknown(&fp.storage_devices)),
-        (t(lang, "OS"), or_unknown(&fp.os_version)),
-        (t(lang, "Power Plan"), or_unknown(&fp.power_plan)),
+        (
+            t(lang, "GPU"),
+            if fp.gpu_adapters.is_empty() {
+                unknown.to_string()
+            } else {
+                fp.gpu_adapters.join(", ")
+            },
+            None,
+        ),
+        (
+            t(lang, "Storage"),
+            if fp.storage_devices.is_empty() {
+                unknown.to_string()
+            } else {
+                fp.storage_devices.join(", ")
+            },
+            None,
+        ),
     ];
 
     let mut rows = div().v_flex().gap_2();
-    for (k, v) in items {
+    for (k, primary, secondary) in items {
+        let mut value_cell = div()
+            .h_flex()
+            .flex_1()
+            .min_w_0()
+            .flex_wrap()
+            .items_baseline()
+            .gap_x_3()
+            .gap_y_0p5()
+            .child(div().text_color(theme.foreground).child(primary));
+        if let Some(sec) = secondary {
+            value_cell = value_cell.child(div().text_color(theme.muted_foreground).child(sec));
+        }
         rows = rows.child(
             div()
                 .h_flex()
@@ -670,17 +696,11 @@ fn render_host(app: &CaliperApp, cx: &App) -> impl IntoElement {
                 .child(
                     div()
                         .flex_none()
-                        .w(px(96.0))
+                        .w(px(88.0))
                         .text_color(theme.muted_foreground)
                         .child(k),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(theme.foreground)
-                        .child(v),
-                ),
+                .child(value_cell),
         );
     }
 
