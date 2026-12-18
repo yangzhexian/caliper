@@ -106,7 +106,7 @@ pub fn compute_run_progress(
 }
 
 /// Formats a compact single-line telemetry status readout (e.g.
-/// `CPU 4.85 GHz · 82% | GPU 58°C · 148W | RAM 24.8 GiB`).
+/// `CPU 4.85 GHz, 82% | GPU 58°C, 148W | RAM 24.8 GiB`).
 ///
 /// Returns `None` when no finite sensor fields are present.
 pub fn format_compact_telemetry(lang: Lang, summary: &TelemetrySummary) -> Option<String> {
@@ -206,7 +206,7 @@ fn format_cpu_segment(summary: &TelemetrySummary) -> Option<String> {
     if parts.is_empty() {
         None
     } else {
-        Some(format!("CPU {}", parts.join(" · ")))
+        Some(format!("CPU {}", parts.join(", ")))
     }
 }
 
@@ -241,7 +241,7 @@ fn format_gpu_segment(summary: &TelemetrySummary) -> Option<String> {
     if parts.is_empty() {
         None
     } else {
-        Some(format!("GPU {}", parts.join(" · ")))
+        Some(format!("GPU {}", parts.join(", ")))
     }
 }
 
@@ -315,11 +315,11 @@ mod tests {
         };
         assert_eq!(
             format_compact_telemetry(Lang::En, &full).as_deref(),
-            Some("CPU 4.85 GHz · 82% | GPU 58°C · 148W | RAM 24.8 GiB")
+            Some("CPU 4.85 GHz, 82% | GPU 58°C, 148W | RAM 24.8 GiB")
         );
         assert_eq!(
             format_compact_telemetry(Lang::Zh, &full).as_deref(),
-            Some("CPU 4.85 GHz · 82% | GPU 58°C · 148W | 内存 24.8 GiB")
+            Some("CPU 4.85 GHz, 82% | GPU 58°C, 148W | 内存 24.8 GiB")
         );
 
         let partial = TelemetrySummary {
@@ -330,7 +330,7 @@ mod tests {
         };
         assert_eq!(
             format_compact_telemetry(Lang::En, &partial).as_deref(),
-            Some("CPU 950 MHz · 65W · 71°C")
+            Some("CPU 950 MHz, 65W, 71°C")
         );
 
         let empty = TelemetrySummary::default();

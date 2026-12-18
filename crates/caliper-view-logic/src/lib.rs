@@ -1,5 +1,6 @@
 pub mod batches;
 pub mod chart_helpers;
+pub mod dashboard;
 pub mod export;
 pub mod i18n;
 pub mod layout;
@@ -7,10 +8,23 @@ pub mod presets;
 pub mod runtime;
 pub mod sample_data;
 pub mod telemetry_timeline;
+pub mod thermal;
 
 pub use batches::{
-    BatchFilterQuery, DiffSeverity, HardwareDiffRow, HardwareDiffSummary, build_hardware_diff_rows,
-    collect_unique_tags, filter_batches, summarize_batch_telemetry_badge,
+    BatchFilterQuery, DiffSeverity, HardwareDiffRow, HardwareDiffSummary, batch_scenario_caption,
+    batch_scenario_key, build_hardware_diff_rows, collect_scenario_filter_options,
+    collect_unique_tags, filter_batches, pick_quick_compare_baseline,
+    summarize_batch_telemetry_badge,
+};
+pub use dashboard::{
+    DashboardProgress, DashboardState, LIVE_BUFFER_CAPACITY, LivePoint, LiveReading,
+    LiveTelemetryBuffer, build_live_dimension_chart, component_seen, compute_dashboard_progress,
+    describe_run_profile, describe_run_strategy, format_live_value, live_buffer_from_stream,
+    live_readings, parse_rounds_input, parse_stress_minutes_input,
+};
+pub use thermal::{
+    THERMAL_NOISE_C, ThermalCell, ThermalComparisonModel, ThermalComponentRow, ThermalSource,
+    build_thermal_comparison, missing_sensor_hint,
 };
 
 pub use chart_helpers::{
@@ -42,12 +56,12 @@ pub use layout::{
 };
 pub use presets::{
     ActiveWorkloadEntry, PRESET_MAX_COOLDOWN_MS, PRESET_MAX_ITERATIONS, PRESET_MAX_SOAK_SECS,
-    PRESET_MIN_ITERATIONS, PresetFormInput, PresetValidationError, THERMAL_SOAK_WORKLOAD_ID,
-    active_workload_catalog, compute_normalized_weight_shares, equalize_preset_weights,
-    format_preset_subtitle, infer_workload_subsystem, normalized_weight_percent_for,
-    preset_contains_thermal_soak, preset_editor_subsystems, step_editable_weight,
-    template_from_builtin_scenario, unique_clone_preset_name, validate_and_build_preset,
-    weights_to_editable_points,
+    PRESET_MIN_ITERATIONS, PRESET_TEMPLATE_SCENARIOS, PresetFormInput, PresetValidationError,
+    THERMAL_SOAK_WORKLOAD_ID, active_workload_catalog, compute_normalized_weight_shares,
+    equalize_preset_weights, format_preset_subtitle, infer_template_scenario,
+    infer_workload_subsystem, normalized_weight_percent_for, preset_contains_thermal_soak,
+    preset_editor_subsystems, step_editable_weight, template_from_builtin_scenario,
+    unique_clone_preset_name, validate_and_build_preset, weights_to_editable_points,
 };
 pub use runtime::{
     RunProgressView, compute_run_progress, format_compact_telemetry, format_compact_telemetry_bar,
@@ -55,7 +69,10 @@ pub use runtime::{
 };
 pub use sample_data::{sample_comparison_report, sample_telemetry_streams, sample_tuning_batches};
 pub use telemetry_timeline::{
-    TelemetryTimelineMetric, build_telemetry_timeline_chart, list_available_telemetry_metrics,
+    MAX_TIMELINE_POINTS, SensorComponent, TelemetryDimension, TelemetryTimelineMetric,
+    build_telemetry_timeline_chart, extract_relative_points, format_clock_secs,
+    format_timeline_label, list_available_telemetry_metrics, metric_available, sample_unix_ms,
+    timeline_bucket_secs,
 };
 
 use caliper_core::{

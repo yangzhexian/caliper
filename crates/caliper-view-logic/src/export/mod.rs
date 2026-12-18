@@ -924,6 +924,7 @@ mod tests {
             baseline_version: Some(BASELINE_VERSION.into()),
             preset_id: None,
             preset_name: None,
+            run_profile: None,
         };
         let batches = vec![mk("b1", "Base", 1000.0), mk("b2", "Tuned", 1080.0)];
         let report = compare_batches(&batches, "b1").expect("report");

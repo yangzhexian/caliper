@@ -2,6 +2,104 @@ use crate::{BATCH_PALETTE_HEX, LineChartSeries, MultiBatchLineChartModel};
 use caliper_core::{BenchmarkBatch, ScoreDirection, SeriesPoint, Subsystem, TelemetrySample};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+/// Maximum number of time buckets per timeline so multi-hour stress logs stay light to render.
+pub const MAX_TIMELINE_POINTS: usize = 240;
+
+/// Candidate bucket widths (seconds) for adaptive timeline downsampling.
+const BUCKET_STEPS_SECS: [f64; 13] = [
+    0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0,
+];
+
+/// Hardware component a sensor channel belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SensorComponent {
+    Cpu,
+    Gpu,
+    Board,
+}
+
+impl SensorComponent {
+    pub const ALL: [Self; 3] = [Self::Cpu, Self::Gpu, Self::Board];
+
+    /// English source label (translate with `tr`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU",
+            Self::Gpu => "GPU",
+            Self::Board => "Motherboard",
+        }
+    }
+
+    /// Stable palette color for component-keyed charts (live dashboard).
+    pub fn color_hex(self) -> u32 {
+        match self {
+            Self::Cpu => BATCH_PALETTE_HEX[0],
+            Self::Gpu => BATCH_PALETTE_HEX[1],
+            Self::Board => BATCH_PALETTE_HEX[2],
+        }
+    }
+}
+
+/// The four sensor dimensions shown for long stress runs: temperature, power, clock, utilization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetryDimension {
+    Temperature,
+    Power,
+    Clock,
+    Utilization,
+}
+
+impl TelemetryDimension {
+    pub const ALL: [Self; 4] = [
+        Self::Temperature,
+        Self::Power,
+        Self::Clock,
+        Self::Utilization,
+    ];
+
+    /// English source label (translate with `tr`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Temperature => "Temperature",
+            Self::Power => "Power",
+            Self::Clock => "Clock",
+            Self::Utilization => "Utilization",
+        }
+    }
+
+    pub fn unit_symbol(self) -> &'static str {
+        match self {
+            Self::Temperature => "°C",
+            Self::Power => "W",
+            Self::Clock => "MHz",
+            Self::Utilization => "%",
+        }
+    }
+
+    /// Channels of this dimension in display order (CPU, GPU, motherboard).
+    pub fn metrics(self) -> &'static [TelemetryTimelineMetric] {
+        use TelemetryTimelineMetric as M;
+        match self {
+            Self::Temperature => &[M::CpuTempC, M::GpuTempC, M::BoardTempC],
+            Self::Power => &[M::CpuPowerW, M::GpuPowerW],
+            Self::Clock => &[M::CpuClockMhz, M::GpuClockMhz],
+            Self::Utilization => &[M::CpuUtilPct, M::GpuUtilPct],
+        }
+    }
+
+    /// Channel of this dimension for `component`, if one exists (no motherboard power/clock).
+    pub fn metric_for(self, component: SensorComponent) -> Option<TelemetryTimelineMetric> {
+        self.metrics()
+            .iter()
+            .copied()
+            .find(|m| m.component() == component)
+    }
+}
 
 /// Selectable time-series sensor channels from `<batch_id>.tel.jsonl`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -12,10 +110,27 @@ pub enum TelemetryTimelineMetric {
     CpuPowerW,
     GpuTempC,
     GpuPowerW,
+    CpuUtilPct,
+    GpuClockMhz,
+    GpuUtilPct,
+    BoardTempC,
 }
 
 impl TelemetryTimelineMetric {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 9] = [
+        Self::CpuTempC,
+        Self::CpuClockMhz,
+        Self::CpuPowerW,
+        Self::GpuTempC,
+        Self::GpuPowerW,
+        Self::CpuUtilPct,
+        Self::GpuClockMhz,
+        Self::GpuUtilPct,
+        Self::BoardTempC,
+    ];
+
+    /// Channels rendered into exported reports (kept stable for report consumers).
+    pub const EXPORT_DEFAULT: [Self; 5] = [
         Self::CpuTempC,
         Self::CpuClockMhz,
         Self::CpuPowerW,
@@ -30,6 +145,10 @@ impl TelemetryTimelineMetric {
             Self::CpuPowerW => "telemetry.cpu_power_w",
             Self::GpuTempC => "telemetry.gpu_temp_c",
             Self::GpuPowerW => "telemetry.gpu_power_w",
+            Self::CpuUtilPct => "telemetry.cpu_util_pct",
+            Self::GpuClockMhz => "telemetry.gpu_clock_mhz",
+            Self::GpuUtilPct => "telemetry.gpu_util_pct",
+            Self::BoardTempC => "telemetry.board_temp_c",
         }
     }
 
@@ -40,6 +159,10 @@ impl TelemetryTimelineMetric {
             Self::CpuPowerW => "CPU Power",
             Self::GpuTempC => "GPU Temp",
             Self::GpuPowerW => "GPU Power",
+            Self::CpuUtilPct => "CPU Usage",
+            Self::GpuClockMhz => "GPU Clock",
+            Self::GpuUtilPct => "GPU Usage",
+            Self::BoardTempC => "Board Temp",
         }
     }
 
@@ -50,28 +173,52 @@ impl TelemetryTimelineMetric {
             Self::CpuPowerW => "CPU Package Power Timeline",
             Self::GpuTempC => "GPU Core Temperature Timeline",
             Self::GpuPowerW => "GPU Board Power Timeline",
+            Self::CpuUtilPct => "CPU Utilization Timeline",
+            Self::GpuClockMhz => "GPU Core Clock Timeline",
+            Self::GpuUtilPct => "GPU Utilization Timeline",
+            Self::BoardTempC => "Motherboard Temperature Timeline",
         }
     }
 
     pub fn unit_symbol(self) -> &'static str {
+        self.dimension().unit_symbol()
+    }
+
+    pub fn component(self) -> SensorComponent {
         match self {
-            Self::CpuTempC | Self::GpuTempC => "°C",
-            Self::CpuClockMhz => "MHz",
-            Self::CpuPowerW | Self::GpuPowerW => "W",
+            Self::CpuTempC | Self::CpuClockMhz | Self::CpuPowerW | Self::CpuUtilPct => {
+                SensorComponent::Cpu
+            }
+            Self::GpuTempC | Self::GpuPowerW | Self::GpuClockMhz | Self::GpuUtilPct => {
+                SensorComponent::Gpu
+            }
+            Self::BoardTempC => SensorComponent::Board,
+        }
+    }
+
+    pub fn dimension(self) -> TelemetryDimension {
+        match self {
+            Self::CpuTempC | Self::GpuTempC | Self::BoardTempC => TelemetryDimension::Temperature,
+            Self::CpuPowerW | Self::GpuPowerW => TelemetryDimension::Power,
+            Self::CpuClockMhz | Self::GpuClockMhz => TelemetryDimension::Clock,
+            Self::CpuUtilPct | Self::GpuUtilPct => TelemetryDimension::Utilization,
         }
     }
 
     pub fn subsystem(self) -> Subsystem {
-        match self {
-            Self::CpuTempC | Self::CpuClockMhz | Self::CpuPowerW => Subsystem::Cpu,
-            Self::GpuTempC | Self::GpuPowerW => Subsystem::Gpu,
+        match self.component() {
+            SensorComponent::Cpu => Subsystem::Cpu,
+            SensorComponent::Gpu => Subsystem::Gpu,
+            SensorComponent::Board => Subsystem::System,
         }
     }
 
     pub fn direction(self) -> ScoreDirection {
-        match self {
-            Self::CpuClockMhz => ScoreDirection::HigherIsBetter,
-            Self::CpuTempC | Self::CpuPowerW | Self::GpuTempC | Self::GpuPowerW => {
+        match self.dimension() {
+            TelemetryDimension::Clock | TelemetryDimension::Utilization => {
+                ScoreDirection::HigherIsBetter
+            }
+            TelemetryDimension::Temperature | TelemetryDimension::Power => {
                 ScoreDirection::LowerIsBetter
             }
         }
@@ -84,61 +231,176 @@ impl TelemetryTimelineMetric {
             Self::CpuPowerW => sample.cpu_power_w,
             Self::GpuTempC => sample.gpu_temp_c,
             Self::GpuPowerW => sample.gpu_power_w,
+            Self::CpuUtilPct => sample.cpu_util_pct,
+            Self::GpuClockMhz => sample.gpu_clock_mhz,
+            Self::GpuUtilPct => sample.gpu_util_pct,
+            Self::BoardTempC => sample.board_temp_c,
         }?;
         raw.is_finite().then_some(raw)
     }
 }
 
-/// Projects `.tel.jsonl` time-series telemetry streams across multiple batches into a standard
-/// `MultiBatchLineChartModel` aligned by relative seconds from each batch's first matching sample.
+/// Parses an RFC 3339 sample timestamp into Unix milliseconds.
+pub fn sample_unix_ms(sample: &TelemetrySample) -> Option<i64> {
+    let trimmed = sample.timestamp_utc.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dt = OffsetDateTime::parse(trimmed, &Rfc3339).ok()?;
+    i64::try_from(dt.unix_timestamp_nanos() / 1_000_000).ok()
+}
+
+/// Returns `(relative_seconds, value)` points for `metric`, aligned to the first matching sample.
 ///
-/// Missing sensors or empty streams are skipped without panicking. Palette indices match each
-/// batch's position in `streams`.
-pub fn build_telemetry_timeline_chart(
-    streams: &[(&BenchmarkBatch, &[TelemetrySample])],
+/// Wall-clock timestamps are preferred whenever every matching sample carries one (persisted
+/// desktop streams restart `elapsed_ms` at each workload window, so timestamps are the only
+/// continuous axis); otherwise `elapsed_ms` is used.
+pub fn extract_relative_points(
+    samples: &[TelemetrySample],
     workload_id: Option<&str>,
     metric: TelemetryTimelineMetric,
-) -> Option<MultiBatchLineChartModel> {
-    let mut series: Vec<LineChartSeries> = Vec::new();
-    let mut x_ticks: BTreeMap<i64, String> = BTreeMap::new();
+) -> Vec<(f64, f64)> {
+    let matching: Vec<(&TelemetrySample, f64)> = samples
+        .iter()
+        .filter(|s| matches_workload(s, workload_id))
+        .filter_map(|s| metric.extract(s).map(|v| (s, v)))
+        .collect();
+    if matching.is_empty() {
+        return Vec::new();
+    }
+    let stamps: Vec<Option<i64>> = matching.iter().map(|(s, _)| sample_unix_ms(s)).collect();
+    let use_stamps = stamps.iter().all(Option::is_some);
+    let mut raw: Vec<(i64, f64)> = matching
+        .iter()
+        .zip(stamps)
+        .map(|((s, v), stamp)| {
+            let t = if use_stamps {
+                stamp.unwrap_or_default()
+            } else {
+                i64::try_from(s.elapsed_ms).unwrap_or(i64::MAX)
+            };
+            (t, *v)
+        })
+        .collect();
+    raw.sort_by_key(|(t, _)| *t);
+    let start = raw[0].0;
+    raw.into_iter()
+        .map(|(t, v)| (t.saturating_sub(start) as f64 / 1000.0, v))
+        .collect()
+}
 
-    for (idx, &(batch, samples)) in streams.iter().enumerate() {
-        let points = extract_aligned_series(samples, workload_id, metric);
-        if points.is_empty() {
-            continue;
+/// Picks the smallest bucket width (seconds) keeping `span_secs` within `MAX_TIMELINE_POINTS`.
+pub fn timeline_bucket_secs(span_secs: f64) -> f64 {
+    let span = if span_secs.is_finite() {
+        span_secs.max(0.0)
+    } else {
+        0.0
+    };
+    BUCKET_STEPS_SECS
+        .iter()
+        .copied()
+        .find(|step| span / step <= MAX_TIMELINE_POINTS as f64)
+        .unwrap_or(BUCKET_STEPS_SECS[BUCKET_STEPS_SECS.len() - 1])
+}
+
+/// Formats a relative time tick: `12s`, `2.5s`, `4:05`, `1:02:03`.
+pub fn format_timeline_label(sec: f64) -> String {
+    let sec = if sec.is_finite() { sec.max(0.0) } else { 0.0 };
+    if sec < 60.0 {
+        if (sec - sec.round()).abs() < 1e-6 {
+            format!("{}s", sec.round() as i64)
+        } else {
+            format!("{sec:.1}s")
         }
-        for pt in &points {
-            let bucket = (pt.x_value * 10.0).round() as i64;
-            x_ticks.entry(bucket).or_insert_with(|| pt.x_label.clone());
+    } else {
+        format_clock_secs(sec.round() as u64)
+    }
+}
+
+/// Formats whole seconds as `m:ss` or `h:mm:ss`.
+pub fn format_clock_secs(total: u64) -> String {
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// One raw series before bucketing.
+pub(crate) struct RawSeries {
+    pub id: String,
+    pub label: String,
+    pub color_hex: u32,
+    pub points: Vec<(f64, f64)>,
+}
+
+pub(crate) struct LineModelMeta {
+    pub workload_id: String,
+    pub title: String,
+    pub subsystem: Subsystem,
+    pub unit_symbol: String,
+    pub direction: ScoreDirection,
+}
+
+/// Buckets raw series onto a shared adaptive time axis and assembles a line chart model.
+pub(crate) fn assemble_time_model(
+    raw: Vec<RawSeries>,
+    meta: LineModelMeta,
+) -> Option<MultiBatchLineChartModel> {
+    let raw: Vec<RawSeries> = raw.into_iter().filter(|r| !r.points.is_empty()).collect();
+    if raw.is_empty() {
+        return None;
+    }
+    let span = raw
+        .iter()
+        .flat_map(|r| r.points.iter().map(|(t, _)| *t))
+        .fold(0.0_f64, f64::max);
+    let bucket = timeline_bucket_secs(span);
+
+    let mut x_ticks: BTreeMap<i64, String> = BTreeMap::new();
+    let mut series = Vec::with_capacity(raw.len());
+    for r in raw {
+        let mut buckets: BTreeMap<i64, (f64, usize)> = BTreeMap::new();
+        for (t, v) in r.points {
+            let key = (t / bucket).round() as i64;
+            let entry = buckets.entry(key).or_insert((0.0, 0));
+            entry.0 += v;
+            entry.1 += 1;
         }
+        let points: Vec<SeriesPoint> = buckets
+            .into_iter()
+            .map(|(key, (sum, count))| {
+                let sec = key as f64 * bucket;
+                let label = format_timeline_label(sec);
+                x_ticks.entry(key).or_insert_with(|| label.clone());
+                SeriesPoint {
+                    x_label: label,
+                    x_value: sec,
+                    y_value: sum / count as f64,
+                }
+            })
+            .collect();
         let extra_metrics = summarize_timeline_metrics(&points);
         series.push(LineChartSeries {
-            batch_id: batch.id.clone(),
-            batch_label: batch.label.clone(),
-            color_hex: BATCH_PALETTE_HEX[idx % BATCH_PALETTE_HEX.len()],
+            batch_id: r.id,
+            batch_label: r.label,
+            color_hex: r.color_hex,
             points,
             extra_metrics,
         });
     }
 
-    if series.is_empty() {
-        return None;
-    }
-
     let x_labels: Vec<String> = x_ticks.into_values().collect();
     let (x_min, x_max, y_min, y_max) = compute_series_bounds(&series);
-
-    let title = match workload_id {
-        Some(wid) => format!("{} ({wid})", metric.title()),
-        None => metric.title().to_string(),
-    };
-
     Some(MultiBatchLineChartModel {
-        workload_id: metric.id().to_string(),
-        title,
-        subsystem: metric.subsystem(),
-        unit_symbol: metric.unit_symbol().to_string(),
-        direction: metric.direction(),
+        workload_id: meta.workload_id,
+        title: meta.title,
+        subsystem: meta.subsystem,
+        unit_symbol: meta.unit_symbol,
+        direction: meta.direction,
         x_labels,
         x_min,
         x_max,
@@ -148,6 +410,42 @@ pub fn build_telemetry_timeline_chart(
     })
 }
 
+/// Projects `.tel.jsonl` time-series telemetry streams across multiple batches into a standard
+/// `MultiBatchLineChartModel` aligned by relative time from each batch's first matching sample.
+///
+/// Missing sensors or empty streams are skipped without panicking. Palette indices match each
+/// batch's position in `streams`. Long streams are downsampled to `MAX_TIMELINE_POINTS` buckets.
+pub fn build_telemetry_timeline_chart(
+    streams: &[(&BenchmarkBatch, &[TelemetrySample])],
+    workload_id: Option<&str>,
+    metric: TelemetryTimelineMetric,
+) -> Option<MultiBatchLineChartModel> {
+    let raw: Vec<RawSeries> = streams
+        .iter()
+        .enumerate()
+        .map(|(idx, &(batch, samples))| RawSeries {
+            id: batch.id.clone(),
+            label: batch.label.clone(),
+            color_hex: BATCH_PALETTE_HEX[idx % BATCH_PALETTE_HEX.len()],
+            points: extract_relative_points(samples, workload_id, metric),
+        })
+        .collect();
+    let title = match workload_id {
+        Some(wid) => format!("{} ({wid})", metric.title()),
+        None => metric.title().to_string(),
+    };
+    assemble_time_model(
+        raw,
+        LineModelMeta {
+            workload_id: metric.id().to_string(),
+            title,
+            subsystem: metric.subsystem(),
+            unit_symbol: metric.unit_symbol().to_string(),
+            direction: metric.direction(),
+        },
+    )
+}
+
 /// Returns the subset of telemetry metrics that have at least one valid sample across `streams`.
 pub fn list_available_telemetry_metrics(
     streams: &[(&BenchmarkBatch, &[TelemetrySample])],
@@ -155,67 +453,27 @@ pub fn list_available_telemetry_metrics(
 ) -> Vec<TelemetryTimelineMetric> {
     TelemetryTimelineMetric::ALL
         .into_iter()
-        .filter(|&metric| {
-            streams.iter().any(|(_, samples)| {
-                samples
-                    .iter()
-                    .any(|s| matches_workload(s, workload_id) && metric.extract(s).is_some())
-            })
-        })
+        .filter(|&metric| metric_available(streams, workload_id, metric))
         .collect()
+}
+
+/// `true` when at least one stream has a finite reading for `metric`.
+pub fn metric_available(
+    streams: &[(&BenchmarkBatch, &[TelemetrySample])],
+    workload_id: Option<&str>,
+    metric: TelemetryTimelineMetric,
+) -> bool {
+    streams.iter().any(|(_, samples)| {
+        samples
+            .iter()
+            .any(|s| matches_workload(s, workload_id) && metric.extract(s).is_some())
+    })
 }
 
 fn matches_workload(sample: &TelemetrySample, workload_id: Option<&str>) -> bool {
     match workload_id {
         Some(wid) => sample.workload_id.as_deref() == Some(wid),
         None => true,
-    }
-}
-
-fn extract_aligned_series(
-    samples: &[TelemetrySample],
-    workload_id: Option<&str>,
-    metric: TelemetryTimelineMetric,
-) -> Vec<SeriesPoint> {
-    let mut raw: Vec<(u64, f64)> = samples
-        .iter()
-        .filter(|s| matches_workload(s, workload_id))
-        .filter_map(|s| metric.extract(s).map(|v| (s.elapsed_ms, v)))
-        .collect();
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    raw.sort_by_key(|(ms, _)| *ms);
-    let start_ms = raw[0].0;
-
-    // Quantize relative time to 0.5 s buckets so multi-batch streams align cleanly on shared ticks.
-    let mut buckets: BTreeMap<i64, (f64, usize)> = BTreeMap::new();
-    for (ms, val) in raw {
-        let rel_sec = ms.saturating_sub(start_ms) as f64 / 1000.0;
-        let half_sec_bucket = (rel_sec * 2.0).round() as i64;
-        let entry = buckets.entry(half_sec_bucket).or_insert((0.0, 0));
-        entry.0 += val;
-        entry.1 += 1;
-    }
-
-    buckets
-        .into_iter()
-        .map(|(bucket, (sum, count))| {
-            let sec = bucket as f64 / 2.0;
-            SeriesPoint {
-                x_label: format_relative_sec(sec),
-                x_value: sec,
-                y_value: sum / count as f64,
-            }
-        })
-        .collect()
-}
-
-fn format_relative_sec(sec: f64) -> String {
-    if (sec - sec.round()).abs() < 1e-6 {
-        format!("{}s", sec.round() as i64)
-    } else {
-        format!("{sec:.1}s")
     }
 }
 
@@ -248,4 +506,156 @@ fn compute_series_bounds(series: &[LineChartSeries]) -> (f64, f64, f64, f64) {
         }
     }
     (x_min, x_max, y_min, y_max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use caliper_core::{HardwareFingerprint, SCHEMA_VERSION, ScenarioId};
+
+    fn batch(id: &str) -> BenchmarkBatch {
+        BenchmarkBatch {
+            schema_version: SCHEMA_VERSION,
+            id: id.into(),
+            label: id.into(),
+            tags: vec![],
+            notes: String::new(),
+            scenario_id: ScenarioId::OverclockTuning,
+            created_at_utc: "2026-12-18T00:00:00Z".into(),
+            app_version: "0".into(),
+            hardware: HardwareFingerprint::default(),
+            results: vec![],
+            composite_score: None,
+            warnings: vec![],
+            baseline_version: None,
+            preset_id: None,
+            preset_name: None,
+            run_profile: None,
+        }
+    }
+
+    fn stamped(min: u32, sec: u32, wid: &str, elapsed_ms: u64, temp: f64) -> TelemetrySample {
+        TelemetrySample {
+            timestamp_utc: format!("2026-12-18T08:{min:02}:{sec:02}Z"),
+            elapsed_ms,
+            workload_id: Some(wid.into()),
+            cpu_temp_c: Some(temp),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn prefers_wall_clock_timestamps_over_per_window_elapsed_ms() {
+        // Two workload windows each restart elapsed_ms at 500 ms, but timestamps are continuous.
+        let samples = vec![
+            stamped(0, 0, "a", 500, 60.0),
+            stamped(0, 1, "a", 1000, 62.0),
+            stamped(0, 30, "b", 500, 80.0),
+            stamped(0, 31, "b", 1000, 82.0),
+        ];
+        let pts = extract_relative_points(&samples, None, TelemetryTimelineMetric::CpuTempC);
+        let xs: Vec<f64> = pts.iter().map(|p| p.0).collect();
+        assert_eq!(xs, vec![0.0, 1.0, 30.0, 31.0]);
+
+        // Without timestamps, elapsed_ms is the fallback axis.
+        let bare: Vec<TelemetrySample> = samples
+            .iter()
+            .cloned()
+            .map(|mut s| {
+                s.timestamp_utc.clear();
+                s
+            })
+            .collect();
+        let pts = extract_relative_points(&bare, Some("b"), TelemetryTimelineMetric::CpuTempC);
+        assert_eq!(pts, vec![(0.0, 80.0), (0.5, 82.0)]);
+    }
+
+    #[test]
+    fn adaptive_buckets_cap_long_stress_logs_and_format_clock_labels() {
+        assert_eq!(timeline_bucket_secs(12.0), 0.5);
+        assert_eq!(timeline_bucket_secs(120.0), 0.5);
+        assert_eq!(timeline_bucket_secs(121.0), 1.0);
+        assert_eq!(timeline_bucket_secs(3600.0), 15.0);
+        assert_eq!(timeline_bucket_secs(8.0 * 3600.0), 120.0);
+        assert_eq!(timeline_bucket_secs(f64::NAN), 0.5);
+        assert_eq!(timeline_bucket_secs(1e12), 1800.0);
+
+        assert_eq!(format_timeline_label(0.0), "0s");
+        assert_eq!(format_timeline_label(2.5), "2.5s");
+        assert_eq!(format_timeline_label(59.0), "59s");
+        assert_eq!(format_timeline_label(245.0), "4:05");
+        assert_eq!(format_timeline_label(3723.0), "1:02:03");
+        assert_eq!(format_clock_secs(0), "0:00");
+
+        // A 1 hour stream at 500 ms cadence collapses to <= MAX_TIMELINE_POINTS buckets.
+        let b = batch("long");
+        let samples: Vec<TelemetrySample> = (0..7200_u64)
+            .map(|i| TelemetrySample {
+                elapsed_ms: i * 500,
+                cpu_temp_c: Some(60.0 + (i % 10) as f64),
+                ..Default::default()
+            })
+            .collect();
+        let refs = vec![(&b, samples.as_slice())];
+        let chart = build_telemetry_timeline_chart(&refs, None, TelemetryTimelineMetric::CpuTempC)
+            .expect("long chart");
+        assert!(chart.x_labels.len() <= MAX_TIMELINE_POINTS + 1);
+        assert!(chart.x_labels.len() > 100);
+        assert_eq!(chart.x_labels.first().map(String::as_str), Some("0s"));
+        assert_eq!(chart.x_labels.last().map(String::as_str), Some("1:00:00"));
+    }
+
+    #[test]
+    fn dimensions_map_components_and_missing_board_sensor_yields_none() {
+        use TelemetryDimension as D;
+        assert_eq!(
+            D::Temperature.metric_for(SensorComponent::Board),
+            Some(TelemetryTimelineMetric::BoardTempC)
+        );
+        assert_eq!(D::Power.metric_for(SensorComponent::Board), None);
+        assert_eq!(
+            D::Utilization.metric_for(SensorComponent::Gpu),
+            Some(TelemetryTimelineMetric::GpuUtilPct)
+        );
+        for dim in D::ALL {
+            for m in dim.metrics() {
+                assert_eq!(m.dimension(), dim);
+                assert_eq!(m.unit_symbol(), dim.unit_symbol());
+            }
+        }
+        let total: usize = D::ALL.iter().map(|d| d.metrics().len()).sum();
+        assert_eq!(total, TelemetryTimelineMetric::ALL.len());
+
+        let b = batch("x");
+        let samples = vec![TelemetrySample {
+            cpu_util_pct: Some(99.0),
+            gpu_util_pct: Some(97.0),
+            ..Default::default()
+        }];
+        let refs = vec![(&b, samples.as_slice())];
+        assert!(
+            build_telemetry_timeline_chart(&refs, None, TelemetryTimelineMetric::BoardTempC)
+                .is_none()
+        );
+        assert!(!metric_available(
+            &refs,
+            None,
+            TelemetryTimelineMetric::BoardTempC
+        ));
+        assert_eq!(
+            list_available_telemetry_metrics(&refs, None),
+            vec![
+                TelemetryTimelineMetric::CpuUtilPct,
+                TelemetryTimelineMetric::GpuUtilPct
+            ]
+        );
+        assert_eq!(
+            TelemetryTimelineMetric::BoardTempC.subsystem(),
+            Subsystem::System
+        );
+        assert_eq!(
+            TelemetryTimelineMetric::GpuUtilPct.direction(),
+            ScoreDirection::HigherIsBetter
+        );
+    }
 }

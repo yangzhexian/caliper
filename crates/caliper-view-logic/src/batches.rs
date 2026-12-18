@@ -10,6 +10,68 @@ pub struct BatchFilterQuery {
     pub search_text: String,
     pub tag: Option<String>,
     pub scenario: Option<ScenarioId>,
+    /// Matches [`batch_scenario_key`] (preset name or built-in scenario id).
+    #[serde(default)]
+    pub scenario_key: Option<String>,
+}
+
+/// Stable grouping key for a batch's scenario: the custom preset name when present, otherwise
+/// the built-in scenario id.
+pub fn batch_scenario_key(batch: &BenchmarkBatch) -> String {
+    batch.display_scenario().to_string()
+}
+
+/// Distinct scenario / preset filter options present in `batches` as `(key, localized label)`,
+/// sorted by label. Built from data so the filter bar never lists empty categories.
+pub fn collect_scenario_filter_options(
+    batches: &[BenchmarkBatch],
+    lang: crate::Lang,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for batch in batches {
+        let key = batch_scenario_key(batch);
+        if out.iter().any(|(k, _)| *k == key) {
+            continue;
+        }
+        out.push((key, crate::batch_display_scenario(batch, lang)));
+    }
+    out.sort_by_key(|a| a.1.to_lowercase());
+    out
+}
+
+/// Localized scenario caption for a batch row, or `None` when the batch label already names it
+/// (avoids rows like `BIOS 1402 Gaming` followed by a redundant `Gaming` subtitle).
+pub fn batch_scenario_caption(batch: &BenchmarkBatch, lang: crate::Lang) -> Option<String> {
+    let scenario = crate::batch_display_scenario(batch, lang);
+    let label = batch.label.trim().to_lowercase();
+    let scen = scenario.trim().to_lowercase();
+    if scen.is_empty() || label.contains(&scen) || scen.contains(&label) {
+        None
+    } else {
+        Some(scenario)
+    }
+}
+
+/// Picks the most sensible baseline to compare a freshly completed batch against: the latest
+/// earlier batch of the same scenario / preset, otherwise the latest earlier batch of any kind.
+pub fn pick_quick_compare_baseline(batches: &[BenchmarkBatch], new_id: &str) -> Option<String> {
+    let new_batch = batches.iter().find(|b| b.id == new_id)?;
+    let key = batch_scenario_key(new_batch);
+    let earlier = || {
+        batches
+            .iter()
+            .filter(|b| b.id != new_id && b.created_at_utc <= new_batch.created_at_utc)
+    };
+    let latest = |it: &mut dyn Iterator<Item = &BenchmarkBatch>| {
+        it.max_by(|a, b| {
+            a.created_at_utc
+                .cmp(&b.created_at_utc)
+                .then_with(|| a.id.cmp(&b.id))
+        })
+        .map(|b| b.id.clone())
+    };
+    latest(&mut earlier().filter(|b| batch_scenario_key(b) == key))
+        .or_else(|| latest(&mut earlier()))
 }
 
 /// Filters `batches` by scenario, tag, and case-insensitive search text across
@@ -30,6 +92,11 @@ pub fn filter_batches<'a>(
         .filter(|batch| {
             if let Some(scenario) = query.scenario
                 && batch.scenario_id != scenario
+            {
+                return false;
+            }
+            if let Some(ref key) = query.scenario_key
+                && batch_scenario_key(batch) != *key
             {
                 return false;
             }
@@ -307,6 +374,7 @@ mod tests {
             baseline_version: None,
             preset_id: None,
             preset_name: None,
+            run_profile: None,
         }
     }
 
@@ -397,6 +465,7 @@ mod tests {
                 search_text: "1608".into(),
                 tag: Some("BIOS:1608".into()),
                 scenario: Some(ScenarioId::OverclockTuning),
+                scenario_key: None,
             },
         );
         assert_eq!(combined.len(), 1);
@@ -412,6 +481,92 @@ mod tests {
         );
         assert_eq!(by_scenario_text.len(), 1);
         assert_eq!(by_scenario_text[0].id, "20261215-030000-cc03");
+    }
+
+    #[test]
+    fn scenario_key_filters_options_captions_and_quick_compare_baseline() {
+        let mut custom = make_batch(
+            "20261215-040000-dd04",
+            "Loop A",
+            ScenarioId::Custom,
+            &[],
+            "",
+            "1608",
+            None,
+        );
+        custom.preset_name = Some("Air vs AIO".into());
+        custom.created_at_utc = "2026-12-15T04:00:00Z".into();
+        let mut custom_new = custom.clone();
+        custom_new.id = "20261215-050000-ee05".into();
+        custom_new.label = "Loop B".into();
+        custom_new.created_at_utc = "2026-12-15T05:00:00Z".into();
+        let mut oc_old = make_batch(
+            "20261215-010000-aa01",
+            "Overclock & Tuning",
+            ScenarioId::OverclockTuning,
+            &[],
+            "",
+            "1402",
+            None,
+        );
+        oc_old.created_at_utc = "2026-12-15T01:00:00Z".into();
+        let gaming = make_batch(
+            "20261215-045000-ff06",
+            "Fan curve test",
+            ScenarioId::Gaming,
+            &[],
+            "",
+            "1402",
+            None,
+        );
+        let mut gaming = gaming;
+        gaming.created_at_utc = "2026-12-15T04:50:00Z".into();
+        let batches = vec![
+            oc_old.clone(),
+            custom.clone(),
+            gaming.clone(),
+            custom_new.clone(),
+        ];
+
+        let opts = collect_scenario_filter_options(&batches, crate::Lang::En);
+        let labels: Vec<&str> = opts.iter().map(|(_, l)| l.as_str()).collect();
+        assert_eq!(labels, vec!["Air vs AIO", "Gaming", "Overclock & Tuning"]);
+
+        let only_custom = filter_batches(
+            &batches,
+            &BatchFilterQuery {
+                scenario_key: Some("Air vs AIO".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(only_custom.len(), 2);
+
+        // Same-preset predecessor wins over a more recent batch of another scenario.
+        assert_eq!(
+            pick_quick_compare_baseline(&batches, "20261215-050000-ee05").as_deref(),
+            Some("20261215-040000-dd04")
+        );
+        // No same-scenario predecessor: falls back to the latest earlier batch.
+        assert_eq!(
+            pick_quick_compare_baseline(&batches, "20261215-045000-ff06").as_deref(),
+            Some("20261215-040000-dd04")
+        );
+        assert_eq!(
+            pick_quick_compare_baseline(&batches, "20261215-010000-aa01"),
+            None
+        );
+        assert_eq!(pick_quick_compare_baseline(&batches, "missing"), None);
+
+        // Caption is dropped when the label already names the scenario.
+        assert_eq!(batch_scenario_caption(&oc_old, crate::Lang::En), None);
+        assert_eq!(
+            batch_scenario_caption(&custom, crate::Lang::En).as_deref(),
+            Some("Air vs AIO")
+        );
+        assert_eq!(
+            batch_scenario_caption(&gaming, crate::Lang::Zh).as_deref(),
+            Some("游戏性能")
+        );
     }
 
     #[test]

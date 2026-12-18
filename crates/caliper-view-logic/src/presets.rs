@@ -218,20 +218,50 @@ pub fn unique_clone_preset_name(
     format!("{base} (Copy)")
 }
 
-/// Formats a concise one-line subtitle for a custom preset row on the `Run` page.
+/// Built-in scenario templates offered when creating a new preset, in display order.
+pub const PRESET_TEMPLATE_SCENARIOS: [ScenarioId; 5] = [
+    ScenarioId::OverclockTuning,
+    ScenarioId::Gaming,
+    ScenarioId::VideoRendering,
+    ScenarioId::ScientificComputing,
+    ScenarioId::DeepLearning,
+];
+
+/// Returns the built-in template whose workload set exactly matches `preset` (order and weights
+/// ignored), so lists can say which template a preset came from without extra persisted fields.
+pub fn infer_template_scenario(preset: &CustomPreset) -> Option<ScenarioId> {
+    let mut ids: Vec<&str> = preset
+        .workloads
+        .iter()
+        .map(|w| w.workload_id.as_str())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    PRESET_TEMPLATE_SCENARIOS.into_iter().find(|sid| {
+        find_scenario(*sid).is_some_and(|profile| {
+            let mut tpl: Vec<&str> = profile
+                .workloads
+                .iter()
+                .map(|w| w.workload_id.as_str())
+                .collect();
+            tpl.sort_unstable();
+            tpl.dedup();
+            tpl == ids
+        })
+    })
+}
+
+/// Formats a concise one-line subtitle for a preset row on the `Run` page: its description,
+/// else the template it matches, else its test count. Never joins fragments with separators.
 pub fn format_preset_subtitle(lang: Lang, preset: &CustomPreset) -> String {
     let trimmed = preset.description.trim();
     if !trimmed.is_empty() {
         return trimmed.to_string();
     }
-    let iter = trf(lang, "{0}×", &[&preset.default_iterations]);
-    let mut parts = vec![iter, format!("{} ms", preset.cooldown_ms)];
-    if preset_contains_thermal_soak(&preset.workloads)
-        && let Some(soak) = preset.soak_duration_secs
-    {
-        parts.push(trf(lang, "Soak {0}s", &[&soak]));
+    match infer_template_scenario(preset) {
+        Some(sid) => trf(lang, "Based on {0}", &[&scenario_title(lang, sid)]),
+        None => trf(lang, "{0} tests", &[&preset.workloads.len()]),
     }
-    parts.join(" · ")
 }
 
 /// Raw string inputs from the desktop custom preset editor form.
@@ -561,5 +591,33 @@ mod tests {
             assert!((sum - 100.0).abs() <= 2.0);
         }
         assert!(template_from_builtin_scenario(ScenarioId::Custom).is_none());
+    }
+
+    #[test]
+    fn infers_templates_and_formats_subtitles_without_separators() {
+        for sid in PRESET_TEMPLATE_SCENARIOS {
+            let (weights, _, _) = template_from_builtin_scenario(sid).unwrap();
+            let mut preset = CustomPreset::new("t", "", weights);
+            assert_eq!(infer_template_scenario(&preset), Some(sid));
+            let subtitle = format_preset_subtitle(Lang::Zh, &preset);
+            assert!(subtitle.contains(scenario_title(Lang::Zh, sid)));
+            assert!(!subtitle.contains('\u{00B7}'));
+            // Reordering or reweighting keeps the template match.
+            preset.workloads.reverse();
+            preset.workloads[0].weight = 99.0;
+            assert_eq!(infer_template_scenario(&preset), Some(sid));
+            // Dropping a workload makes it a free-form custom preset.
+            preset.workloads.pop();
+            assert_eq!(infer_template_scenario(&preset), None);
+            assert!(format_preset_subtitle(Lang::En, &preset).ends_with("tests"));
+        }
+        let described = CustomPreset::new("d", "  Air cooler vs AIO  ", vec![]);
+        assert_eq!(
+            format_preset_subtitle(Lang::En, &described),
+            "Air cooler vs AIO"
+        );
+        let blank = CustomPreset::new("b", "", vec![]);
+        assert_eq!(infer_template_scenario(&blank), None);
+        assert_eq!(format_preset_subtitle(Lang::En, &blank), "0 tests");
     }
 }
