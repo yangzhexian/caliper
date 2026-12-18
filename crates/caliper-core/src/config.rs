@@ -89,6 +89,9 @@ pub struct AppConfig {
     pub cooldown_ms: u64,
     pub quick_mode: bool,
     pub enable_telemetry: bool,
+    /// Opt-in Windows UAC auto-elevation on startup (default `false`, standard user).
+    #[serde(default)]
+    pub run_as_admin: bool,
     pub storage_dir: Option<String>,
     pub gpu_adapter_filter: Option<String>,
     pub argus_history_dir: Option<String>,
@@ -104,6 +107,7 @@ impl Default for AppConfig {
             cooldown_ms: 500,
             quick_mode: false,
             enable_telemetry: true,
+            run_as_admin: false,
             storage_dir: None,
             gpu_adapter_filter: None,
             argus_history_dir: None,
@@ -122,6 +126,7 @@ impl AppConfig {
             cooldown_ms: self.cooldown_ms.min(60_000),
             quick_mode: self.quick_mode,
             enable_telemetry: self.enable_telemetry,
+            run_as_admin: self.run_as_admin,
             storage_dir: trim_non_empty(self.storage_dir.as_deref()),
             gpu_adapter_filter: trim_non_empty(self.gpu_adapter_filter.as_deref()),
             argus_history_dir: trim_non_empty(self.argus_history_dir.as_deref()),
@@ -198,6 +203,7 @@ mod tests {
         assert_eq!(cfg.cooldown_ms, 500);
         assert!(!cfg.quick_mode);
         assert!(cfg.enable_telemetry);
+        assert!(!cfg.run_as_admin);
         assert_eq!(cfg.storage_dir, None);
         assert_eq!(cfg.gpu_adapter_filter, None);
         assert_eq!(cfg.argus_history_dir, None);
@@ -216,6 +222,7 @@ mod tests {
             cooldown_ms: 1000,
             quick_mode: true,
             enable_telemetry: false,
+            run_as_admin: true,
             storage_dir: Some("  D:\\bench-scratch  ".into()),
             gpu_adapter_filter: Some(" RTX 5070 ".into()),
             argus_history_dir: Some("   ".into()),
@@ -233,6 +240,7 @@ mod tests {
         assert_eq!(loaded.cooldown_ms, 1000);
         assert!(loaded.quick_mode);
         assert!(!loaded.enable_telemetry);
+        assert!(loaded.run_as_admin);
         assert_eq!(loaded.storage_dir.as_deref(), Some("D:\\bench-scratch"));
         assert_eq!(loaded.gpu_adapter_filter.as_deref(), Some("RTX 5070"));
         assert_eq!(loaded.argus_history_dir, None);
@@ -260,6 +268,7 @@ mod tests {
         assert_eq!(loaded.default_iterations, 3);
         assert_eq!(loaded.cooldown_ms, 500);
         assert!(loaded.enable_telemetry);
+        assert!(!loaded.run_as_admin);
         assert_eq!(loaded.storage_dir, None);
 
         let _ = fs::remove_dir_all(&dir);
