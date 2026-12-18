@@ -1,9 +1,11 @@
 pub mod correlate;
+pub mod elevation;
 pub mod gpu_dxgi_adl;
 pub mod gpu_nvml;
 pub mod import_argus;
 pub mod import_hwinfo;
 pub mod pdh_cpu;
+pub mod privileged_sensors;
 pub mod sampler;
 mod win_fingerprint;
 
@@ -11,6 +13,10 @@ pub use correlate::{
     CorrelateOptions, CorrelateReport, DEFAULT_WINDOW_TOLERANCE_MS, WorkloadCorrelationSummary,
     batch_time_window_utc, correlate_batch_telemetry, merge_telemetry_streams,
     merge_telemetry_summary, parse_rfc3339_utc, resolve_workload_windows,
+};
+pub use elevation::{
+    ElevationError, NO_AUTO_ELEVATE_FLAG, build_relaunch_args, format_win32_args,
+    is_process_elevated, relaunch_as_administrator,
 };
 pub use gpu_dxgi_adl::{
     ADL_BACKEND_NAME, CrossVendorGpuCollector, DXGI_PDH_BACKEND_NAME, GpuTelemetryCollector,
@@ -25,12 +31,16 @@ pub use import_hwinfo::{
     parse_hwinfo_csv_file,
 };
 pub use pdh_cpu::{CpuSensorSnapshot, PdhCpuCollector};
+pub use privileged_sensors::{
+    ACPI_WMI_SOURCE, HWINFO_SHM_SOURCE, LHM_WMI_SOURCE, PrivilegedSensorCollector,
+    PrivilegedSensorSnapshot,
+};
 pub use sampler::{
     CpuTelemetryProvider, DEFAULT_PREFLIGHT_DURATION_MS, DEFAULT_SAMPLE_INTERVAL_MS,
     LiveSampleSink, LiveTelemetryProbe, LiveTelemetryProvider, PDH_ADL_TELEMETRY_SOURCE,
     PDH_GPU_TELEMETRY_SOURCE, PDH_NVML_TELEMETRY_SOURCE, PDH_TELEMETRY_SOURCE,
     probe_live_cpu_telemetry, probe_live_telemetry, sample_idle_cpu_util_pct,
-    telemetry_source_label,
+    telemetry_source_label, telemetry_source_label_with_privileged,
 };
 
 use caliper_core::HardwareFingerprint;

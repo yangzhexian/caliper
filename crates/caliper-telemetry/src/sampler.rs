@@ -3,6 +3,7 @@
 use crate::gpu_dxgi_adl::GpuTelemetryCollector;
 use crate::gpu_nvml::{GpuSensorSnapshot, NVML_BACKEND_NAME};
 use crate::pdh_cpu::{CpuSensorSnapshot, PdhCpuCollector, utc_now_rfc3339};
+use crate::privileged_sensors::{PrivilegedSensorCollector, PrivilegedSensorSnapshot};
 use caliper_core::{
     ActiveTelemetryWindow, PREFLIGHT_IDLE_CPU_WARN_PCT, TelemetryProvider, TelemetrySample,
     TelemetrySummary, WorkloadTelemetryCapture, summarize_telemetry_samples,
@@ -37,6 +38,7 @@ pub struct LiveTelemetryProbe {
     pub summary: Option<TelemetrySummary>,
     pub gpu_adapter: Option<String>,
     pub gpu_backend: Option<String>,
+    pub privileged_source: Option<String>,
     pub avg_gpu_util_pct: Option<f64>,
 }
 
@@ -51,6 +53,83 @@ pub fn telemetry_source_label(has_cpu: bool, gpu_backend: Option<&str>) -> &'sta
         (false, Some("adl")) => "adl",
         (false, Some(_)) => "windows_gpu",
         (false, None) => "none",
+    }
+}
+
+/// Resolves the `TelemetrySummary.source` identifier including an optional elevated/shared-memory
+/// sensor backend suffix (e.g. `windows_pdh_nvml+hwinfo_shm` or `windows_pdh_nvml+acpi_wmi`).
+pub fn telemetry_source_label_with_privileged(
+    has_cpu: bool,
+    gpu_backend: Option<&str>,
+    privileged_source: Option<&str>,
+) -> String {
+    let base = telemetry_source_label(has_cpu, gpu_backend);
+    match privileged_source {
+        Some(ps) if !ps.is_empty() => {
+            if base == "none" {
+                ps.to_string()
+            } else {
+                format!("{base}+{ps}")
+            }
+        }
+        _ => base.to_string(),
+    }
+}
+
+/// Overlays readings from an elevated or shared-memory sensor snapshot onto `sample`.
+///
+/// Dedicated sensor providers (HWiNFO Shared Memory, LibreHardwareMonitor) override generic
+/// PDH thermal stubs for CPU/motherboard channels while preserving native NVML/ADL GPU metrics.
+pub(crate) fn merge_privileged_snapshot(
+    sample: &mut TelemetrySample,
+    priv_snap: &PrivilegedSensorSnapshot,
+) {
+    let prefer_cpu = priv_snap.prefers_over_generic_cpu_thermal();
+
+    if let Some(t) = priv_snap.cpu_temp_c
+        && (prefer_cpu || sample.cpu_temp_c.is_none())
+    {
+        sample.cpu_temp_c = Some(t);
+    }
+    if let Some(d) = priv_snap.cpu_ccd_delta_c
+        && (prefer_cpu || sample.ccd_temp_delta_c.is_none())
+    {
+        sample.ccd_temp_delta_c = Some(d);
+    }
+    if let Some(w) = priv_snap.cpu_power_w
+        && (prefer_cpu || sample.cpu_power_w.is_none())
+    {
+        sample.cpu_power_w = Some(w);
+    }
+    if let Some(clk) = priv_snap.cpu_effective_clock_mhz
+        && (prefer_cpu || sample.cpu_effective_clock_mhz.is_none())
+    {
+        sample.cpu_effective_clock_mhz = Some(clk);
+    }
+    if let Some(clk) = priv_snap.cpu_clock_mhz
+        && sample.cpu_clock_mhz.is_none()
+    {
+        sample.cpu_clock_mhz = Some(clk);
+    }
+    if let Some(t) = priv_snap.board_temp_c
+        && (prefer_cpu || sample.board_temp_c.is_none())
+    {
+        sample.board_temp_c = Some(t);
+    }
+    if sample.gpu_temp_c.is_none() {
+        sample.gpu_temp_c = priv_snap.gpu_temp_c;
+    }
+    if sample.gpu_power_w.is_none() {
+        sample.gpu_power_w = priv_snap.gpu_power_w;
+    }
+    if sample.gpu_clock_mhz.is_none() {
+        sample.gpu_clock_mhz = priv_snap.gpu_clock_mhz;
+    }
+    if sample.gpu_util_pct.is_none() {
+        sample.gpu_util_pct = priv_snap.gpu_util_pct;
+    }
+    if sample.gpu_fan_pct.is_none() {
+        sample.gpu_fan_pct = priv_snap.gpu_fan_pct;
     }
 }
 
@@ -131,12 +210,14 @@ pub fn probe_live_telemetry(
 ) -> LiveTelemetryProbe {
     let mut cpu = PdhCpuCollector::open();
     let mut gpu = GpuTelemetryCollector::open(gpu_filter);
-    if cpu.is_none() && gpu.is_none() {
+    let mut privileged = PrivilegedSensorCollector::open();
+    if cpu.is_none() && gpu.is_none() && privileged.is_none() {
         return LiveTelemetryProbe::default();
     }
 
     let gpu_adapter = gpu.as_ref().map(|g| g.adapter_name().to_string());
     let mut observed_gpu_backend: Option<&'static str> = gpu.as_ref().map(|g| g.backend_name());
+    let mut observed_priv_source: Option<&'static str> = None;
 
     let step = Duration::from_millis(step_ms.clamp(100, 2000));
     let target = Duration::from_millis(total_duration_ms.max(step.as_millis() as u64));
@@ -161,23 +242,32 @@ pub fn probe_live_telemetry(
         let gpu_snap = gpu.as_mut().map(GpuTelemetryCollector::collect_snapshot);
         if let Some(ref g) = gpu_snap {
             observed_gpu_backend = Some(g.backend);
-            if let Some(u) = g.gpu_util_pct
-                && u.is_finite()
-            {
-                util_sum += u;
-                util_count += 1;
-            }
         }
-        samples.push(merge_sensor_snapshots(
-            cpu_snap,
-            gpu_snap.as_ref(),
-            None,
-            elapsed_ms,
-        ));
+        let mut sample = merge_sensor_snapshots(cpu_snap, gpu_snap.as_ref(), None, elapsed_ms);
+        if let Some(priv_snap) = privileged
+            .as_mut()
+            .and_then(PrivilegedSensorCollector::collect_snapshot)
+        {
+            if observed_priv_source.is_none() {
+                observed_priv_source = priv_snap.source;
+            }
+            merge_privileged_snapshot(&mut sample, &priv_snap);
+        }
+        if let Some(u) = sample.gpu_util_pct
+            && u.is_finite()
+        {
+            util_sum += u;
+            util_count += 1;
+        }
+        samples.push(sample);
     }
 
-    let source = telemetry_source_label(cpu.is_some(), observed_gpu_backend);
-    let summary = summarize_telemetry_samples(&samples, source);
+    let source = telemetry_source_label_with_privileged(
+        cpu.is_some(),
+        observed_gpu_backend,
+        observed_priv_source,
+    );
+    let summary = summarize_telemetry_samples(&samples, &source);
     let avg_gpu_util_pct = (util_count > 0).then(|| util_sum / util_count as f64);
 
     LiveTelemetryProbe {
@@ -185,6 +275,7 @@ pub fn probe_live_telemetry(
         summary,
         gpu_adapter,
         gpu_backend: observed_gpu_backend.map(ToString::to_string),
+        privileged_source: observed_priv_source.map(ToString::to_string),
         avg_gpu_util_pct,
     }
 }
@@ -344,7 +435,7 @@ fn run_preflight_idle_check(preflight_duration: Duration) -> Vec<String> {
 
 struct SamplerResult {
     samples: Vec<TelemetrySample>,
-    source: &'static str,
+    source: String,
 }
 
 fn start_sampler_window(
@@ -407,17 +498,23 @@ fn run_sampler_loop(
     } else {
         None
     };
+    let mut privileged = if enable_gpu {
+        PrivilegedSensorCollector::open()
+    } else {
+        None
+    };
 
-    if cpu.is_none() && gpu.is_none() {
+    if cpu.is_none() && gpu.is_none() && privileged.is_none() {
         let _ = ready_tx.send(false);
         return SamplerResult {
             samples: Vec::new(),
-            source: "none",
+            source: "none".to_string(),
         };
     }
     let _ = ready_tx.send(true);
 
     let mut observed_gpu_backend: Option<&'static str> = gpu.as_ref().map(|g| g.backend_name());
+    let mut observed_priv_source: Option<&'static str> = None;
     let window_start = Instant::now();
     let mut samples = Vec::new();
     let (lock, cvar) = &*stop_signal;
@@ -440,7 +537,7 @@ fn run_sampler_loop(
             if samples.is_empty() {
                 let elapsed = window_start.elapsed();
                 let allow_cpu = elapsed >= Duration::from_millis(50);
-                if allow_cpu || gpu.is_some() {
+                if allow_cpu || gpu.is_some() || privileged.is_some() {
                     let cpu_snap = if allow_cpu {
                         cpu.as_mut().map(PdhCpuCollector::collect_snapshot)
                     } else {
@@ -450,12 +547,22 @@ fn run_sampler_loop(
                     if let Some(ref g) = gpu_snap {
                         observed_gpu_backend = Some(g.backend);
                     }
-                    samples.push(merge_sensor_snapshots(
+                    let mut sample = merge_sensor_snapshots(
                         cpu_snap,
                         gpu_snap.as_ref(),
                         Some(&workload_id),
                         elapsed.as_millis() as u64,
-                    ));
+                    );
+                    if let Some(priv_snap) = privileged
+                        .as_mut()
+                        .and_then(PrivilegedSensorCollector::collect_snapshot)
+                    {
+                        if observed_priv_source.is_none() {
+                            observed_priv_source = priv_snap.source;
+                        }
+                        merge_privileged_snapshot(&mut sample, &priv_snap);
+                    }
+                    samples.push(sample);
                 }
             }
             break;
@@ -467,15 +574,28 @@ fn run_sampler_loop(
         if let Some(ref g) = gpu_snap {
             observed_gpu_backend = Some(g.backend);
         }
-        let sample =
+        let mut sample =
             merge_sensor_snapshots(cpu_snap, gpu_snap.as_ref(), Some(&workload_id), elapsed_ms);
+        if let Some(priv_snap) = privileged
+            .as_mut()
+            .and_then(PrivilegedSensorCollector::collect_snapshot)
+        {
+            if observed_priv_source.is_none() {
+                observed_priv_source = priv_snap.source;
+            }
+            merge_privileged_snapshot(&mut sample, &priv_snap);
+        }
         if let Some(ref sink) = live_sink {
             sink(&sample);
         }
         samples.push(sample);
     }
 
-    let source = telemetry_source_label(cpu.is_some(), observed_gpu_backend);
+    let source = telemetry_source_label_with_privileged(
+        cpu.is_some(),
+        observed_gpu_backend,
+        observed_priv_source,
+    );
     SamplerResult { samples, source }
 }
 
@@ -497,7 +617,7 @@ impl SamplerWindow {
             .and_then(|h| h.join().ok())
             .unwrap_or(SamplerResult {
                 samples: Vec::new(),
-                source: "none",
+                source: "none".to_string(),
             })
     }
 }
@@ -505,7 +625,7 @@ impl SamplerWindow {
 impl ActiveTelemetryWindow for SamplerWindow {
     fn stop(mut self: Box<Self>) -> WorkloadTelemetryCapture {
         let res = self.signal_and_join();
-        let summary = summarize_telemetry_samples(&res.samples, res.source);
+        let summary = summarize_telemetry_samples(&res.samples, &res.source);
         WorkloadTelemetryCapture {
             summary,
             samples: res.samples,
@@ -548,6 +668,49 @@ mod tests {
             "windows_gpu"
         );
         assert_eq!(telemetry_source_label(false, None), "none");
+        assert_eq!(
+            telemetry_source_label_with_privileged(true, Some("nvml"), Some("hwinfo_shm")),
+            "windows_pdh_nvml+hwinfo_shm"
+        );
+        assert_eq!(
+            telemetry_source_label_with_privileged(true, None, Some("acpi_wmi")),
+            "windows_pdh_cpu+acpi_wmi"
+        );
+        assert_eq!(
+            telemetry_source_label_with_privileged(false, None, Some("hwinfo_shm")),
+            "hwinfo_shm"
+        );
+        assert_eq!(
+            telemetry_source_label_with_privileged(true, Some("nvml"), None),
+            "windows_pdh_nvml"
+        );
+    }
+
+    #[test]
+    fn privileged_snapshot_merges_cpu_and_board_thermals_without_clobbering_nvml() {
+        let mut sample = TelemetrySample {
+            cpu_temp_c: Some(27.8), // generic ACPI dummy stub
+            gpu_temp_c: Some(65.0),
+            gpu_power_w: Some(210.0),
+            ..Default::default()
+        };
+        let hwinfo = PrivilegedSensorSnapshot {
+            source: Some(crate::privileged_sensors::HWINFO_SHM_SOURCE),
+            cpu_temp_c: Some(74.2),
+            cpu_ccd_delta_c: Some(3.1),
+            cpu_power_w: Some(158.0),
+            board_temp_c: Some(41.5),
+            gpu_temp_c: Some(67.0), // NVML already set -> must be preserved
+            gpu_util_pct: Some(99.0),
+            ..Default::default()
+        };
+        merge_privileged_snapshot(&mut sample, &hwinfo);
+        assert!((sample.cpu_temp_c.unwrap() - 74.2).abs() < 1e-6);
+        assert!((sample.ccd_temp_delta_c.unwrap() - 3.1).abs() < 1e-6);
+        assert!((sample.cpu_power_w.unwrap() - 158.0).abs() < 1e-6);
+        assert!((sample.board_temp_c.unwrap() - 41.5).abs() < 1e-6);
+        assert!((sample.gpu_temp_c.unwrap() - 65.0).abs() < 1e-6);
+        assert!((sample.gpu_util_pct.unwrap() - 99.0).abs() < 1e-6);
     }
 
     #[test]

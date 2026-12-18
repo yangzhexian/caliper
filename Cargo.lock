@@ -897,6 +897,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "time",
+ "windows 0.61.3",
  "windows-sys 0.61.2",
 ]
 
