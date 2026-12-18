@@ -8,7 +8,8 @@ use caliper_telemetry::{
     ARGUS_HIST_SOURCE, CorrelateOptions, DEFAULT_WINDOW_TOLERANCE_MS, HWINFO_CSV_SOURCE,
     LiveTelemetryProvider, batch_time_window_utc, collect_hardware_fingerprint,
     correlate_batch_telemetry, default_argus_history_dir, find_argus_hist_files_for_window,
-    merge_telemetry_streams, parse_argus_hist_file, parse_hwinfo_csv_file, probe_live_telemetry,
+    is_process_elevated, merge_telemetry_streams, parse_argus_hist_file, parse_hwinfo_csv_file,
+    probe_live_telemetry,
 };
 use caliper_view_logic::{
     Lang, ReportFormat, ReportInput, ReportOptions, ReportTheme, export_format,
@@ -621,7 +622,12 @@ fn cmd_telemetry(args: &[String]) -> Result<(), String> {
 
     let source = summary.source.as_deref().unwrap_or("unknown");
     let count = summary.sample_count.unwrap_or(probe.samples.len() as u32);
-    println!("Live Telemetry Probe (source={source}, samples={count}):");
+    let priv_level = if is_process_elevated() {
+        "administrator"
+    } else {
+        "standard"
+    };
+    println!("Live Telemetry Probe (source={source}, samples={count}, privilege={priv_level}):");
     print_cpu_probe_lines(summary, probe.samples.last());
     print_gpu_probe_lines(summary, &probe);
     Ok(())
@@ -668,6 +674,16 @@ fn print_cpu_probe_lines(
         summary
             .peak_cpu_temp_c
             .or(summary.avg_cpu_temp_c)
+            .map_or_else(
+                || "n/a (sensor unavailable)".into(),
+                |v| format!("{v:.1} C")
+            )
+    );
+    println!(
+        "  Board Temp : {}",
+        summary
+            .peak_board_temp_c
+            .or(summary.avg_board_temp_c)
             .map_or_else(
                 || "n/a (sensor unavailable)".into(),
                 |v| format!("{v:.1} C")
