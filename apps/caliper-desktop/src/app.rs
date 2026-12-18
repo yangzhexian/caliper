@@ -1,12 +1,13 @@
 use crate::components;
 use crate::pages;
-use crate::runner::{RunEvent, RunRequest, spawn_scenario_run};
+use crate::runner::{RunEvent, RunRequest, RunTarget, spawn_scenario_run};
 use crate::ui::{Lang, t, tf};
 use caliper_core::{
-    AppConfig, BatchStore, BenchmarkBatch, ComparisonReport, DataDirSource, HardwareFingerprint,
-    LanguagePreference, ScenarioId, TelemetrySample, TelemetrySummary, ThemePreference,
-    compare_batches, count_batch_files, find_scenario, import_legacy_batches, legacy_data_dir,
-    load_app_config, resolve_data_dir, save_app_config,
+    AppConfig, BatchStore, BenchmarkBatch, ComparisonReport, CustomPreset, DataDirSource,
+    HardwareFingerprint, LanguagePreference, PresetStore, ScenarioId, ScenarioWorkloadWeight,
+    TelemetrySample, TelemetrySummary, ThemePreference, compare_batches, count_batch_files,
+    find_scenario, import_legacy_batches, legacy_data_dir, load_app_config, resolve_data_dir,
+    save_app_config,
 };
 use caliper_telemetry::{
     ARGUS_HIST_SOURCE, CorrelateOptions, batch_time_window_utc, collect_hardware_fingerprint,
@@ -14,9 +15,14 @@ use caliper_telemetry::{
     merge_telemetry_streams, parse_argus_hist_file,
 };
 use caliper_view_logic::{
-    ScatterXAxis, TITLE_BAR_HEIGHT, TelemetryTimelineMetric, collect_unique_tags, format_tags,
+    ExportThemePreference, ExportWriteSummary, PresetFormInput, PresetValidationError,
+    ReportFormat, ReportInput, ReportOptions, ScatterXAxis, TITLE_BAR_HEIGHT,
+    TelemetryTimelineMetric, collect_unique_tags, current_export_timestamp_utc,
+    default_export_target, equalize_preset_weights, export_format, export_markdown, format_tags,
     normalize_optional_setting, parse_cooldown_ms, parse_tags, resolve_batch_label,
-    sample_telemetry_streams, sample_tuning_batches, scenario_title, trf,
+    sample_telemetry_streams, sample_tuning_batches, scenario_title, step_editable_weight,
+    template_from_builtin_scenario, trf, unique_clone_preset_name, validate_and_build_preset,
+    weights_to_editable_points, write_report_bundle_atomic,
 };
 use caliper_workloads::RunConfig;
 use gpui_kit::component::input::InputState;
@@ -64,6 +70,19 @@ impl ActiveTab {
             Self::Settings => t(lang, "Settings"),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RightDrawer {
+    HardwareDiff,
+    PresetEditor,
+    ReportExport,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum SelectedRunTarget {
+    Builtin(ScenarioId),
+    CustomPreset(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -142,6 +161,7 @@ struct SmokeStep {
     mode: CompareChartMode,
     line_src: Option<LineChartSource>,
     x_axis: ScatterXAxis,
+    drawer: Option<RightDrawer>,
     diff_pair: Option<(&'static str, &'static str)>,
     diff_only_changed: bool,
     baseline: Option<&'static str>,
@@ -171,7 +191,8 @@ pub struct CaliperApp {
     pub selected_scatter_workload: Option<String>,
     pub scatter_x_axis: ScatterXAxis,
 
-    pub selected_scenario: ScenarioId,
+    pub custom_presets: Vec<CustomPreset>,
+    pub selected_run_target: SelectedRunTarget,
     pub label_input: Entity<InputState>,
     pub tags_input: Entity<InputState>,
     pub notes_input: Entity<InputState>,
@@ -186,6 +207,26 @@ pub struct CaliperApp {
     pub last_completed_batch: Option<BenchmarkBatch>,
     pub run_notices: Vec<Notice>,
     active_run_task: Option<Task<()>>,
+
+    pub preset_editing_id: Option<String>,
+    pub preset_name_input: Entity<InputState>,
+    pub preset_desc_input: Entity<InputState>,
+    pub preset_iters_input: Entity<InputState>,
+    pub preset_cooldown_input: Entity<InputState>,
+    pub preset_soak_input: Entity<InputState>,
+    pub preset_draft_workloads: Vec<ScenarioWorkloadWeight>,
+    pub preset_editor_error: Option<PresetValidationError>,
+    pub pending_delete_preset_id: Option<String>,
+
+    pub export_format: ReportFormat,
+    pub export_theme: ExportThemePreference,
+    pub export_lang: Lang,
+    pub export_title_input: Entity<InputState>,
+    pub export_include_telemetry: bool,
+    pub export_in_progress: bool,
+    pub export_notice: Option<Notice>,
+    pub last_export_summary: Option<ExportWriteSummary>,
+    _export_task: Option<Task<()>>,
 
     pub cooldown_input: Entity<InputState>,
     pub storage_dir_input: Entity<InputState>,
@@ -204,9 +245,9 @@ pub struct CaliperApp {
     pub argus_importing_batch_id: Option<String>,
     pub batches_notice: Option<Notice>,
 
+    pub active_drawer: Option<RightDrawer>,
     pub diff_baseline_id: Option<String>,
     pub diff_target_id: Option<String>,
-    pub diff_drawer_open: bool,
     pub diff_only_changed: bool,
 
     _appearance_sub: Subscription,
@@ -249,6 +290,7 @@ impl CaliperApp {
         let persisted_batches = BatchStore::open(&data_dir)
             .and_then(|s| s.load_all())
             .unwrap_or_default();
+        let custom_presets = PresetStore::open(&data_dir).list().unwrap_or_default();
         let sample_batches = sample_tuning_batches();
         let sample_telemetry_cache = sample_telemetry_streams();
 
@@ -260,6 +302,12 @@ impl CaliperApp {
         );
         let tags_input = input(window, cx, t(lang, "e.g. bios:1402, ram:expo6000"), None);
         let notes_input = input(window, cx, t(lang, "Cooling, fan curve, voltage…"), None);
+        let preset_name_input = input(window, cx, t(lang, "e.g. Daily CPU + Memory Tuning"), None);
+        let preset_desc_input = input(window, cx, t(lang, "Short note about this preset…"), None);
+        let preset_iters_input = input(window, cx, "3", Some("3".to_string()));
+        let preset_cooldown_input = input(window, cx, "500", Some("500".to_string()));
+        let preset_soak_input = input(window, cx, t(lang, "Default"), None);
+        let export_title_input = input(window, cx, t(lang, "Auto-generated title"), None);
         let cooldown_input = input(window, cx, "500", Some(config.cooldown_ms.to_string()));
         let storage_dir_input = input(
             window,
@@ -348,7 +396,8 @@ impl CaliperApp {
             selected_line_source: None,
             selected_scatter_workload: None,
             scatter_x_axis: ScatterXAxis::AvgPowerW,
-            selected_scenario: ScenarioId::OverclockTuning,
+            custom_presets,
+            selected_run_target: SelectedRunTarget::Builtin(ScenarioId::OverclockTuning),
             label_input,
             tags_input,
             notes_input,
@@ -361,6 +410,24 @@ impl CaliperApp {
             last_completed_batch: None,
             run_notices: Vec::new(),
             active_run_task: None,
+            preset_editing_id: None,
+            preset_name_input,
+            preset_desc_input,
+            preset_iters_input,
+            preset_cooldown_input,
+            preset_soak_input,
+            preset_draft_workloads: Vec::new(),
+            preset_editor_error: None,
+            pending_delete_preset_id: None,
+            export_format: ReportFormat::Bundle,
+            export_theme: ExportThemePreference::FollowApp,
+            export_lang: lang,
+            export_title_input,
+            export_include_telemetry: true,
+            export_in_progress: false,
+            export_notice: None,
+            last_export_summary: None,
+            _export_task: None,
             cooldown_input,
             storage_dir_input,
             gpu_filter_input,
@@ -376,9 +443,9 @@ impl CaliperApp {
             pending_delete_batch_id: None,
             argus_importing_batch_id: None,
             batches_notice: None,
+            active_drawer: None,
             diff_baseline_id: None,
             diff_target_id: None,
-            diff_drawer_open: false,
             diff_only_changed: false,
             _appearance_sub: appearance_sub,
             _batch_search_sub: batch_search_sub,
@@ -559,17 +626,58 @@ impl CaliperApp {
         cx.notify();
     }
 
+    pub fn is_drawer_open(&self) -> bool {
+        self.active_drawer.is_some()
+    }
+
+    pub fn is_diff_drawer_open(&self) -> bool {
+        self.active_drawer == Some(RightDrawer::HardwareDiff)
+    }
+
+    pub fn set_active_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
+        self.active_tab = tab;
+        match self.active_drawer {
+            Some(RightDrawer::PresetEditor) if tab != ActiveTab::Run => {
+                self.active_drawer = None;
+            }
+            Some(RightDrawer::ReportExport) if tab != ActiveTab::Compare => {
+                self.active_drawer = None;
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    pub fn close_right_drawer(&mut self, cx: &mut Context<Self>) {
+        self.active_drawer = None;
+        cx.notify();
+    }
+
     pub fn focus_batch_in_compare(&mut self, batch_id: String, cx: &mut Context<Self>) {
         if self.persisted_batches.len() >= MIN_COMPARE_BATCHES {
             self.force_sample_preview = false;
             self.sync_compare_selection();
             self.set_baseline_batch(batch_id, cx);
         }
-        self.active_tab = ActiveTab::Compare;
-        cx.notify();
+        self.set_active_tab(ActiveTab::Compare, cx);
+    }
+
+    pub fn reload_custom_presets(&mut self) {
+        self.custom_presets = PresetStore::open(&self.data_dir).list().unwrap_or_default();
+        if let SelectedRunTarget::CustomPreset(ref pid) = self.selected_run_target
+            && !self.custom_presets.iter().any(|p| p.id == *pid)
+        {
+            self.selected_run_target = SelectedRunTarget::Builtin(ScenarioId::OverclockTuning);
+        }
+        if let Some(ref del_id) = self.pending_delete_preset_id
+            && !self.custom_presets.iter().any(|p| p.id == *del_id)
+        {
+            self.pending_delete_preset_id = None;
+        }
     }
 
     pub fn reload_batches(&mut self, cx: &mut Context<Self>) {
+        self.reload_custom_presets();
         match BatchStore::open(&self.data_dir).and_then(|s| s.load_all()) {
             Ok(loaded) => {
                 self.persisted_batches = loaded;
@@ -607,12 +715,14 @@ impl CaliperApp {
     ) {
         self.diff_baseline_id = Some(baseline_id);
         self.diff_target_id = Some(target_id);
-        self.diff_drawer_open = true;
+        self.active_drawer = Some(RightDrawer::HardwareDiff);
         cx.notify();
     }
 
     pub fn close_hardware_diff_drawer(&mut self, cx: &mut Context<Self>) {
-        self.diff_drawer_open = false;
+        if self.active_drawer == Some(RightDrawer::HardwareDiff) {
+            self.active_drawer = None;
+        }
         cx.notify();
     }
 
@@ -627,7 +737,7 @@ impl CaliperApp {
         }
         self.diff_baseline_id = Some(batch_id);
         if self.diff_baseline_id.is_some() && self.diff_target_id.is_some() {
-            self.diff_drawer_open = true;
+            self.active_drawer = Some(RightDrawer::HardwareDiff);
         }
         cx.notify();
     }
@@ -638,7 +748,7 @@ impl CaliperApp {
         }
         self.diff_target_id = Some(batch_id);
         if self.diff_baseline_id.is_some() && self.diff_target_id.is_some() {
-            self.diff_drawer_open = true;
+            self.active_drawer = Some(RightDrawer::HardwareDiff);
         }
         cx.notify();
     }
@@ -646,8 +756,388 @@ impl CaliperApp {
     pub fn clear_diff_selection(&mut self, cx: &mut Context<Self>) {
         self.diff_baseline_id = None;
         self.diff_target_id = None;
-        self.diff_drawer_open = false;
+        if self.active_drawer == Some(RightDrawer::HardwareDiff) {
+            self.active_drawer = None;
+        }
         cx.notify();
+    }
+
+    pub fn open_new_preset_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_running {
+            return;
+        }
+        self.preset_editing_id = None;
+        self.preset_editor_error = None;
+        self.pending_delete_preset_id = None;
+        self.preset_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.preset_desc_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        let default_iters = self.config.default_iterations.clamp(1, 20).to_string();
+        let default_cd = self.config.cooldown_ms.to_string();
+        self.preset_iters_input
+            .update(cx, |s, cx| s.set_value(default_iters, window, cx));
+        self.preset_cooldown_input
+            .update(cx, |s, cx| s.set_value(default_cd, window, cx));
+        self.preset_soak_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.preset_draft_workloads.clear();
+        self.active_drawer = Some(RightDrawer::PresetEditor);
+        cx.notify();
+    }
+
+    pub fn open_edit_preset_editor(
+        &mut self,
+        preset_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_running {
+            return;
+        }
+        let Some(preset) = self
+            .custom_presets
+            .iter()
+            .find(|p| p.id == preset_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.preset_editing_id = Some(preset.id.clone());
+        self.preset_editor_error = None;
+        self.pending_delete_preset_id = None;
+        self.preset_name_input
+            .update(cx, |s, cx| s.set_value(preset.name.clone(), window, cx));
+        self.preset_desc_input.update(cx, |s, cx| {
+            s.set_value(preset.description.clone(), window, cx)
+        });
+        let iters = preset.default_iterations.to_string();
+        let cd = preset.cooldown_ms.to_string();
+        let soak = preset
+            .soak_duration_secs
+            .map_or_else(String::new, |v| v.to_string());
+        self.preset_iters_input
+            .update(cx, |s, cx| s.set_value(iters, window, cx));
+        self.preset_cooldown_input
+            .update(cx, |s, cx| s.set_value(cd, window, cx));
+        self.preset_soak_input
+            .update(cx, |s, cx| s.set_value(soak, window, cx));
+        self.preset_draft_workloads = weights_to_editable_points(&preset.workloads);
+        self.active_drawer = Some(RightDrawer::PresetEditor);
+        cx.notify();
+    }
+
+    pub fn apply_builtin_scenario_template(
+        &mut self,
+        scenario_id: ScenarioId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((workloads, iters, cooldown_ms)) = template_from_builtin_scenario(scenario_id)
+        else {
+            return;
+        };
+        self.preset_draft_workloads = workloads;
+        self.preset_iters_input
+            .update(cx, |s, cx| s.set_value(iters.to_string(), window, cx));
+        self.preset_cooldown_input
+            .update(cx, |s, cx| s.set_value(cooldown_ms.to_string(), window, cx));
+        if self.preset_name_input.read(cx).value().trim().is_empty() {
+            let suggested = unique_clone_preset_name(scenario_id, &self.custom_presets, self.lang);
+            self.preset_name_input
+                .update(cx, |s, cx| s.set_value(suggested, window, cx));
+        }
+        self.preset_editor_error = None;
+        cx.notify();
+    }
+
+    pub fn clone_builtin_scenario_to_preset(
+        &mut self,
+        scenario_id: ScenarioId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_running {
+            return;
+        }
+        let suggested = unique_clone_preset_name(scenario_id, &self.custom_presets, self.lang);
+        let store = PresetStore::open(&self.data_dir);
+        match store.clone_from_scenario(scenario_id, suggested) {
+            Ok(cloned) => {
+                self.reload_custom_presets();
+                self.selected_run_target = SelectedRunTarget::CustomPreset(cloned.id.clone());
+                self.run_notices = vec![Notice::success(
+                    "Cloned preset “{0}”.",
+                    vec![cloned.name.clone()],
+                )];
+                self.open_edit_preset_editor(&cloned.id, window, cx);
+            }
+            Err(err) => {
+                self.run_notices = vec![Notice::error(
+                    "Could not clone preset: {0}",
+                    vec![err.to_string()],
+                )];
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn toggle_preset_draft_workload(&mut self, workload_id: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self
+            .preset_draft_workloads
+            .iter()
+            .position(|w| w.workload_id == workload_id)
+        {
+            self.preset_draft_workloads.remove(pos);
+        } else {
+            let default_weight = if self.preset_draft_workloads.is_empty() {
+                10.0
+            } else {
+                let sum: f64 = self.preset_draft_workloads.iter().map(|w| w.weight).sum();
+                (sum / self.preset_draft_workloads.len() as f64)
+                    .round()
+                    .clamp(1.0, 100.0)
+            };
+            self.preset_draft_workloads.push(ScenarioWorkloadWeight {
+                workload_id: workload_id.to_string(),
+                weight: default_weight,
+            });
+        }
+        self.preset_editor_error = None;
+        cx.notify();
+    }
+
+    pub fn step_preset_draft_weight(
+        &mut self,
+        workload_id: &str,
+        increase: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(item) = self
+            .preset_draft_workloads
+            .iter_mut()
+            .find(|w| w.workload_id == workload_id)
+        {
+            item.weight = step_editable_weight(item.weight, increase);
+            self.preset_editor_error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn equalize_preset_draft_weights(&mut self, cx: &mut Context<Self>) {
+        equalize_preset_weights(&mut self.preset_draft_workloads);
+        self.preset_editor_error = None;
+        cx.notify();
+    }
+
+    pub fn save_preset_editor(&mut self, cx: &mut Context<Self>) {
+        let form = PresetFormInput {
+            editing_id: self.preset_editing_id.clone(),
+            name: self.preset_name_input.read(cx).value().to_string(),
+            description: self.preset_desc_input.read(cx).value().to_string(),
+            workloads: self.preset_draft_workloads.clone(),
+            iterations_raw: self.preset_iters_input.read(cx).value().to_string(),
+            cooldown_ms_raw: self.preset_cooldown_input.read(cx).value().to_string(),
+            soak_secs_raw: self.preset_soak_input.read(cx).value().to_string(),
+        };
+
+        let validated = match validate_and_build_preset(&form, &self.custom_presets) {
+            Ok(preset) => preset,
+            Err(err) => {
+                self.preset_editor_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+
+        let store = PresetStore::open(&self.data_dir);
+        match store.upsert(validated) {
+            Ok(saved) => {
+                self.reload_custom_presets();
+                self.selected_run_target = SelectedRunTarget::CustomPreset(saved.id);
+                self.preset_editing_id = None;
+                self.preset_editor_error = None;
+                self.active_drawer = None;
+                self.run_notices = vec![Notice::success("Saved preset “{0}”.", vec![saved.name])];
+            }
+            Err(err) => {
+                self.run_notices = vec![Notice::error(
+                    "Could not save preset: {0}",
+                    vec![err.to_string()],
+                )];
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn request_delete_preset(&mut self, preset_id: String, cx: &mut Context<Self>) {
+        if self.is_running {
+            return;
+        }
+        self.pending_delete_preset_id = Some(preset_id);
+        cx.notify();
+    }
+
+    pub fn cancel_delete_preset(&mut self, cx: &mut Context<Self>) {
+        self.pending_delete_preset_id = None;
+        cx.notify();
+    }
+
+    pub fn confirm_delete_preset(&mut self, preset_id: String, cx: &mut Context<Self>) {
+        let deleted_name = self
+            .custom_presets
+            .iter()
+            .find(|p| p.id == preset_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| preset_id.clone());
+
+        let store = PresetStore::open(&self.data_dir);
+        match store.delete(&preset_id) {
+            Ok(_) => {
+                if self.preset_editing_id.as_deref() == Some(preset_id.as_str())
+                    && self.active_drawer == Some(RightDrawer::PresetEditor)
+                {
+                    self.active_drawer = None;
+                    self.preset_editing_id = None;
+                }
+                self.pending_delete_preset_id = None;
+                self.reload_custom_presets();
+                self.run_notices =
+                    vec![Notice::success("Deleted preset “{0}”.", vec![deleted_name])];
+            }
+            Err(err) => {
+                self.pending_delete_preset_id = None;
+                self.run_notices = vec![Notice::error(
+                    "Could not delete preset: {0}",
+                    vec![err.to_string()],
+                )];
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn open_export_drawer(&mut self, cx: &mut Context<Self>) {
+        if self.active_drawer == Some(RightDrawer::ReportExport) {
+            self.active_drawer = None;
+        } else {
+            self.export_lang = self.lang;
+            self.export_notice = None;
+            self.active_drawer = Some(RightDrawer::ReportExport);
+        }
+        cx.notify();
+    }
+
+    pub fn export_telemetry_streams_map(
+        &self,
+        selected: &[BenchmarkBatch],
+        using_sample: bool,
+    ) -> BTreeMap<String, Vec<TelemetrySample>> {
+        let mut map = BTreeMap::new();
+        for (batch, slice) in self.cached_telemetry_streams(selected, using_sample) {
+            if !slice.is_empty() {
+                map.insert(batch.id.clone(), slice.to_vec());
+            }
+        }
+        map
+    }
+
+    pub fn build_report_options(&self, cx: &App, has_telemetry: bool) -> ReportOptions {
+        let app_is_dark = cx.theme().mode.is_dark();
+        let raw_title = self.export_title_input.read(cx).value().trim().to_string();
+        ReportOptions {
+            lang: self.export_lang,
+            theme: self.export_theme.resolve(app_is_dark),
+            title: (!raw_title.is_empty()).then_some(raw_title),
+            include_telemetry_timeline: self.export_include_telemetry && has_telemetry,
+            png_scale: 2.0,
+            include_csv_bom: true,
+            generated_at_utc: None,
+        }
+    }
+
+    pub fn copy_comparison_markdown(&mut self, cx: &mut Context<Self>) {
+        let (selected, using_sample) = self.selected_compare_batches();
+        let Some(report) = self.current_report() else {
+            return;
+        };
+        let streams = self.export_telemetry_streams_map(&selected, using_sample);
+        let opts = self.build_report_options(cx, !streams.is_empty());
+        let input = ReportInput {
+            batches: &selected,
+            report: &report,
+            telemetry_streams: (!streams.is_empty()).then_some(&streams),
+        };
+        match export_markdown(&input, &opts, &[]) {
+            Ok(md) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(md));
+                self.export_notice = Some(Notice::success("Markdown copied to clipboard.", vec![]));
+            }
+            Err(err) => {
+                self.export_notice =
+                    Some(Notice::error("Export failed: {0}", vec![err.to_string()]));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn start_report_export(&mut self, cx: &mut Context<Self>) {
+        if self.export_in_progress {
+            return;
+        }
+        let (selected, using_sample) = self.selected_compare_batches();
+        let Some(report) = self.current_report() else {
+            return;
+        };
+        let streams = self.export_telemetry_streams_map(&selected, using_sample);
+        let options = self.build_report_options(cx, !streams.is_empty());
+        let format = self.export_format;
+        let data_dir = self.data_dir.clone();
+
+        self.export_in_progress = true;
+        self.export_notice = None;
+        cx.notify();
+
+        let task = cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    spawn_report_export_thread(data_dir, selected, report, streams, options, format)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.export_in_progress = false;
+                app._export_task = None;
+                match outcome {
+                    Ok(summary) => {
+                        app.last_export_summary = Some(summary);
+                        app.export_notice = None;
+                    }
+                    Err(err_msg) => {
+                        app.export_notice =
+                            Some(Notice::error("Export failed: {0}", vec![err_msg]));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._export_task = Some(task);
+    }
+
+    pub fn open_export_dir(&mut self, cx: &mut Context<Self>) {
+        let dir = self
+            .last_export_summary
+            .as_ref()
+            .map(|s| s.open_dir.clone())
+            .unwrap_or_else(|| self.data_dir.join("exports"));
+        let _ = std::fs::create_dir_all(&dir);
+        if let Err(err) = open_directory_in_shell(&dir) {
+            self.export_notice = Some(Notice::error(
+                "Could not open {0}: {1}",
+                vec![dir.display().to_string(), err.to_string()],
+            ));
+            cx.notify();
+        }
     }
 
     pub fn clear_batch_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -789,15 +1279,7 @@ impl CaliperApp {
         let dir = self.data_dir.clone();
         let _ = std::fs::create_dir_all(dir.join("batches"));
 
-        #[cfg(target_os = "windows")]
-        let result = std::process::Command::new("explorer.exe").arg(&dir).spawn();
-        #[cfg(not(target_os = "windows"))]
-        let result: std::io::Result<std::process::Child> = Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "explorer.exe unavailable",
-        ));
-
-        if let Err(err) = result {
+        if let Err(err) = open_directory_in_shell(&dir) {
             self.batches_notice = Some(Notice::error(
                 "Could not open {0}: {1}",
                 vec![dir.display().to_string(), err.to_string()],
@@ -922,13 +1404,16 @@ impl CaliperApp {
         {
             self.diff_target_id = None;
         }
-        if self.diff_baseline_id.is_none() || self.diff_target_id.is_none() {
-            self.diff_drawer_open = false;
+        if (self.diff_baseline_id.is_none() || self.diff_target_id.is_none())
+            && self.active_drawer == Some(RightDrawer::HardwareDiff)
+        {
+            self.active_drawer = None;
         }
     }
 
     /// Automated smoke walkthrough (`--smoke-compare`): cycles all 4 pages, all 4 Compare chart
-    /// modes (incl. baseline switching), and the Hardware Diff drawer (diff & zero-diff) across
+    /// modes (incl. baseline switching), the Preset Editor drawer, the Export Report drawer, and
+    /// the Hardware Diff drawer (diff & zero-diff, incl. mutual exclusion with Export) across
     /// both languages and both themes on the real GPU renderer, then exits cleanly.
     /// Language/theme changes here are in-memory only and never written to `config.json`.
     pub fn start_smoke_compare_walkthrough(&mut self, cx: &mut Context<Self>) {
@@ -938,6 +1423,7 @@ impl CaliperApp {
                 let _ = this.update(cx, |app, cx| {
                     app.active_tab = step.tab;
                     app.lang = step.lang;
+                    app.export_lang = step.lang;
                     if !app.compare_pool().1 {
                         app.force_sample_preview = true;
                         app.sync_compare_selection();
@@ -949,14 +1435,28 @@ impl CaliperApp {
                     app.selected_line_source = step.line_src.clone();
                     app.scatter_x_axis = step.x_axis;
                     app.diff_only_changed = step.diff_only_changed;
-                    match step.diff_pair {
-                        Some((a, b)) => {
-                            app.diff_baseline_id = Some(a.to_string());
-                            app.diff_target_id = Some(b.to_string());
-                            app.diff_drawer_open = true;
+                    match step.drawer {
+                        Some(RightDrawer::HardwareDiff) => {
+                            if let Some((a, b)) = step.diff_pair {
+                                app.diff_baseline_id = Some(a.to_string());
+                                app.diff_target_id = Some(b.to_string());
+                            }
+                            app.active_drawer = Some(RightDrawer::HardwareDiff);
+                        }
+                        Some(RightDrawer::PresetEditor) => {
+                            if app.preset_draft_workloads.is_empty()
+                                && let Some((workloads, _, _)) =
+                                    template_from_builtin_scenario(ScenarioId::OverclockTuning)
+                            {
+                                app.preset_draft_workloads = workloads;
+                            }
+                            app.active_drawer = Some(RightDrawer::PresetEditor);
+                        }
+                        Some(RightDrawer::ReportExport) => {
+                            app.active_drawer = Some(RightDrawer::ReportExport);
                         }
                         None => {
-                            app.diff_drawer_open = false;
+                            app.active_drawer = None;
                         }
                     }
                     let target_mode = match step.theme {
@@ -1002,13 +1502,23 @@ impl CaliperApp {
 
     fn apply_input_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.lang;
-        let pairs: [(&Entity<InputState>, &'static str); 9] = [
+        let pairs: [(&Entity<InputState>, &'static str); 13] = [
             (
                 &self.label_input,
                 t(lang, "e.g. BIOS 1402 | EXPO 6000 | CO -15"),
             ),
             (&self.tags_input, t(lang, "e.g. bios:1402, ram:expo6000")),
             (&self.notes_input, t(lang, "Cooling, fan curve, voltage…")),
+            (
+                &self.preset_name_input,
+                t(lang, "e.g. Daily CPU + Memory Tuning"),
+            ),
+            (
+                &self.preset_desc_input,
+                t(lang, "Short note about this preset…"),
+            ),
+            (&self.preset_soak_input, t(lang, "Default")),
+            (&self.export_title_input, t(lang, "Auto-generated title")),
             (
                 &self.storage_dir_input,
                 t(lang, "Default: system temp directory"),
@@ -1113,17 +1623,57 @@ impl CaliperApp {
             return;
         }
 
-        let scenario = find_scenario(self.selected_scenario)
-            .unwrap_or_else(|| find_scenario(ScenarioId::OverclockTuning).expect("builtin"));
         let raw_label = self.label_input.read(cx).value().to_string();
         let raw_tags = self.tags_input.read(cx).value().to_string();
         let notes = self.notes_input.read(cx).value().trim().to_string();
 
-        let title = scenario_title(self.lang, scenario.id);
+        let (target, title, total_workloads, default_iters, default_cooldown, soak_override) =
+            match &self.selected_run_target {
+                SelectedRunTarget::Builtin(sid) => {
+                    let scenario = find_scenario(*sid).unwrap_or_else(|| {
+                        find_scenario(ScenarioId::OverclockTuning).expect("builtin")
+                    });
+                    (
+                        RunTarget::Builtin(scenario.id),
+                        scenario_title(self.lang, scenario.id).to_string(),
+                        scenario.workloads.len(),
+                        self.config.default_iterations.clamp(1, 20),
+                        self.config.cooldown_ms,
+                        None,
+                    )
+                }
+                SelectedRunTarget::CustomPreset(pid) => {
+                    let Some(preset) = self.custom_presets.iter().find(|p| p.id == *pid).cloned()
+                    else {
+                        self.run_notices = vec![Notice::warning(
+                            "Selected preset is no longer available.",
+                            vec![],
+                        )];
+                        self.selected_run_target =
+                            SelectedRunTarget::Builtin(ScenarioId::OverclockTuning);
+                        cx.notify();
+                        return;
+                    };
+                    let title = preset.name.clone();
+                    let count = preset.workloads.len();
+                    let iters = preset.default_iterations.clamp(1, 20);
+                    let cd = preset.cooldown_ms;
+                    let soak = preset.soak_duration_secs;
+                    (
+                        RunTarget::CustomPreset(preset),
+                        title,
+                        count,
+                        iters,
+                        cd,
+                        soak,
+                    )
+                }
+            };
+
         let fallback_label = if self.run_quick_mode {
             tf(self.lang, "{0} · Quick", &[&title])
         } else {
-            title.to_string()
+            title
         };
         let label = resolve_batch_label(&raw_label, &fallback_label, false);
         let tags = parse_tags(&raw_tags);
@@ -1131,16 +1681,16 @@ impl CaliperApp {
             iterations: if self.run_quick_mode {
                 1
             } else {
-                self.config.default_iterations.clamp(1, 20)
+                default_iters
             },
             quick: self.run_quick_mode,
             cooldown_ms: if self.run_quick_mode {
                 0
             } else {
-                self.config.cooldown_ms
+                default_cooldown
             },
             threads_override: None,
-            soak_duration_secs: None,
+            soak_duration_secs: soak_override,
             storage_dir: self.config.storage_dir.as_ref().map(PathBuf::from),
             gpu_adapter_filter: self.config.gpu_adapter_filter.clone(),
         };
@@ -1148,14 +1698,17 @@ impl CaliperApp {
         self.is_running = true;
         self.run_completed = false;
         self.run_step = 0;
-        self.run_total = scenario.workloads.len();
+        self.run_total = total_workloads;
         self.run_current_workload = None;
         self.live_telemetry = None;
         self.run_notices.clear();
+        if self.active_drawer == Some(RightDrawer::PresetEditor) {
+            self.active_drawer = None;
+        }
         cx.notify();
 
         let request = RunRequest {
-            scenario_id: scenario.id,
+            target,
             label,
             tags,
             notes,
@@ -1361,8 +1914,7 @@ impl CaliperApp {
                 .hover(move |s| s.bg(accent.opacity(0.55)).text_color(fg))
         };
         item.on_click(cx.listener(move |this, _, _, cx| {
-            this.active_tab = tab;
-            cx.notify();
+            this.set_active_tab(tab, cx);
         }))
     }
 
@@ -1413,10 +1965,13 @@ impl Render for CaliperApp {
         };
         let title_bar = self.render_title_bar(cx).into_any_element();
         let sidebar = self.render_sidebar(cx).into_any_element();
-        let drawer = if self.diff_drawer_open {
-            components::hardware_diff_drawer::render(self, cx)
-        } else {
-            None
+        let drawer = match self.active_drawer {
+            Some(RightDrawer::HardwareDiff) => components::hardware_diff_drawer::render(self, cx),
+            Some(RightDrawer::PresetEditor) => {
+                Some(components::preset_editor_drawer::render(self, cx))
+            }
+            Some(RightDrawer::ReportExport) => components::export_drawer::render(self, cx),
+            None => None,
         };
 
         let theme = cx.theme();
@@ -1543,6 +2098,51 @@ fn run_argus_import_job(
     }
 }
 
+fn open_directory_in_shell(dir: &std::path::Path) -> std::io::Result<std::process::Child> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe").arg(dir).spawn()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = dir;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "explorer.exe unavailable",
+        ))
+    }
+}
+
+/// Runs report rendering (including 2× PNG `resvg` font loading and rasterization) and atomic
+/// disk persistence on a dedicated background OS thread so the 120 FPS UI thread never stalls.
+fn spawn_report_export_thread(
+    data_dir: PathBuf,
+    batches: Vec<BenchmarkBatch>,
+    report: ComparisonReport,
+    telemetry_streams: BTreeMap<String, Vec<TelemetrySample>>,
+    options: ReportOptions,
+    format: ReportFormat,
+) -> Result<ExportWriteSummary, String> {
+    let handle = std::thread::Builder::new()
+        .name("caliper-report-export".into())
+        .spawn(move || -> Result<ExportWriteSummary, String> {
+            let input = ReportInput {
+                batches: &batches,
+                report: &report,
+                telemetry_streams: (!telemetry_streams.is_empty()).then_some(&telemetry_streams),
+            };
+            let bundle = export_format(&input, &options, format).map_err(|e| e.to_string())?;
+            let stamp = current_export_timestamp_utc();
+            let target = default_export_target(&data_dir, format, &stamp);
+            write_report_bundle_atomic(&target, format, &bundle).map_err(|e| e.to_string())
+        })
+        .map_err(|e| e.to_string())?;
+
+    handle
+        .join()
+        .map_err(|_| "report export worker panicked".to_string())?
+}
+
 fn build_smoke_walkthrough_steps() -> Vec<SmokeStep> {
     let mut steps = Vec::new();
     for lang in [Lang::Zh, Lang::En] {
@@ -1554,6 +2154,7 @@ fn build_smoke_walkthrough_steps() -> Vec<SmokeStep> {
                 mode: CompareChartMode::GroupedBar,
                 line_src: None,
                 x_axis: ScatterXAxis::AvgPowerW,
+                drawer: None,
                 diff_pair: None,
                 diff_only_changed: false,
                 baseline: Some("sample-01"),
@@ -1564,7 +2165,17 @@ fn build_smoke_walkthrough_steps() -> Vec<SmokeStep> {
                 ..base.clone()
             };
             steps.push(base.clone());
+            // Run page with Preset Editor drawer open
+            steps.push(SmokeStep {
+                drawer: Some(RightDrawer::PresetEditor),
+                ..base.clone()
+            });
             steps.push(compare(CompareChartMode::GroupedBar));
+            // Compare page with Export Report drawer open
+            steps.push(SmokeStep {
+                drawer: Some(RightDrawer::ReportExport),
+                ..compare(CompareChartMode::GroupedBar)
+            });
             steps.push(SmokeStep {
                 baseline: Some("sample-03"),
                 ..compare(CompareChartMode::GroupedBar)
@@ -1580,24 +2191,33 @@ fn build_smoke_walkthrough_steps() -> Vec<SmokeStep> {
                 });
             }
             steps.push(compare(CompareChartMode::Radar));
+            // Mutual exclusion & Radar resize: Export drawer -> Hardware Diff drawer
             steps.push(SmokeStep {
+                drawer: Some(RightDrawer::ReportExport),
+                ..compare(CompareChartMode::Radar)
+            });
+            steps.push(SmokeStep {
+                drawer: Some(RightDrawer::HardwareDiff),
                 diff_pair: Some(("sample-01", "sample-03")),
                 ..compare(CompareChartMode::Radar)
             });
             steps.push(compare(CompareChartMode::Scatter));
             steps.push(SmokeStep {
                 x_axis: ScatterXAxis::PeakTempC,
+                drawer: Some(RightDrawer::HardwareDiff),
                 diff_pair: Some(("sample-01", "sample-03")),
                 ..compare(CompareChartMode::Scatter)
             });
             steps.push(SmokeStep {
                 tab: ActiveTab::Batches,
+                drawer: Some(RightDrawer::HardwareDiff),
                 diff_pair: Some(("sample-01", "sample-03")),
                 diff_only_changed: true,
                 ..base.clone()
             });
             steps.push(SmokeStep {
                 tab: ActiveTab::Batches,
+                drawer: Some(RightDrawer::HardwareDiff),
                 diff_pair: Some(("sample-02", "sample-03")),
                 ..base.clone()
             });
@@ -1623,8 +2243,9 @@ pub fn apply_theme_preference(pref: ThemePreference, window: &mut Window, cx: &m
 mod tests {
     // Explicit imports: a glob of `super::*` would pull GPUI's `test` macro over `#[test]`.
     use super::{
-        ActiveTab, CompareChartMode, FOOTER_NAV_ITEM, Lang, Notice, PRIMARY_NAV_ITEMS, SmokeStep,
-        ThemePreference, build_smoke_walkthrough_steps,
+        ActiveTab, CompareChartMode, FOOTER_NAV_ITEM, Lang, Notice, PRIMARY_NAV_ITEMS,
+        ReportFormat, ReportOptions, RightDrawer, SmokeStep, ThemePreference,
+        build_smoke_walkthrough_steps, spawn_report_export_thread,
     };
 
     #[test]
@@ -1673,10 +2294,30 @@ mod tests {
                     );
                 }
                 assert!(
-                    subset
-                        .iter()
-                        .any(|s| s.mode == CompareChartMode::Radar && s.diff_pair.is_some()),
-                    "radar must be exercised with the drawer open"
+                    subset.iter().any(|s| {
+                        s.tab == ActiveTab::Run && s.drawer == Some(RightDrawer::PresetEditor)
+                    }),
+                    "Run preset editor drawer must be exercised"
+                );
+                assert!(
+                    subset.iter().any(|s| {
+                        s.tab == ActiveTab::Compare && s.drawer == Some(RightDrawer::ReportExport)
+                    }),
+                    "Compare report export drawer must be exercised"
+                );
+                assert!(
+                    subset.iter().any(|s| {
+                        s.mode == CompareChartMode::Radar
+                            && s.drawer == Some(RightDrawer::ReportExport)
+                    }),
+                    "radar must be exercised with the export drawer open"
+                );
+                assert!(
+                    subset.iter().any(|s| {
+                        s.mode == CompareChartMode::Radar
+                            && s.drawer == Some(RightDrawer::HardwareDiff)
+                    }),
+                    "radar must be exercised with the hardware diff drawer open"
                 );
                 let bases: std::collections::HashSet<_> = subset
                     .iter()
@@ -1686,6 +2327,73 @@ mod tests {
                 assert!(bases.len() >= 2, "baseline switching must be exercised");
             }
         }
+    }
+
+    #[test]
+    fn background_export_thread_writes_full_bundle_with_pngs_and_zero_tmp_files() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "caliper-desktop-export-bundle-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let batches = caliper_view_logic::sample_tuning_batches();
+        let report = caliper_core::compare_batches(&batches, &batches[0].id).expect("report");
+        let streams = caliper_view_logic::sample_telemetry_streams();
+        let opts = ReportOptions {
+            lang: Lang::Zh,
+            theme: caliper_view_logic::ReportTheme::Dark,
+            ..Default::default()
+        };
+
+        let summary = spawn_report_export_thread(
+            dir.clone(),
+            batches,
+            report,
+            streams,
+            opts,
+            ReportFormat::Bundle,
+        )
+        .expect("bundle export");
+        assert!(summary.output_path.is_dir());
+        assert_eq!(summary.open_dir, summary.output_path);
+        assert!(summary.output_path.join("report.md").exists());
+        assert!(summary.output_path.join("report.html").exists());
+        assert!(summary.output_path.join("summary.csv").exists());
+        assert!(
+            summary
+                .output_path
+                .join("charts")
+                .join("grouped_bar.svg")
+                .exists()
+        );
+        assert!(
+            summary
+                .output_path
+                .join("charts")
+                .join("grouped_bar.png")
+                .exists()
+        );
+        assert!(summary.file_count >= 5);
+
+        fn check_no_tmp(root: &std::path::Path) {
+            for entry in std::fs::read_dir(root).unwrap().flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    check_no_tmp(&p);
+                } else {
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+                    assert!(!name.contains(".tmp"), "leftover tmp file: {name}");
+                }
+            }
+        }
+        check_no_tmp(&summary.output_path);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

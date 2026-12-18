@@ -1,10 +1,12 @@
 use crate::app::Notice;
 use caliper_core::{
-    ActiveTelemetryWindow, HardwareFingerprint, ScenarioId, TelemetryProvider, TelemetrySummary,
-    WorkloadTelemetryCapture,
+    ActiveTelemetryWindow, CustomPreset, HardwareFingerprint, ScenarioId, TelemetryProvider,
+    TelemetrySummary, WorkloadTelemetryCapture,
 };
 use caliper_telemetry::{LiveTelemetryProvider, collect_hardware_fingerprint};
-use caliper_workloads::{BatchRunOutput, RunConfig, run_scenario_with_telemetry};
+use caliper_workloads::{
+    BatchRunOutput, RunConfig, run_custom_preset_with_telemetry, run_scenario_with_telemetry,
+};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -14,8 +16,15 @@ use std::time::{Duration, Instant};
 
 const MIN_TELEMETRY_EMIT_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Benchmark target dispatched to the background worker thread.
+#[derive(Debug, Clone)]
+pub enum RunTarget {
+    Builtin(ScenarioId),
+    CustomPreset(CustomPreset),
+}
+
 pub struct RunRequest {
-    pub scenario_id: ScenarioId,
+    pub target: RunTarget,
     pub label: String,
     pub tags: Vec<String>,
     pub notes: String,
@@ -137,9 +146,9 @@ fn execute_in_worker(request: RunRequest, tx: Sender<RunEvent>) {
     let provider_ref = provider.as_ref().map(|p| p as &dyn TelemetryProvider);
 
     let progress_tx = tx.clone();
-    let outcome = catch_unwind(AssertUnwindSafe(move || {
-        run_scenario_with_telemetry(
-            request.scenario_id,
+    let outcome = catch_unwind(AssertUnwindSafe(move || match request.target {
+        RunTarget::Builtin(scenario_id) => run_scenario_with_telemetry(
+            scenario_id,
             request.label,
             request.tags,
             request.notes,
@@ -153,7 +162,23 @@ fn execute_in_worker(request: RunRequest, tx: Sender<RunEvent>) {
                 });
             },
             provider_ref,
-        )
+        ),
+        RunTarget::CustomPreset(preset) => run_custom_preset_with_telemetry(
+            &preset,
+            request.label,
+            request.tags,
+            request.notes,
+            hardware,
+            &request.run_config,
+            |wid, step, total| {
+                let _ = progress_tx.send(RunEvent::Progress {
+                    workload_id: wid.to_string(),
+                    step,
+                    total,
+                });
+            },
+            provider_ref,
+        ),
     }));
 
     match outcome {
@@ -220,7 +245,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
 
         let request = RunRequest {
-            scenario_id: ScenarioId::OverclockTuning,
+            target: RunTarget::Builtin(ScenarioId::OverclockTuning),
             label: "desktop-runner-smoke".into(),
             tags: vec!["wp401".into(), "quick".into()],
             notes: "automated runner test".into(),
@@ -273,6 +298,92 @@ mod tests {
         let loaded = store.load_all().unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, output.batch.id);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn background_runner_executes_custom_preset_with_metadata_and_baseline() {
+        use caliper_core::{BASELINE_VERSION, PresetStore, ScenarioWorkloadWeight};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "caliper-runner-preset-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let preset_store = PresetStore::open(&tmp_dir);
+        let saved_preset = preset_store
+            .upsert(CustomPreset::new(
+                "Quick CPU Pair",
+                "Scalar + GEMM",
+                vec![
+                    ScenarioWorkloadWeight {
+                        workload_id: "cpu.scalar_boost.v1".into(),
+                        weight: 0.4,
+                    },
+                    ScenarioWorkloadWeight {
+                        workload_id: "cpu.fp64_gemm_mt.v2".into(),
+                        weight: 0.6,
+                    },
+                ],
+            ))
+            .expect("save preset");
+
+        let reloaded = preset_store.list().expect("reload presets");
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].id, saved_preset.id);
+
+        let request = RunRequest {
+            target: RunTarget::CustomPreset(saved_preset.clone()),
+            label: "custom-preset-smoke".into(),
+            tags: vec!["wp503".into()],
+            notes: String::new(),
+            hardware: HardwareFingerprint::default(),
+            hardware_ready: true,
+            run_config: RunConfig {
+                iterations: 1,
+                quick: true,
+                cooldown_ms: 0,
+                threads_override: Some(2),
+                ..RunConfig::default()
+            },
+            enable_telemetry: false,
+        };
+
+        let rx = spawn_scenario_run(request);
+        let mut steps = Vec::new();
+        let mut completed = None;
+        while let Ok(event) = rx.recv() {
+            match event {
+                RunEvent::Progress { step, total, .. } => steps.push((step, total)),
+                RunEvent::Telemetry(_) => {}
+                RunEvent::Completed(output) => {
+                    completed = Some(*output);
+                    break;
+                }
+                RunEvent::Failed(err) => panic!("custom preset runner failed: {err:?}"),
+            }
+        }
+
+        assert_eq!(steps, vec![(1, 2), (2, 2)]);
+        let output = completed.expect("completed");
+        assert_eq!(output.batch.scenario_id, ScenarioId::Custom);
+        assert_eq!(
+            output.batch.preset_id.as_deref(),
+            Some(saved_preset.id.as_str())
+        );
+        assert_eq!(output.batch.preset_name.as_deref(), Some("Quick CPU Pair"));
+        assert_eq!(
+            output.batch.baseline_version.as_deref(),
+            Some(BASELINE_VERSION)
+        );
+        assert_eq!(output.batch.results.len(), 2);
+        assert!(output.batch.composite_score.unwrap_or(0.0) > 0.0);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

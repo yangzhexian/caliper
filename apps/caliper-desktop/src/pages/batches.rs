@@ -5,8 +5,8 @@ use crate::ui::{
 };
 use caliper_core::{BenchmarkBatch, ScenarioId};
 use caliper_view_logic::{
-    BatchFilterQuery, collect_unique_tags, filter_batches, format_points_number, scenario_title,
-    summarize_batch_telemetry_badge,
+    BatchFilterQuery, batch_display_scenario, collect_unique_tags, filter_batches,
+    format_points_number, scenario_title, summarize_batch_telemetry_badge,
 };
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::Input;
@@ -66,8 +66,13 @@ fn render_header_actions(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl
                     .icon(IconName::PanelRight)
                     .label(t(lang, "Hardware diff"))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.diff_drawer_open = !this.diff_drawer_open;
-                        cx.notify();
+                        if this.is_diff_drawer_open() {
+                            this.close_hardware_diff_drawer(cx);
+                        } else if let (Some(a), Some(b)) =
+                            (this.diff_baseline_id.clone(), this.diff_target_id.clone())
+                        {
+                            this.open_hardware_diff_drawer(a, b, cx);
+                        }
                     })),
             )
             .child(
@@ -262,8 +267,7 @@ fn render_list(
                             .small()
                             .label(t(lang, "Go to Run"))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_tab = ActiveTab::Run;
-                                cx.notify();
+                                this.set_active_tab(ActiveTab::Run, cx);
                             })),
                     )
                     .child(
@@ -333,7 +337,7 @@ fn render_batch_row(
     let meta = format!(
         "{} · {} · {} · BIOS {} · {}",
         format_short_timestamp(&batch.created_at_utc),
-        scenario_title(lang, batch.scenario_id),
+        batch_display_scenario(batch, lang),
         tf(lang, "{0} tests", &[&batch.results.len()]),
         bios,
         ram

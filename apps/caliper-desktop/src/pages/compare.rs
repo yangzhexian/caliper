@@ -13,8 +13,9 @@ use caliper_core::{BenchmarkBatch, ComparisonReport};
 use caliper_view_logic::{
     BATCH_PALETTE_HEX, ScatterXAxis, TelemetryTimelineMetric, build_capability_radar,
     build_efficiency_scatter, build_series_line_chart, build_stable_grouped_bar_chart,
-    build_telemetry_timeline_chart, format_points_number, list_available_telemetry_metrics,
-    list_curve_workloads, list_scatter_workloads, workload_name,
+    build_telemetry_timeline_chart, classify_comparison_warnings, format_batch_meta_tooltip,
+    format_points_number, list_available_telemetry_metrics, list_curve_workloads,
+    list_scatter_workloads, summarize_comparison_baseline, workload_name,
 };
 use gpui_kit::component::button::*;
 use gpui_kit::component::tag::Tag;
@@ -53,7 +54,7 @@ pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElemen
             baseline_id,
             cx,
         ))
-        .child(render_composite_strip(lang, &report, cx))
+        .child(render_composite_strip(lang, &selected, &report, cx))
         .child(render_insight_bar(app, &selected, baseline_id, &report, cx))
         .child(render_chart_mode_tabs(lang, app.compare_chart_mode, cx))
         .child(render_active_chart(
@@ -86,8 +87,7 @@ fn render_empty_state(lang: Lang, cx: &mut Context<CaliperApp>) -> impl IntoElem
                         .small()
                         .label(t(lang, "Go to Run"))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.active_tab = ActiveTab::Run;
-                            cx.notify();
+                            this.set_active_tab(ActiveTab::Run, cx);
                         })),
                 ),
         )
@@ -123,6 +123,16 @@ fn render_header_actions(
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_sample_preview(cx))),
         );
     }
+    actions = actions.child(
+        Button::new("compare-header-export")
+            .outline()
+            .small()
+            .icon(IconName::FileText)
+            .label(t(lang, "Export"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_export_drawer(cx);
+            })),
+    );
     if let Some(target) = selected.iter().find(|b| b.id != baseline_id) {
         let base_id = baseline_id.to_string();
         let target_id = target.id.clone();
@@ -133,7 +143,7 @@ fn render_header_actions(
                 .icon(IconName::PanelRight)
                 .label(t(lang, "Hardware diff"))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.diff_drawer_open {
+                    if this.is_diff_drawer_open() {
                         this.close_hardware_diff_drawer(cx);
                     } else {
                         this.open_hardware_diff_drawer(base_id.clone(), target_id.clone(), cx);
@@ -184,6 +194,7 @@ fn render_batch_selector(
                 .border_color(muted),
         };
 
+        let chip_tooltip = format_batch_meta_tooltip(batch, lang);
         let mut body = div()
             .id(("compare-chip-body", idx))
             .h_flex()
@@ -202,7 +213,10 @@ fn render_batch_selector(
                     .text_xs()
                     .text_color(if is_selected { fg } else { muted })
                     .child(batch.label.clone()),
-            );
+            )
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(chip_tooltip.clone()).build(window, cx)
+            });
         if !toggle_disabled {
             body = body
                 .cursor_pointer()
@@ -282,12 +296,21 @@ fn render_batch_selector(
         .child(chips)
 }
 
-fn render_composite_strip(lang: Lang, report: &ComparisonReport, cx: &App) -> impl IntoElement {
+fn render_composite_strip(
+    lang: Lang,
+    selected: &[BenchmarkBatch],
+    report: &ComparisonReport,
+    cx: &App,
+) -> impl IntoElement {
     let theme = cx.theme();
     let mut strip = div().h_flex().flex_wrap().gap_3().w_full();
     for (idx, (id, label, score, delta)) in report.composite_deltas.iter().enumerate() {
         let color_hex = BATCH_PALETTE_HEX[idx % BATCH_PALETTE_HEX.len()];
         let is_base = *id == report.baseline_batch_id;
+        let tile_tooltip = selected
+            .iter()
+            .find(|b| &b.id == id)
+            .map(|b| format_batch_meta_tooltip(b, lang));
         let (delta_txt, delta_color) = match *delta {
             _ if is_base => (t(lang, "Base").to_string(), theme.info),
             Some(d) => (
@@ -302,67 +325,73 @@ fn render_composite_strip(lang: Lang, report: &ComparisonReport, cx: &App) -> im
             ),
             None => ("—".to_string(), theme.muted_foreground),
         };
-        strip = strip.child(
-            div()
-                .v_flex()
-                .flex_1()
-                .min_w(px(176.0))
-                .gap_1()
-                .px_3p5()
-                .py_2p5()
-                .rounded_lg()
-                .bg(theme.group_box)
-                .border_1()
-                .border_color(theme.border.opacity(0.7))
-                .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .min_w_0()
-                        .child(swatch(color_hex, 8.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(label.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .items_end()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xl()
-                                .font_semibold()
-                                .text_color(theme.foreground)
-                                .child(score.map_or_else(|| "—".into(), format_points_number)),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(DELTA_SLOT_WIDTH))
-                                .pb_0p5()
-                                .text_right()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(delta_color)
-                                .child(delta_txt),
-                        ),
-                ),
-        );
+        let mut tile = div()
+            .id(("compare-comp-tile", idx))
+            .v_flex()
+            .flex_1()
+            .min_w(px(176.0))
+            .gap_1()
+            .px_3p5()
+            .py_2p5()
+            .rounded_lg()
+            .bg(theme.group_box)
+            .border_1()
+            .border_color(theme.border.opacity(0.7))
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w_0()
+                    .child(swatch(color_hex, 8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(label.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_end()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .child(score.map_or_else(|| "—".into(), format_points_number)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(DELTA_SLOT_WIDTH))
+                            .pb_0p5()
+                            .text_right()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(delta_color)
+                            .child(delta_txt),
+                    ),
+            );
+        if let Some(tip) = tile_tooltip {
+            tile = tile.tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            });
+        }
+        strip = strip.child(tile);
     }
     strip
 }
 
-/// Single fixed-height status line merging hardware-difference and clock-stretching signals so
-/// switching the baseline never adds or removes banners above the charts.
+/// Single fixed-height status line merging hardware-difference, cross-baseline recomputation,
+/// clock-stretching, and scoring baseline transparency signals so switching the baseline never
+/// adds or removes banners above the charts.
 fn render_insight_bar(
     app: &CaliperApp,
     selected: &[BenchmarkBatch],
@@ -372,10 +401,11 @@ fn render_insight_bar(
 ) -> impl IntoElement {
     let lang = app.lang;
     let theme = cx.theme();
-    let (success, warning, danger, muted) = (
+    let (success, warning, danger, info, muted) = (
         theme.success,
         theme.warning,
         theme.danger,
+        theme.info,
         theme.muted_foreground,
     );
 
@@ -389,7 +419,8 @@ fn render_insight_bar(
         fields.dedup();
         fields.len()
     };
-    let stretch_count = report.warnings.len();
+    let warning_summary = classify_comparison_warnings(report, selected, lang);
+    let baseline_info = summarize_comparison_baseline(selected, lang);
 
     let target_id = report
         .hardware_diffs
@@ -436,8 +467,26 @@ fn render_insight_bar(
             .child(div().text_color(theme.foreground).child(hw_text)),
     );
 
-    if stretch_count > 0 {
-        let stretch_detail = report.warnings.join("\n");
+    if let (Some(short), Some(detail)) = (
+        warning_summary.baseline_mismatch_short,
+        warning_summary.baseline_mismatch_detail,
+    ) {
+        row = row.child(
+            div()
+                .id("insight-baseline-mismatch")
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .child(swatch_color(info))
+                .child(div().text_color(info).child(short))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(detail.clone()).build(window, cx)
+                }),
+        );
+    }
+
+    if warning_summary.clock_stretch_count > 0 {
+        let stretch_detail = warning_summary.clock_stretch_details.join("\n");
         row = row.child(
             div()
                 .id("insight-clock-stretch")
@@ -448,7 +497,7 @@ fn render_insight_bar(
                 .child(div().text_color(danger).child(tf(
                     lang,
                     "{0} possible clock stretching",
-                    &[&stretch_count],
+                    &[&warning_summary.clock_stretch_count],
                 )))
                 .tooltip(move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(stretch_detail.clone())
@@ -457,12 +506,28 @@ fn render_insight_bar(
         );
     }
 
-    row = row.child(div().flex_1());
+    let baseline_tip = baseline_info.tooltip_text;
+    row = row.child(div().flex_1()).child(
+        div()
+            .id("insight-baseline-badge")
+            .h_flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .text_color(muted)
+            .child(Icon::new(IconName::Info).xsmall())
+            .child(baseline_info.badge_label)
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(baseline_tip.clone()).build(window, cx)
+            }),
+    );
+
     if let Some(target_id) = target_id {
         let base_id = baseline_id.to_string();
         row = row.child(
             div()
                 .id("insight-open-diff")
+                .flex_none()
                 .text_color(muted)
                 .cursor_pointer()
                 .hover(|s| s.underline())
@@ -539,7 +604,7 @@ fn render_active_chart(
                 radar,
                 app.viewport_w,
                 app.viewport_h,
-                app.diff_drawer_open,
+                app.is_drawer_open(),
                 cx,
             )
             .into_any_element()

@@ -10,7 +10,7 @@ authors.workspace = true
 [dependencies]
 caliper-core.workspace = true
 caliper-telemetry.workspace = true
-caliper-view-logic.workspace = true
+caliper-view-logic = { workspace = true, features = ["png-export"] }
 caliper-workloads.workspace = true
 gpui-kit.workspace = true
 sys-locale = "0.3"

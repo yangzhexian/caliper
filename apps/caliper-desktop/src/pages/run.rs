@@ -1,13 +1,15 @@
-use crate::app::{ActiveTab, CaliperApp, NoticeTone};
+use crate::app::{ActiveTab, CaliperApp, NoticeTone, SelectedRunTarget};
 use crate::ui::{
     Lang, caption, card, divider, field, format_short_timestamp, page, page_header, t, tf,
 };
 use caliper_core::{
-    BenchmarkBatch, ScenarioProfile, VerificationStatus, WorkloadResult, builtin_scenarios,
+    BenchmarkBatch, CustomPreset, ScenarioProfile, VerificationStatus, WorkloadResult,
+    builtin_scenarios,
 };
 use caliper_view_logic::{
-    compute_run_progress, format_compact_telemetry_bar, format_metric_localized,
-    format_points_number, scenario_description, scenario_title, workload_name,
+    batch_display_scenario, compute_run_progress, format_compact_telemetry_bar,
+    format_metric_localized, format_points_number, format_preset_subtitle, scenario_description,
+    scenario_title, workload_name,
 };
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::Input;
@@ -24,13 +26,31 @@ pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElemen
         .child(render_scenarios(app, cx))
         .child(render_batch_form(app, cx));
 
-    if app.is_running || app.run_completed || !app.run_notices.is_empty() {
+    if app.is_running || app.run_completed {
         col = col.child(render_progress(app, cx));
+    } else if !app.run_notices.is_empty() {
+        col = col.child(render_idle_notices(app, cx));
     }
     if let Some(ref batch) = app.last_completed_batch {
         col = col.child(render_result(lang, batch, cx));
     }
     col
+}
+
+fn render_idle_notices(app: &CaliperApp, cx: &App) -> impl IntoElement {
+    let lang = app.lang;
+    let theme = cx.theme();
+    let mut box_div = div().v_flex().gap_1().px_1();
+    for notice in &app.run_notices {
+        let color = match notice.tone {
+            NoticeTone::Error => theme.danger,
+            NoticeTone::Warning => theme.warning,
+            NoticeTone::Success => theme.success,
+            NoticeTone::Info => theme.muted_foreground,
+        };
+        box_div = box_div.child(div().text_xs().text_color(color).child(notice.render(lang)));
+    }
+    box_div
 }
 
 fn render_scenarios(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
@@ -39,10 +59,39 @@ fn render_scenarios(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl Into
     for (idx, profile) in builtin_scenarios().into_iter().enumerate() {
         list = list.child(render_scenario_row(app, idx, profile, cx));
     }
-    card(cx)
+
+    let header = div()
+        .h_flex()
+        .items_center()
+        .justify_between()
         .gap_2()
         .child(caption(t(lang, "Scenario"), cx))
-        .child(list)
+        .child(
+            Button::new("run-new-preset-btn")
+                .ghost()
+                .xsmall()
+                .icon(IconName::Plus)
+                .disabled(app.is_running)
+                .label(t(lang, "New preset"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_new_preset_editor(window, cx);
+                })),
+        );
+
+    let mut body = card(cx).gap_2().child(header).child(list);
+
+    if !app.custom_presets.is_empty() {
+        let mut custom_list = div().v_flex().gap_1();
+        for (idx, preset) in app.custom_presets.iter().enumerate() {
+            custom_list = custom_list.child(render_custom_preset_row(app, idx, preset, cx));
+        }
+        body = body
+            .child(divider(cx))
+            .child(caption(t(lang, "Custom presets"), cx))
+            .child(custom_list);
+    }
+
+    body
 }
 
 fn render_scenario_row(
@@ -53,7 +102,7 @@ fn render_scenario_row(
 ) -> impl IntoElement {
     let lang = app.lang;
     let theme = cx.theme();
-    let selected = app.selected_scenario == profile.id;
+    let selected = app.selected_run_target == SelectedRunTarget::Builtin(profile.id);
     let (primary, border, fg, muted, hover_bg) = (
         theme.primary,
         theme.border,
@@ -77,15 +126,13 @@ fn render_scenario_row(
             d.child(div().size(px(6.0)).rounded_full().bg(primary))
         });
 
-    let mut row = div()
+    let mut select_area = div()
         .id(("scenario-row", idx))
         .h_flex()
+        .flex_1()
+        .min_w_0()
         .items_center()
         .gap_3()
-        .px_3()
-        .py(px(9.0))
-        .rounded_md()
-        .border_1()
         .child(radio)
         .child(
             div()
@@ -113,22 +160,194 @@ fn render_scenario_row(
             "{0} tests",
             &[&profile.workloads.len()],
         )));
-    row = if selected {
+    if !disabled {
+        select_area = select_area
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.is_running {
+                    this.selected_run_target = SelectedRunTarget::Builtin(sid);
+                    cx.notify();
+                }
+            }));
+    }
+
+    let row = div()
+        .h_flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py(px(9.0))
+        .rounded_md()
+        .border_1()
+        .child(select_area)
+        .child(
+            Button::new(("scenario-clone-btn", idx))
+                .ghost()
+                .xsmall()
+                .icon(IconName::Copy)
+                .disabled(disabled)
+                .tooltip(t(lang, "Clone as custom preset"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.clone_builtin_scenario_to_preset(sid, window, cx);
+                })),
+        );
+    if selected {
         row.bg(primary.opacity(0.08))
             .border_color(primary.opacity(0.45))
     } else {
         row.border_color(transparent_black())
             .hover(move |s| s.bg(hover_bg))
-    };
-    if !disabled {
-        row = row.cursor_pointer();
     }
-    row.on_click(cx.listener(move |this, _, _, cx| {
-        if !this.is_running {
-            this.selected_scenario = sid;
-            cx.notify();
-        }
-    }))
+}
+
+fn render_custom_preset_row(
+    app: &CaliperApp,
+    idx: usize,
+    preset: &CustomPreset,
+    cx: &mut Context<CaliperApp>,
+) -> impl IntoElement {
+    let lang = app.lang;
+    let theme = cx.theme();
+    let selected = app.selected_run_target == SelectedRunTarget::CustomPreset(preset.id.clone());
+    let is_pending_delete = app.pending_delete_preset_id.as_deref() == Some(preset.id.as_str());
+    let (primary, border, fg, muted, hover_bg) = (
+        theme.primary,
+        theme.border,
+        theme.foreground,
+        theme.muted_foreground,
+        theme.muted.opacity(0.5),
+    );
+    let disabled = app.is_running;
+    let id_select = preset.id.clone();
+    let id_edit = preset.id.clone();
+    let id_del = preset.id.clone();
+    let id_confirm = preset.id.clone();
+
+    let radio = div()
+        .flex_none()
+        .size(px(14.0))
+        .rounded_full()
+        .border_1()
+        .border_color(if selected { primary } else { border })
+        .h_flex()
+        .items_center()
+        .justify_center()
+        .when(selected, |d| {
+            d.child(div().size(px(6.0)).rounded_full().bg(primary))
+        });
+
+    let mut select_area = div()
+        .id(("custom-preset-row", idx))
+        .h_flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .gap_3()
+        .child(radio)
+        .child(
+            div()
+                .v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_medium()
+                        .text_color(fg)
+                        .truncate()
+                        .child(preset.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .truncate()
+                        .child(format_preset_subtitle(lang, preset)),
+                ),
+        )
+        .child(div().flex_none().text_xs().text_color(muted).child(tf(
+            lang,
+            "{0} tests",
+            &[&preset.workloads.len()],
+        )));
+    if !disabled {
+        select_area = select_area
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.is_running {
+                    this.selected_run_target = SelectedRunTarget::CustomPreset(id_select.clone());
+                    cx.notify();
+                }
+            }));
+    }
+
+    let mut actions = div().h_flex().flex_none().items_center().gap_0p5();
+    if is_pending_delete {
+        actions = actions
+            .child(
+                Button::new(("preset-confirm-del", idx))
+                    .danger()
+                    .xsmall()
+                    .disabled(disabled)
+                    .label(t(lang, "Delete"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.confirm_delete_preset(id_confirm.clone(), cx);
+                    })),
+            )
+            .child(
+                Button::new(("preset-cancel-del", idx))
+                    .ghost()
+                    .xsmall()
+                    .label(t(lang, "Cancel"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cancel_delete_preset(cx);
+                    })),
+            );
+    } else {
+        actions = actions
+            .child(
+                Button::new(("preset-edit-btn", idx))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Settings2)
+                    .disabled(disabled)
+                    .tooltip(t(lang, "Edit preset"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_edit_preset_editor(&id_edit, window, cx);
+                    })),
+            )
+            .child(
+                Button::new(("preset-del-btn", idx))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Delete)
+                    .disabled(disabled)
+                    .tooltip(t(lang, "Delete preset"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.request_delete_preset(id_del.clone(), cx);
+                    })),
+            );
+    }
+
+    let row = div()
+        .h_flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py(px(9.0))
+        .rounded_md()
+        .border_1()
+        .child(select_area)
+        .child(actions);
+
+    if selected {
+        row.bg(primary.opacity(0.08))
+            .border_color(primary.opacity(0.45))
+    } else {
+        row.border_color(transparent_black())
+            .hover(move |s| s.bg(hover_bg))
+    }
 }
 
 fn render_batch_form(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
@@ -294,7 +513,7 @@ fn render_result(
                 .child(caption(
                     format!(
                         "{} · {}",
-                        scenario_title(lang, batch.scenario_id),
+                        batch_display_scenario(batch, lang),
                         format_short_timestamp(&batch.created_at_utc)
                     ),
                     cx,
@@ -354,8 +573,7 @@ fn render_result(
             .small()
             .label(t(lang, "Compare results"))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.active_tab = ActiveTab::Compare;
-                cx.notify();
+                this.set_active_tab(ActiveTab::Compare, cx);
             })),
     );
     body = body.child(footer);

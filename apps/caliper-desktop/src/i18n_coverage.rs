@@ -30,6 +30,14 @@ const SOURCES: &[(&str, &str)] = &[
         "components/hardware_diff_drawer.rs",
         include_str!("components/hardware_diff_drawer.rs"),
     ),
+    (
+        "components/preset_editor_drawer.rs",
+        include_str!("components/preset_editor_drawer.rs"),
+    ),
+    (
+        "components/export_drawer.rs",
+        include_str!("components/export_drawer.rs"),
+    ),
 ];
 
 fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
