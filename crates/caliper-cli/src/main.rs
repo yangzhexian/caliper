@@ -10,14 +10,20 @@ use caliper_telemetry::{
     correlate_batch_telemetry, default_argus_history_dir, find_argus_hist_files_for_window,
     merge_telemetry_streams, parse_argus_hist_file, parse_hwinfo_csv_file, probe_live_telemetry,
 };
-use caliper_view_logic::{format_points_number, render_comparison_text};
+use caliper_view_logic::{
+    Lang, ReportFormat, ReportInput, ReportOptions, ReportTheme, export_format,
+    format_points_number, png_dimensions, render_comparison_text,
+};
 use caliper_workloads::{
     RunConfig, active_workloads_for_subsystems, find_workload, run_custom_preset_with_telemetry,
     run_scenario_with_telemetry, run_workloads_with_telemetry,
 };
+use std::collections::BTreeMap;
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use time::OffsetDateTime;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -35,6 +41,7 @@ fn main() -> ExitCode {
         "run" => cmd_run(&args[1..]),
         "list" => cmd_list(&args[1..]),
         "compare" => cmd_compare(&args[1..]),
+        "export" => cmd_export(&args[1..]),
         "import-telemetry" => cmd_import_telemetry(&args[1..]),
         other => Err(format!("unknown subcommand '{other}'. Run with --help.")),
     };
@@ -64,6 +71,7 @@ fn print_usage() {
          \x20 caliper-cli run [--scenario <id> | --preset <id_or_name> | --workload <id1,id2>] [--subsystem <list>] [--storage-dir <dir>] [--gpu <name>] --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--threads N] [--soak-secs N] [--quick] [--no-telemetry] [--data-dir <dir>]\n\
          \x20 caliper-cli list [--data-dir <dir>]\n\
          \x20 caliper-cli compare [--baseline <id>] [--all | <id1> <id2> ...] [--data-dir <dir>]\n\
+         \x20 caliper-cli export (--all | <id1> <id2> ...) [--baseline <id>] [--format md|csv|html|svg|png|bundle] [--theme dark|light] [--lang zh|en] [--out <path>] [--data-dir <dir>]\n\
          \x20 caliper-cli import-telemetry --batch <id|latest> (--argus <auto|path> | --hwinfo <csv_path>) [--tz-offset-mins N] [--prefer-import] [--tolerance-ms N] [--data-dir <dir>]\n\
          \n\
          SCENARIOS:\n\
@@ -1435,6 +1443,357 @@ fn cmd_compare(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExportOptions {
+    all: bool,
+    ids: Vec<String>,
+    baseline: Option<String>,
+    format: ReportFormat,
+    theme: ReportTheme,
+    lang: Lang,
+    out: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+}
+
+fn parse_lang_arg(raw: &str) -> Result<Lang, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "zh" | "zh-cn" | "zh_cn" | "cn" => Ok(Lang::Zh),
+        "en" | "en-us" | "en_us" => Ok(Lang::En),
+        other => Err(format!("unknown --lang '{other}' (expected zh | en)")),
+    }
+}
+
+fn parse_export_options(args: &[String]) -> Result<ExportOptions, String> {
+    let mut all = false;
+    let mut ids: Vec<String> = Vec::new();
+    let mut baseline: Option<String> = None;
+    let mut format = ReportFormat::Bundle;
+    let mut theme = ReportTheme::Dark;
+    let mut lang = Lang::En;
+    let mut out: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--all" => all = true,
+            "--baseline" | "-b" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --baseline")?.trim();
+                if raw.is_empty() {
+                    return Err("empty value for --baseline".into());
+                }
+                baseline = Some(raw.to_string());
+            }
+            "--format" | "-f" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --format")?;
+                format = ReportFormat::parse(raw).ok_or_else(|| {
+                    format!(
+                        "unknown --format '{raw}' (expected md | csv | html | svg | png | bundle)"
+                    )
+                })?;
+            }
+            "--theme" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --theme")?;
+                theme = ReportTheme::parse(raw)
+                    .ok_or_else(|| format!("unknown --theme '{raw}' (expected dark | light)"))?;
+            }
+            "--lang" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --lang")?;
+                lang = parse_lang_arg(raw)?;
+            }
+            "--out" | "-o" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --out")?.trim();
+                if raw.is_empty() {
+                    return Err("empty value for --out".into());
+                }
+                out = Some(PathBuf::from(raw));
+            }
+            "--data-dir" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --data-dir")?.trim();
+                if raw.is_empty() {
+                    return Err("empty value for --data-dir".into());
+                }
+                data_dir = Some(PathBuf::from(raw));
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}' for export"));
+            }
+            id => {
+                let trimmed = id.trim();
+                if !trimmed.is_empty() {
+                    ids.push(trimmed.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if all && !ids.is_empty() {
+        return Err("cannot combine --all with explicit batch IDs".into());
+    }
+    if !all && ids.is_empty() {
+        return Err("must specify either --all or one or more batch IDs to export".into());
+    }
+
+    Ok(ExportOptions {
+        all,
+        ids,
+        baseline,
+        format,
+        theme,
+        lang,
+        out,
+        data_dir,
+    })
+}
+
+fn format_export_timestamp() -> String {
+    let now = OffsetDateTime::now_utc();
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    )
+}
+
+fn format_byte_size(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create output directory '{}': {e}",
+                parent.display()
+            )
+        })?;
+    }
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export");
+    let tmp_name = format!("{file_name}.tmp.{}", std::process::id());
+    let tmp_path = target.with_file_name(tmp_name);
+    fs::write(&tmp_path, bytes).map_err(|e| {
+        format!(
+            "failed to write temporary file '{}': {e}",
+            tmp_path.display()
+        )
+    })?;
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to atomically move '{}' -> '{}': {err}",
+            tmp_path.display(),
+            target.display()
+        ));
+    }
+    Ok(())
+}
+
+fn select_batches_for_export(
+    stored: Vec<caliper_core::BenchmarkBatch>,
+    opts: &ExportOptions,
+) -> Result<Vec<caliper_core::BenchmarkBatch>, String> {
+    if opts.all {
+        if stored.is_empty() {
+            return Err("no batches found in store to export".into());
+        }
+        return Ok(stored);
+    }
+
+    let mut selected = Vec::new();
+    for query in &opts.ids {
+        let matched = stored
+            .iter()
+            .find(|b| b.id == *query)
+            .or_else(|| stored.iter().find(|b| b.id.ends_with(query.as_str())))
+            .ok_or_else(|| format!("batch '{query}' not found in store"))?;
+        if !selected
+            .iter()
+            .any(|b: &caliper_core::BenchmarkBatch| b.id == matched.id)
+        {
+            selected.push(matched.clone());
+        }
+    }
+    if selected.is_empty() {
+        return Err("no matching batches found to export".into());
+    }
+    Ok(selected)
+}
+
+fn cmd_export(args: &[String]) -> Result<(), String> {
+    let opts = parse_export_options(args)?;
+    let data_dir = opts.data_dir.clone().unwrap_or_else(default_data_dir);
+    let store = BatchStore::open(&data_dir).map_err(|e| e.to_string())?;
+    let stored = store.load_all().map_err(|e| e.to_string())?;
+    let selected = select_batches_for_export(stored, &opts)?;
+
+    let base_id = match opts.baseline.as_deref() {
+        Some(q) => selected
+            .iter()
+            .find(|b| b.id == q || b.id.ends_with(q))
+            .map(|b| b.id.clone())
+            .ok_or_else(|| format!("baseline batch '{q}' not found among selected batches"))?,
+        None => selected[0].id.clone(),
+    };
+
+    let report = compare_batches(&selected, &base_id)
+        .ok_or_else(|| "failed to build comparison report".to_string())?;
+
+    let mut telemetry_streams: BTreeMap<String, Vec<caliper_core::TelemetrySample>> =
+        BTreeMap::new();
+    for batch in &selected {
+        let samples = store
+            .load_telemetry_stream(&batch.id)
+            .map_err(|e| e.to_string())?;
+        if !samples.is_empty() {
+            telemetry_streams.insert(batch.id.clone(), samples);
+        }
+    }
+
+    let input = ReportInput {
+        batches: &selected,
+        report: &report,
+        telemetry_streams: (!telemetry_streams.is_empty()).then_some(&telemetry_streams),
+    };
+    let report_opts = ReportOptions {
+        lang: opts.lang,
+        theme: opts.theme,
+        include_telemetry_timeline: true,
+        png_scale: 2.0,
+        include_csv_bom: true,
+        ..Default::default()
+    };
+
+    let bundle = export_format(&input, &report_opts, opts.format).map_err(|e| e.to_string())?;
+    if bundle.files.is_empty() {
+        return Err(format!(
+            "no artifacts produced for format '{}' (selected batches may lack required chart data)",
+            opts.format.as_str()
+        ));
+    }
+
+    struct WrittenArtifact {
+        path: PathBuf,
+        bytes: usize,
+        dimensions: Option<(u32, u32)>,
+    }
+
+    let stamp = format_export_timestamp();
+    let mut written: Vec<WrittenArtifact> = Vec::with_capacity(bundle.files.len());
+
+    if opts.format.is_directory_output() {
+        let out_dir = opts.out.clone().unwrap_or_else(|| {
+            data_dir
+                .join("exports")
+                .join(format!("caliper-report-{stamp}"))
+        });
+        if out_dir.exists() && !out_dir.is_dir() {
+            return Err(format!(
+                "--out '{}' exists and is not a directory (required for --format {})",
+                out_dir.display(),
+                opts.format.as_str()
+            ));
+        }
+        fs::create_dir_all(&out_dir).map_err(|e| {
+            format!(
+                "failed to create export directory '{}': {e}",
+                out_dir.display()
+            )
+        })?;
+        for file in &bundle.files {
+            let dest = out_dir.join(&file.relative_path);
+            write_file_atomic(&dest, &file.bytes)?;
+            let dims = file
+                .relative_path
+                .ends_with(".png")
+                .then(|| png_dimensions(&file.bytes))
+                .flatten();
+            written.push(WrittenArtifact {
+                path: dest,
+                bytes: file.bytes.len(),
+                dimensions: dims,
+            });
+        }
+    } else {
+        let file = &bundle.files[0];
+        let dest = match opts.out.clone() {
+            Some(p) => {
+                let raw = p.to_string_lossy();
+                if p.is_dir() || raw.ends_with('/') || raw.ends_with('\\') {
+                    p.join(&file.relative_path)
+                } else {
+                    p
+                }
+            }
+            None => data_dir
+                .join("exports")
+                .join(format!("caliper-report-{stamp}.{}", opts.format.as_str())),
+        };
+        write_file_atomic(&dest, &file.bytes)?;
+        written.push(WrittenArtifact {
+            path: dest,
+            bytes: file.bytes.len(),
+            dimensions: None,
+        });
+    }
+
+    let total_bytes: usize = written.iter().map(|a| a.bytes).sum();
+    let lang_str = match opts.lang {
+        Lang::Zh => "zh",
+        Lang::En => "en",
+    };
+    println!(
+        "Exported {} artifact(s) [format={}, theme={}, lang={}, batches={}, baseline='{}', telemetry_streams={}, total={}]:",
+        written.len(),
+        opts.format.as_str(),
+        opts.theme.as_str(),
+        lang_str,
+        selected.len(),
+        report.baseline_label,
+        telemetry_streams.len(),
+        format_byte_size(total_bytes)
+    );
+    for item in &written {
+        if let Some((w, h)) = item.dimensions {
+            println!(
+                "  - {} ({}, {}x{} px)",
+                item.path.display(),
+                format_byte_size(item.bytes),
+                w,
+                h
+            );
+        } else {
+            println!(
+                "  - {} ({})",
+                item.path.display(),
+                format_byte_size(item.bytes)
+            );
+        }
+    }
+    Ok(())
+}
+
 fn extract_data_dir(args: &[String]) -> Result<PathBuf, String> {
     let mut i = 0;
     while i < args.len() {
@@ -2119,5 +2478,97 @@ mod tests {
 
         assert!(parse_run_options(&["--preset".into(), "   ".into()]).is_err());
         assert!(parse_run_options(&["--preset".into()]).is_err());
+    }
+
+    #[test]
+    fn parses_export_options_for_all_formats_themes_languages_and_rejects_invalid_combos() {
+        // Default --all options
+        let all_opts = parse_export_options(&["--all".into()]).expect("valid --all");
+        assert!(all_opts.all);
+        assert!(all_opts.ids.is_empty());
+        assert_eq!(all_opts.format, ReportFormat::Bundle);
+        assert_eq!(all_opts.theme, ReportTheme::Dark);
+        assert_eq!(all_opts.lang, Lang::En);
+        assert!(all_opts.baseline.is_none());
+        assert!(all_opts.out.is_none());
+        assert!(all_opts.data_dir.is_none());
+
+        // Full explicit options
+        let full_opts = parse_export_options(&[
+            "b1".into(),
+            "b2".into(),
+            "--baseline".into(),
+            "b1".into(),
+            "--format".into(),
+            "html".into(),
+            "--theme".into(),
+            "light".into(),
+            "--lang".into(),
+            "zh".into(),
+            "--out".into(),
+            "C:\\temp\\report.html".into(),
+            "--data-dir".into(),
+            "C:\\temp\\data".into(),
+        ])
+        .expect("valid full export options");
+        assert!(!full_opts.all);
+        assert_eq!(full_opts.ids, vec!["b1", "b2"]);
+        assert_eq!(full_opts.baseline.as_deref(), Some("b1"));
+        assert_eq!(full_opts.format, ReportFormat::Html);
+        assert_eq!(full_opts.theme, ReportTheme::Light);
+        assert_eq!(full_opts.lang, Lang::Zh);
+        assert_eq!(full_opts.out, Some(PathBuf::from("C:\\temp\\report.html")));
+        assert_eq!(full_opts.data_dir, Some(PathBuf::from("C:\\temp\\data")));
+
+        // All format aliases
+        for (raw, expected) in [
+            ("md", ReportFormat::Markdown),
+            ("markdown", ReportFormat::Markdown),
+            ("csv", ReportFormat::Csv),
+            ("html", ReportFormat::Html),
+            ("svg", ReportFormat::Svg),
+            ("png", ReportFormat::Png),
+            ("bundle", ReportFormat::Bundle),
+        ] {
+            let parsed = parse_export_options(&["--all".into(), "--format".into(), raw.into()])
+                .expect("valid format");
+            assert_eq!(parsed.format, expected, "format={raw}");
+        }
+
+        // Language aliases
+        assert_eq!(
+            parse_export_options(&["--all".into(), "--lang".into(), "zh-CN".into()])
+                .unwrap()
+                .lang,
+            Lang::Zh
+        );
+        assert_eq!(
+            parse_export_options(&["--all".into(), "--lang".into(), "en-US".into()])
+                .unwrap()
+                .lang,
+            Lang::En
+        );
+
+        // Invalid combinations & malformed values rejected
+        assert!(parse_export_options(&[]).is_err(), "neither --all nor ids");
+        assert!(
+            parse_export_options(&["--all".into(), "b1".into()]).is_err(),
+            "both --all and explicit ids"
+        );
+        assert!(
+            parse_export_options(&["--all".into(), "--format".into(), "pdf".into()]).is_err(),
+            "unsupported format"
+        );
+        assert!(
+            parse_export_options(&["--all".into(), "--theme".into(), "sepia".into()]).is_err(),
+            "invalid theme"
+        );
+        assert!(
+            parse_export_options(&["--all".into(), "--lang".into(), "fr".into()]).is_err(),
+            "invalid lang"
+        );
+        assert!(parse_export_options(&["--all".into(), "--out".into(), "   ".into()]).is_err());
+        assert!(parse_export_options(&["--all".into(), "--baseline".into()]).is_err());
+        assert!(parse_export_options(&["--all".into(), "--unknown".into()]).is_err());
     }
 }

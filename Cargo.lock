@@ -863,6 +863,7 @@ dependencies = [
  "caliper-telemetry",
  "caliper-view-logic",
  "caliper-workloads",
+ "time",
 ]
 
 [[package]]
@@ -904,7 +905,10 @@ name = "caliper-view-logic"
 version = "0.1.0"
 dependencies = [
  "caliper-core",
+ "resvg 0.49.0",
  "serde",
+ "thiserror 2.0.21",
+ "time",
 ]
 
 [[package]]
