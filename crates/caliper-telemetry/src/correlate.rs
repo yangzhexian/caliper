@@ -276,6 +276,9 @@ pub fn merge_telemetry_summary(
         ccd_temp_delta_c,
         sample_count,
         source,
+        avg_board_temp_c: pick(existing.avg_board_temp_c, imported.avg_board_temp_c),
+        peak_board_temp_c: pick(existing.peak_board_temp_c, imported.peak_board_temp_c),
+        avg_gpu_util_pct: pick(existing.avg_gpu_util_pct, imported.avg_gpu_util_pct),
     }
 }
 
@@ -348,6 +351,8 @@ fn merge_sample_fields(
     target.gpu_clock_mhz = pick(target.gpu_clock_mhz, imported.gpu_clock_mhz);
     target.gpu_mem_used_mib = pick(target.gpu_mem_used_mib, imported.gpu_mem_used_mib);
     target.gpu_fan_pct = pick(target.gpu_fan_pct, imported.gpu_fan_pct);
+    target.board_temp_c = pick(target.board_temp_c, imported.board_temp_c);
+    target.gpu_util_pct = pick(target.gpu_util_pct, imported.gpu_util_pct);
 }
 
 fn combine_source_labels(existing: Option<&str>, imported: Option<&str>) -> Option<String> {
@@ -436,6 +441,7 @@ mod tests {
             baseline_version: None,
             preset_id: None,
             preset_name: None,
+            run_profile: None,
         }
     }
 
@@ -587,12 +593,18 @@ mod tests {
             avg_cpu_temp_c: Some(78.0),
             peak_cpu_temp_c: Some(82.0),
             avg_cpu_power_w: Some(175.0),
+            avg_board_temp_c: Some(43.0),
+            peak_board_temp_c: Some(47.5),
+            avg_gpu_util_pct: Some(96.0),
             source: Some("argus_hist".into()),
             ..Default::default()
         };
         let merged = merge_telemetry_summary(Some(existing), imported, true);
         assert_eq!(merged.peak_cpu_temp_c, Some(82.0));
         assert_eq!(merged.avg_cpu_power_w, Some(175.0));
+        assert_eq!(merged.peak_board_temp_c, Some(47.5));
+        assert_eq!(merged.avg_board_temp_c, Some(43.0));
+        assert_eq!(merged.avg_gpu_util_pct, Some(96.0));
         assert_eq!(merged.source.as_deref(), Some("windows_pdh_cpu+argus_hist"));
 
         let s_existing = vec![TelemetrySample {
@@ -607,6 +619,7 @@ mod tests {
                 workload_id: Some("cpu.wl1".into()),
                 cpu_temp_c: Some(81.0),
                 cpu_power_w: Some(180.0),
+                board_temp_c: Some(44.0),
                 ..Default::default()
             },
             TelemetrySample {
@@ -620,6 +633,7 @@ mod tests {
         assert_eq!(stream.len(), 2);
         assert_eq!(stream[0].cpu_clock_mhz, Some(5200.0));
         assert_eq!(stream[0].cpu_temp_c, Some(81.0));
+        assert_eq!(stream[0].board_temp_c, Some(44.0));
         assert_eq!(stream[1].cpu_temp_c, Some(83.0));
     }
 }

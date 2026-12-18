@@ -27,9 +27,10 @@ pub use import_hwinfo::{
 pub use pdh_cpu::{CpuSensorSnapshot, PdhCpuCollector};
 pub use sampler::{
     CpuTelemetryProvider, DEFAULT_PREFLIGHT_DURATION_MS, DEFAULT_SAMPLE_INTERVAL_MS,
-    LiveTelemetryProbe, LiveTelemetryProvider, PDH_ADL_TELEMETRY_SOURCE, PDH_GPU_TELEMETRY_SOURCE,
-    PDH_NVML_TELEMETRY_SOURCE, PDH_TELEMETRY_SOURCE, probe_live_cpu_telemetry,
-    probe_live_telemetry, sample_idle_cpu_util_pct, telemetry_source_label,
+    LiveSampleSink, LiveTelemetryProbe, LiveTelemetryProvider, PDH_ADL_TELEMETRY_SOURCE,
+    PDH_GPU_TELEMETRY_SOURCE, PDH_NVML_TELEMETRY_SOURCE, PDH_TELEMETRY_SOURCE,
+    probe_live_cpu_telemetry, probe_live_telemetry, sample_idle_cpu_util_pct,
+    telemetry_source_label,
 };
 
 use caliper_core::HardwareFingerprint;

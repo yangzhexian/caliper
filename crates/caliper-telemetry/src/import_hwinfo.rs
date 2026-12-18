@@ -54,6 +54,8 @@ struct HwInfoColumnMap {
     gpu_clock: Option<usize>,
     gpu_vram: Option<(usize, MemScale)>,
     gpu_fan_pct: Option<usize>,
+    board_temp: Option<(usize, TempUnit, u8)>,
+    gpu_util: Option<(usize, u8)>,
 }
 
 /// Returns the host's current local timezone offset from UTC in minutes (e.g. `+480` for UTC+8).
@@ -220,8 +222,62 @@ fn map_hwinfo_columns(headers: &[String]) -> HwInfoColumnMap {
         }
         classify_cpu_column(idx, &name, &mut map);
         classify_gpu_and_mem_column(idx, &name, &mut map);
+        classify_board_and_gpu_util_column(idx, &name, &mut map);
     }
     map
+}
+
+/// Motherboard / system temperature (`Motherboard`, `System`, `Chipset` / `PCH`) and GPU engine
+/// utilization (`GPU Core Load`, `GPU Utilization`, `GPU D3D Usage`) columns.
+fn classify_board_and_gpu_util_column(idx: usize, name: &str, map: &mut HwInfoColumnMap) {
+    if let Some(unit) = detect_temp_unit(name) {
+        let excluded = [
+            "cpu", "gpu", "core", "drive", "ssd", "nvme", "dimm", "memory", "limit", "distance",
+        ]
+        .iter()
+        .any(|n| name.contains(n));
+        if !excluded {
+            let prio = if name.contains("motherboard") || name.contains("mainboard") {
+                Some(3)
+            } else if name.starts_with("system") || name.contains(" system") {
+                Some(2)
+            } else if name.contains("chipset") || name.contains("pch") {
+                Some(1)
+            } else {
+                None
+            };
+            if let Some(prio) = prio
+                && map.board_temp.is_none_or(|(_, _, cur)| prio > cur)
+            {
+                map.board_temp = Some((idx, unit, prio));
+            }
+        }
+        return;
+    }
+
+    if name.contains("gpu")
+        && name.contains('%')
+        && !name.contains("memory")
+        && !name.contains("video")
+        && !name.contains("bus")
+        && !name.contains("fan")
+        && !name.contains("limit")
+    {
+        let prio = if name.contains("core load") {
+            Some(3)
+        } else if name.contains("utilization") {
+            Some(2)
+        } else if name.contains("d3d usage") || name.contains("gpu load") {
+            Some(1)
+        } else {
+            None
+        };
+        if let Some(prio) = prio
+            && map.gpu_util.is_none_or(|(_, cur)| prio > cur)
+        {
+            map.gpu_util = Some((idx, prio));
+        }
+    }
 }
 
 fn classify_cpu_column(idx: usize, name: &str, map: &mut HwInfoColumnMap) {
@@ -515,6 +571,14 @@ fn extract_sample_from_row(
         .gpu_fan_pct
         .and_then(|i| parse_cell_f64(fields, i))
         .filter(|v| (0.0..=100.0).contains(v));
+    let board_temp_c = cols
+        .board_temp
+        .and_then(|(i, u, _)| parse_cell_f64(fields, i).map(|v| to_celsius(v, u)))
+        .filter(|v| (5.0..=125.0).contains(v));
+    let gpu_util_pct = cols
+        .gpu_util
+        .and_then(|(i, _)| parse_cell_f64(fields, i))
+        .filter(|v| (0.0..=100.0).contains(v));
 
     TelemetrySample {
         timestamp_utc,
@@ -530,6 +594,8 @@ fn extract_sample_from_row(
         gpu_clock_mhz,
         gpu_mem_used_mib,
         gpu_fan_pct,
+        board_temp_c,
+        gpu_util_pct,
         ..Default::default()
     }
 }
@@ -678,6 +744,26 @@ Date,Time,Total CPU Usage [%],CPU (Tctl/Tdie) [",
         assert_eq!(samples[0].timestamp_utc, "2026-12-14T12:00:00Z");
         assert!((samples[0].cpu_temp_c.unwrap() - 80.0).abs() < 1e-6);
         assert!((samples[0].cpu_power_w.unwrap() - 145.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn maps_motherboard_temperature_and_gpu_load_columns_by_priority() {
+        let csv = "Date,Time,Chipset [°C],Motherboard [°C],CPU Package [°C],GPU Temperature [°C],GPU D3D Usage [%],GPU Core Load [%],GPU Memory Controller Load [%],Drive Temperature [°C]\n\
+                   2026-12-14,12:00:00,52.0,41.5,80.0,66.0,88.0,97.5,40.0,45.0\n";
+        let samples =
+            parse_hwinfo_csv_bytes(csv.as_bytes(), 0, Path::new("board.csv")).expect("valid");
+        assert_eq!(samples.len(), 1);
+        let s = &samples[0];
+        assert!((s.board_temp_c.unwrap() - 41.5).abs() < 1e-6);
+        assert!((s.gpu_util_pct.unwrap() - 97.5).abs() < 1e-6);
+        assert!((s.cpu_temp_c.unwrap() - 80.0).abs() < 1e-6);
+        assert!((s.gpu_temp_c.unwrap() - 66.0).abs() < 1e-6);
+
+        // No board sensor exposed -> None instead of a guess.
+        let bare = "Date,Time,CPU Package [°C]\n2026-12-14,12:00:00,70.0\n";
+        let samples = parse_hwinfo_csv_bytes(bare.as_bytes(), 0, Path::new("bare.csv")).unwrap();
+        assert!(samples[0].board_temp_c.is_none());
+        assert!(samples[0].gpu_util_pct.is_none());
     }
 
     #[test]

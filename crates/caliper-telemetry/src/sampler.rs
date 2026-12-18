@@ -76,6 +76,7 @@ pub(crate) fn merge_sensor_snapshots(
         sample.gpu_clock_mhz = g.gpu_clock_mhz;
         sample.gpu_mem_used_mib = g.gpu_mem_used_mib;
         sample.gpu_fan_pct = g.gpu_fan_pct;
+        sample.gpu_util_pct = g.gpu_util_pct.filter(|u| u.is_finite());
     }
     sample
 }
@@ -233,17 +234,33 @@ impl TelemetryProvider for CpuTelemetryProvider {
     }
 
     fn start_window(&self, workload_id: &str) -> Option<Box<dyn ActiveTelemetryWindow>> {
-        start_sampler_window(workload_id, self.sample_interval, false, None)
+        start_sampler_window(workload_id, self.sample_interval, false, None, None)
     }
 }
 
+/// Callback invoked with every live sample as soon as it is captured (e.g. to stream readings to
+/// a real-time dashboard). Runs on the sampler thread, so it must be cheap and non-blocking.
+pub type LiveSampleSink = Arc<dyn Fn(&TelemetrySample) + Send + Sync>;
+
 /// Unified live CPU + GPU telemetry provider (500 ms default cadence) implementing
 /// `caliper_core::TelemetryProvider`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LiveTelemetryProvider {
     sample_interval: Duration,
     preflight_duration: Duration,
     gpu_filter: Option<String>,
+    live_sink: Option<LiveSampleSink>,
+}
+
+impl std::fmt::Debug for LiveTelemetryProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveTelemetryProvider")
+            .field("sample_interval", &self.sample_interval)
+            .field("preflight_duration", &self.preflight_duration)
+            .field("gpu_filter", &self.gpu_filter)
+            .field("live_sink", &self.live_sink.is_some())
+            .finish()
+    }
 }
 
 impl Default for LiveTelemetryProvider {
@@ -258,7 +275,14 @@ impl LiveTelemetryProvider {
             sample_interval: Duration::from_millis(DEFAULT_SAMPLE_INTERVAL_MS),
             preflight_duration: Duration::from_millis(DEFAULT_PREFLIGHT_DURATION_MS),
             gpu_filter: None,
+            live_sink: None,
         }
+    }
+
+    /// Streams every captured sample to `sink` in addition to the per-workload capture.
+    pub fn with_live_sink(mut self, sink: LiveSampleSink) -> Self {
+        self.live_sink = Some(sink);
+        self
     }
 
     pub fn with_gpu_filter(mut self, gpu_filter: Option<String>) -> Self {
@@ -298,6 +322,7 @@ impl TelemetryProvider for LiveTelemetryProvider {
             self.sample_interval,
             true,
             self.gpu_filter.clone(),
+            self.live_sink.clone(),
         )
     }
 }
@@ -327,6 +352,7 @@ fn start_sampler_window(
     interval: Duration,
     enable_gpu: bool,
     gpu_filter: Option<String>,
+    live_sink: Option<LiveSampleSink>,
 ) -> Option<Box<dyn ActiveTelemetryWindow>> {
     let wid = workload_id.to_string();
     let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
@@ -347,6 +373,7 @@ fn start_sampler_window(
                 interval,
                 enable_gpu,
                 gpu_filter,
+                live_sink,
                 worker_signal,
                 ready_tx,
             )
@@ -370,6 +397,7 @@ fn run_sampler_loop(
     interval: Duration,
     enable_gpu: bool,
     gpu_filter: Option<String>,
+    live_sink: Option<LiveSampleSink>,
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
     ready_tx: mpsc::SyncSender<bool>,
 ) -> SamplerResult {
@@ -439,12 +467,12 @@ fn run_sampler_loop(
         if let Some(ref g) = gpu_snap {
             observed_gpu_backend = Some(g.backend);
         }
-        samples.push(merge_sensor_snapshots(
-            cpu_snap,
-            gpu_snap.as_ref(),
-            Some(&workload_id),
-            elapsed_ms,
-        ));
+        let sample =
+            merge_sensor_snapshots(cpu_snap, gpu_snap.as_ref(), Some(&workload_id), elapsed_ms);
+        if let Some(ref sink) = live_sink {
+            sink(&sample);
+        }
+        samples.push(sample);
     }
 
     let source = telemetry_source_label(cpu.is_some(), observed_gpu_backend);
@@ -571,6 +599,8 @@ mod tests {
         assert!((summary.avg_gpu_clock_mhz.unwrap() - 2800.0).abs() < 1e-9);
         assert!((summary.peak_gpu_mem_used_mib.unwrap() - 4608.0).abs() < 1e-9);
         assert!((summary.avg_gpu_fan_pct.unwrap() - 50.0).abs() < 1e-9);
+        assert!((summary.avg_gpu_util_pct.unwrap() - 99.0).abs() < 1e-9);
+        assert!(summary.avg_board_temp_c.is_none(), "no native board sensor");
 
         let result = WorkloadResult {
             workload_id: "gpu.fp32_compute.v1".into(),
@@ -625,6 +655,30 @@ mod tests {
         assert_eq!(summary.source.as_deref(), Some(PDH_TELEMETRY_SOURCE));
         assert!(summary.sample_count.unwrap_or(0) >= 1);
         assert!(summary.avg_mem_used_gib.unwrap_or(0.0) > 0.1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn live_sink_receives_every_streamed_sample() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = Arc::new(AtomicUsize::new(0));
+        let sink_count = Arc::clone(&count);
+        let provider = LiveTelemetryProvider::new()
+            .with_interval(Duration::from_millis(100))
+            .with_preflight_duration(Duration::ZERO)
+            .with_live_sink(Arc::new(move |s: &TelemetrySample| {
+                assert_eq!(s.workload_id.as_deref(), Some("test.sink.v1"));
+                sink_count.fetch_add(1, Ordering::Relaxed);
+            }));
+        assert!(format!("{provider:?}").contains("live_sink: true"));
+        let Some(window) = provider.start_window("test.sink.v1") else {
+            return;
+        };
+        thread::sleep(Duration::from_millis(450));
+        let capture = window.stop();
+        let streamed = count.load(Ordering::Relaxed);
+        assert!(streamed >= 1);
+        assert!(capture.samples.len() >= streamed);
     }
 
     #[cfg(target_os = "windows")]
