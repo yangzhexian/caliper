@@ -13,8 +13,8 @@
 | **M2** | 存储 Direct I/O 与 GPU 计算引擎 | Windows 无缓存直通 SSD 测试、基于 `wgpu`（DX12/Vulkan）的 GPU Compute 基准（FP32/FP16 GEMM、显存带宽、PCIe 传输、模拟帧时间） | ✅ 已完成 |
 | **M3** | 原生遥测与日志生态融合 | Windows PDH/PCW 逐核频率与功耗采集、NVML/DXGI GPU 传感、时钟拉伸检测、**Argus `.hist` & HWiNFO `.csv` 一键导入关联** | ✅ 已完成 |
 | **M4** | GPUI Kit 现代桌面 UI 与多批次图表 | 完整 4 页现代原生界面（Run / Compare / Batches / Settings）、交互式分组柱状图/折线图/雷达图/能效散点图、硬件差异高亮、人工体验验收与打磨 | ✅ 已完成 |
-| **M5** | 五大场景化套装与报告中心 | 公开透明参照基线与加权几何均值校准、自定义场景预设编排、Markdown/CSV/HTML/SVG/PNG 对比报告导出与桌面端集成 | ✅ 已完成 |
-| **M6** | 稳定性工程与 Windows 发布 | 自动化 UI 回归探针、Benchmark 可重复性基准门禁（CV < 2%）、NSIS/MSI 安装包、CI 自动化构建与签名 | 🔜 下一阶段 |
+| **M5** | 五大场景化套装与报告中心 | 公开透明参照基线与加权几何均值校准、自定义场景预设编排、Markdown/CSV/HTML/SVG/PNG 对比报告导出与桌面端集成、人工体验验收与打磨 | 🧪 人工验收中 |
+| **M6** | 稳定性工程与 Windows 发布 | 自动化 UI 回归探针、Benchmark 可重复性基准门禁（CV < 2%）、NSIS/MSI 安装包、CI 自动化构建与签名 | ⏳ 规划中 |
 
 ---
 
@@ -97,7 +97,9 @@
   - 在 `caliper-view-logic` 实现零 UI 依赖的多格式对比报告导出引擎：论坛/Obsidian 友好 Markdown（含硬件差异表、整数分 Delta 表、Perf/Watt 与温差表）、Windows Excel 无乱码 UTF-8 BOM CSV、离线自包含单文件 HTML、4 类纯矢量 SVG 图表及复用 `Cargo.lock` 既有 `resvg`/`tiny-skia`/`fontdb` 的中英双语 2× PNG 栅格化，并在 `caliper-cli` 新增 `export` 子命令支持单格式与一键 Bundle 导出。
 - [x] **WP-503** `feat(desktop): integrate custom preset editor and comparison report export center`
   - 将 M5 能力以极简无冗余方式融入 `caliper-desktop`：`Run` 页接入自定义套装选择与轻量编排器（支持基于内置场景克隆/新建/编辑/删除），`Compare` 页接入一键导出报告面板（格式/主题选择、复制 Markdown 至剪贴板、打开导出目录）与基线版本透明度提示，严格维持中/英单语覆盖与低资源占用并通过 M5 实机总验收。
-- **M5 验收标准**：全部 20 项活跃负载的参照基线有据可查、五大场景综合分与子项分在同级别硬件上比例协调且兼容历史 v1 批次；CLI 与桌面端均可创建/执行自定义套装，并一键导出可在 Obsidian/GitHub/Excel/浏览器/图片查看器中完美呈现的中英双语多批次报告包。
+- [x] **WP-504** `refactor(desktop): overhaul run dashboard, stress duration, thermal comparison, and UAT fixes`
+  - **M5 人工验收反馈重构与体验升级**：点击开始测试直入实时监控看板（动态展示硬件性能与测试进度）；支持自定义测试轮次与长时间压力测试模式；修复批次库展开右侧抽屉时筛选栏「自定义」按钮溢出裁切；精简全站小字冗余并禁止使用 `·` 拼接不同信息；重构测试场景流程（由用户自主管理预设，新建时从 5 种内置模板或空白自定义）；打通精简的测试→对比链路，补齐 CPU/GPU/主板硬件温度专项对比及长时压测温度/功耗/频率/占比随时间变化曲线。
+- **M5 验收标准**：全部 20 项活跃负载的参照基线有据可查、五大场景综合分与子项分在同级别硬件上比例协调且兼容历史 v1 批次；CLI 与桌面端均可创建/执行自定义套装，并一键导出可在 Obsidian/GitHub/Excel/浏览器/图片查看器中完美呈现的中英双语多批次报告包；通过 M5 人工验收清单并闭环 WP-504 反馈修复。
 
 ---
 
