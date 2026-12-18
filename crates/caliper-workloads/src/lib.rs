@@ -12,19 +12,22 @@ pub mod memory_ladder;
 pub mod simd;
 pub mod storage;
 pub mod storage_io;
+pub mod strategy;
+
+pub use strategy::{
+    PlanProgress, PlanTarget, StrategyRunOutput, resolve_run_config, run_with_strategy,
+};
 
 use caliper_core::{
     BASELINE_VERSION, BenchmarkBatch, CustomPreset, HardwareFingerprint, MetricUnit,
     SCHEMA_VERSION, ScenarioId, ScoreDirection, SeriesPoint, Subsystem, TelemetryProvider,
     TelemetrySample, VerificationStatus, WorkloadResult, WorkloadTelemetryCapture,
     compute_sample_stats, find_scenario, lookup_baseline, normalized_score,
-    weighted_geometric_mean,
 };
 use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::path::PathBuf;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -550,52 +553,24 @@ fn run_workload_plan(
     mut on_progress: impl FnMut(&str, usize, usize),
     telemetry: Option<&dyn TelemetryProvider>,
 ) -> BatchRunOutput {
-    let total = plan.len();
-    let mut results = Vec::with_capacity(total);
-    let mut weighted_scores = Vec::with_capacity(total);
-    let mut warnings = Vec::new();
-    let mut telemetry_samples = Vec::new();
-
-    if let Some(provider) = telemetry {
-        warnings.extend(provider.preflight_check());
-    }
-
-    for (idx, (workload_id, weight)) in plan.iter().enumerate() {
-        on_progress(workload_id, idx + 1, total);
-        if let Some(workload) = find_workload(workload_id) {
-            let (res, capture) =
-                execute_workload_with_telemetry(workload.as_ref(), config, telemetry);
-            warnings.extend(capture.warnings);
-            telemetry_samples.extend(capture.samples);
-            collect_result_warnings(&res, &mut warnings);
-            weighted_scores.push((res.normalized_score, *weight));
-            results.push(res);
-
-            if idx + 1 < total && config.cooldown_ms > 0 && !config.quick {
-                thread::sleep(Duration::from_millis(config.cooldown_ms));
-            }
-        } else {
-            warnings.push(format!("Requested workload '{workload_id}' was not found."));
-        }
-    }
-
-    let batch = build_batch(
-        scenario_id,
-        preset_id,
-        preset_name,
-        label.into(),
-        tags,
-        notes.into(),
-        hardware,
-        results,
-        weighted_geometric_mean(&weighted_scores),
-        warnings,
-    );
-
-    BatchRunOutput {
-        batch,
-        telemetry_samples,
-    }
+    strategy::execute_plan(
+        strategy::PlanMeta {
+            scenario_id,
+            preset_id,
+            preset_name,
+            label: label.into(),
+            tags,
+            notes: notes.into(),
+            hardware,
+        },
+        plan,
+        config,
+        caliper_core::RunStrategy::Standard,
+        None,
+        |p| on_progress(p.workload_id, p.step, p.total),
+        telemetry,
+    )
+    .output
 }
 
 fn collect_result_warnings(res: &WorkloadResult, warnings: &mut Vec<String>) {
@@ -694,12 +669,14 @@ fn build_batch(
         baseline_version: Some(BASELINE_VERSION.to_string()),
         preset_id,
         preset_name,
+        run_profile: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use caliper_core::weighted_geometric_mean;
 
     struct FailingMockWorkload;
 
