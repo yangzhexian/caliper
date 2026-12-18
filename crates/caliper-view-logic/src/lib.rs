@@ -3,6 +3,7 @@ pub mod chart_helpers;
 pub mod export;
 pub mod i18n;
 pub mod layout;
+pub mod presets;
 pub mod runtime;
 pub mod sample_data;
 pub mod telemetry_timeline;
@@ -20,9 +21,13 @@ pub use chart_helpers::{
     padded_linear_domain, summarize_radar_leaders,
 };
 pub use export::{
-    ChartArtifact, ExportError, ExportedFile, ReportBundle, ReportFormat, ReportInput,
-    ReportOptions, ReportTheme, export_bundle, export_csv, export_format, export_html,
-    export_markdown, export_svg_charts,
+    BaselineTransparencyInfo, ChartArtifact, ComparisonWarningSummary, ExportError,
+    ExportThemePreference, ExportWriteSummary, ExportedFile, ReportBundle, ReportFormat,
+    ReportInput, ReportOptions, ReportTheme, batch_display_scenario, classify_comparison_warnings,
+    current_export_timestamp_utc, default_export_target, export_bundle, export_csv, export_format,
+    export_html, export_markdown, export_svg_charts, format_batch_meta_tooltip,
+    format_export_byte_size, format_export_timestamp_utc, summarize_comparison_baseline,
+    write_report_bundle_atomic,
 };
 #[cfg(feature = "png-export")]
 pub use export::{export_png_charts, png_dimensions, render_svg_to_png};
@@ -34,6 +39,15 @@ pub use i18n::{
 pub use layout::{
     DRAWER_WIDTH, RadarLayout, SIDEBAR_WIDTH, TITLE_BAR_HEIGHT, compute_plot_height,
     compute_radar_layout, page_content_width,
+};
+pub use presets::{
+    ActiveWorkloadEntry, PRESET_MAX_COOLDOWN_MS, PRESET_MAX_ITERATIONS, PRESET_MAX_SOAK_SECS,
+    PRESET_MIN_ITERATIONS, PresetFormInput, PresetValidationError, THERMAL_SOAK_WORKLOAD_ID,
+    active_workload_catalog, compute_normalized_weight_shares, equalize_preset_weights,
+    format_preset_subtitle, infer_workload_subsystem, normalized_weight_percent_for,
+    preset_contains_thermal_soak, preset_editor_subsystems, step_editable_weight,
+    template_from_builtin_scenario, unique_clone_preset_name, validate_and_build_preset,
+    weights_to_editable_points,
 };
 pub use runtime::{
     RunProgressView, compute_run_progress, format_compact_telemetry, format_compact_telemetry_bar,

@@ -10,9 +10,16 @@ pub mod markdown;
 #[cfg(feature = "png-export")]
 pub mod png;
 pub mod svg;
+pub mod writer;
 
 #[cfg(feature = "png-export")]
 pub use png::{png_dimensions, render_svg_to_png};
+pub use writer::{
+    BaselineTransparencyInfo, ComparisonWarningSummary, ExportThemePreference, ExportWriteSummary,
+    batch_display_scenario, classify_comparison_warnings, current_export_timestamp_utc,
+    default_export_target, format_batch_meta_tooltip, format_export_byte_size,
+    format_export_timestamp_utc, summarize_comparison_baseline, write_report_bundle_atomic,
+};
 
 use crate::batches::{HardwareDiffSummary, build_hardware_diff_rows};
 use crate::i18n::{Lang, scenario_title, tr, trf, workload_name};
