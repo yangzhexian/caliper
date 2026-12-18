@@ -9,9 +9,10 @@ use caliper_core::{
     import_legacy_batches, legacy_data_dir, load_app_config, resolve_data_dir, save_app_config,
 };
 use caliper_telemetry::{
-    ARGUS_HIST_SOURCE, CorrelateOptions, batch_time_window_utc, collect_hardware_fingerprint,
-    correlate_batch_telemetry, default_argus_history_dir, find_argus_hist_files_for_window,
-    merge_telemetry_streams, parse_argus_hist_file,
+    ARGUS_HIST_SOURCE, CorrelateOptions, ElevationError, batch_time_window_utc,
+    build_relaunch_args, collect_hardware_fingerprint, correlate_batch_telemetry,
+    default_argus_history_dir, find_argus_hist_files_for_window, is_process_elevated,
+    merge_telemetry_streams, parse_argus_hist_file, relaunch_as_administrator,
 };
 use caliper_view_logic::{
     ExportThemePreference, ExportWriteSummary, LiveTelemetryBuffer, PresetFormInput,
@@ -53,6 +54,7 @@ const FOOTER_NAV_ITEM: (&str, IconName, ActiveTab) =
 #[derive(Debug, Clone, Default)]
 pub struct LaunchOptions {
     pub smoke_compare: bool,
+    pub no_auto_elevate: bool,
     pub data_dir: Option<PathBuf>,
 }
 
@@ -212,6 +214,9 @@ pub struct CaliperApp {
     pub lang: Lang,
     pub data_dir: PathBuf,
     pub data_dir_source: DataDirSource,
+    launch_data_dir: Option<PathBuf>,
+    pub is_elevated: bool,
+    pub elevation_notice: Option<Notice>,
     pub legacy_dir: Option<PathBuf>,
     pub legacy_batch_count: usize,
     pub config: AppConfig,
@@ -335,7 +340,9 @@ fn input(
 
 impl CaliperApp {
     pub fn new(launch: LaunchOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let resolution = resolve_data_dir(launch.data_dir.clone());
+        let launch_data_dir = launch.data_dir.clone();
+        let is_elevated = is_process_elevated();
+        let resolution = resolve_data_dir(launch.data_dir);
         let data_dir = resolution.path;
         let config = load_app_config(&data_dir).unwrap_or_default();
         let lang = Lang::resolve(config.language, system_locale().as_deref());
@@ -442,6 +449,9 @@ impl CaliperApp {
             lang,
             data_dir,
             data_dir_source: resolution.source,
+            launch_data_dir,
+            is_elevated,
+            elevation_notice: None,
             legacy_dir,
             legacy_batch_count,
             run_mode,
@@ -1814,6 +1824,67 @@ impl CaliperApp {
         cx.notify();
     }
 
+    pub fn set_run_as_admin(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.run_as_admin = enabled;
+        if self.persist_config() {
+            let notice = if enabled {
+                if self.is_elevated {
+                    Notice::success("Will launch as administrator on startup.", vec![])
+                } else {
+                    Notice::info(
+                        "Administrator launch enabled. Restart as administrator to apply now.",
+                        vec![],
+                    )
+                }
+            } else {
+                Notice::info("Startup administrator elevation disabled.", vec![])
+            };
+            self.settings_notice = Some(notice);
+        }
+        cx.notify();
+    }
+
+    pub fn restart_as_administrator(&mut self, cx: &mut Context<Self>) {
+        if self.is_elevated {
+            let notice = Notice::info("Already running as administrator.", vec![]);
+            self.settings_notice = Some(notice.clone());
+            self.elevation_notice = Some(notice);
+            cx.notify();
+            return;
+        }
+        if self.is_running {
+            let notice = Notice::warning(
+                "Stop the active benchmark before restarting as administrator.",
+                vec![],
+            );
+            self.settings_notice = Some(notice.clone());
+            self.elevation_notice = Some(notice);
+            cx.notify();
+            return;
+        }
+        let relaunch = build_relaunch_args(self.launch_data_dir.as_deref());
+        match relaunch_as_administrator(&relaunch) {
+            Ok(()) => {
+                cx.quit();
+            }
+            Err(ElevationError::Cancelled) => {
+                let notice = Notice::warning("Administrator elevation was cancelled.", vec![]);
+                self.settings_notice = Some(notice.clone());
+                self.elevation_notice = Some(notice);
+                cx.notify();
+            }
+            Err(err) => {
+                let notice = Notice::error(
+                    "Could not restart as administrator: {0}",
+                    vec![err.to_string()],
+                );
+                self.settings_notice = Some(notice.clone());
+                self.elevation_notice = Some(notice);
+                cx.notify();
+            }
+        }
+    }
+
     pub fn save_settings_from_inputs(&mut self, cx: &mut Context<Self>) {
         let cooldown_raw = self.cooldown_input.read(cx).value().to_string();
         let storage_raw = self.storage_dir_input.read(cx).value().to_string();
@@ -2917,7 +2988,33 @@ mod tests {
                 .join("grouped_bar.png")
                 .exists()
         );
-        assert!(summary.file_count >= 5);
+        assert!(
+            summary
+                .output_path
+                .join("charts")
+                .join("thermal_comparison.svg")
+                .exists()
+        );
+        assert!(
+            summary
+                .output_path
+                .join("charts")
+                .join("thermal_comparison.png")
+                .exists()
+        );
+        assert!(
+            summary
+                .output_path
+                .join("charts")
+                .join("line_telemetry_board_temp_c.svg")
+                .exists()
+        );
+        let md_text = std::fs::read_to_string(summary.output_path.join("report.md")).unwrap();
+        assert!(md_text.contains("## 硬件温度监控对比"));
+        assert!(md_text.contains("./charts/thermal_comparison.png"));
+        let html_text = std::fs::read_to_string(summary.output_path.join("report.html")).unwrap();
+        assert!(html_text.contains("硬件温度监控对比"));
+        assert!(summary.file_count >= 7);
 
         fn check_no_tmp(root: &std::path::Path) {
             for entry in std::fs::read_dir(root).unwrap().flatten() {

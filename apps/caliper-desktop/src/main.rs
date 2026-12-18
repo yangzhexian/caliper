@@ -16,7 +16,8 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use std::path::PathBuf;
 
-/// Parses desktop command line flags: `--smoke-compare`, `--data-dir <path>` / `--data-dir=<path>`.
+/// Parses desktop command line flags: `--smoke-compare`, `--no-auto-elevate`,
+/// `--data-dir <path>` / `--data-dir=<path>`.
 fn parse_launch_options(args: &[String]) -> LaunchOptions {
     let mut opts = LaunchOptions::default();
     let mut i = 0;
@@ -24,6 +25,8 @@ fn parse_launch_options(args: &[String]) -> LaunchOptions {
         let arg = args[i].as_str();
         if arg == "--smoke-compare" {
             opts.smoke_compare = true;
+        } else if arg == caliper_telemetry::NO_AUTO_ELEVATE_FLAG {
+            opts.no_auto_elevate = true;
         } else if arg == "--data-dir" {
             if let Some(val) = args.get(i + 1).filter(|v| !v.trim().is_empty()) {
                 opts.data_dir = Some(PathBuf::from(val.trim()));
@@ -39,9 +42,26 @@ fn parse_launch_options(args: &[String]) -> LaunchOptions {
     opts
 }
 
+/// Checks whether persisted user preference requests opt-in UAC elevation on startup.
+fn should_auto_elevate(launch: &LaunchOptions) -> bool {
+    if launch.smoke_compare || launch.no_auto_elevate || caliper_telemetry::is_process_elevated() {
+        return false;
+    }
+    let resolution = caliper_core::resolve_data_dir(launch.data_dir.clone());
+    caliper_core::load_app_config(&resolution.path)
+        .map(|cfg| cfg.run_as_admin)
+        .unwrap_or(false)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let launch = parse_launch_options(&args);
+    if should_auto_elevate(&launch) {
+        let relaunch = caliper_telemetry::build_relaunch_args(launch.data_dir.as_deref());
+        if caliper_telemetry::relaunch_as_administrator(&relaunch).is_ok() {
+            return;
+        }
+    }
     let smoke_compare = launch.smoke_compare;
 
     gpui_kit::application()
@@ -72,7 +92,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_launch_options;
+    use super::{parse_launch_options, should_auto_elevate};
     use std::path::PathBuf;
 
     fn args(raw: &[&str]) -> Vec<String> {
@@ -80,18 +100,34 @@ mod tests {
     }
 
     #[test]
-    fn parses_data_dir_and_smoke_flags() {
-        let opts = parse_launch_options(&args(&["--smoke-compare", "--data-dir", "D:\\bench"]));
+    fn parses_data_dir_smoke_and_no_auto_elevate_flags() {
+        let opts = parse_launch_options(&args(&[
+            "--smoke-compare",
+            "--no-auto-elevate",
+            "--data-dir",
+            "D:\\bench",
+        ]));
         assert!(opts.smoke_compare);
+        assert!(opts.no_auto_elevate);
         assert_eq!(opts.data_dir, Some(PathBuf::from("D:\\bench")));
 
         let eq = parse_launch_options(&args(&["--data-dir=E:\\x"]));
         assert_eq!(eq.data_dir, Some(PathBuf::from("E:\\x")));
         assert!(!eq.smoke_compare);
+        assert!(!eq.no_auto_elevate);
 
         let missing = parse_launch_options(&args(&["--data-dir"]));
         assert_eq!(missing.data_dir, None);
         let blank = parse_launch_options(&args(&["--data-dir", "  "]));
         assert_eq!(blank.data_dir, None);
+    }
+
+    #[test]
+    fn auto_elevate_respects_smoke_loop_guard_and_default_false() {
+        let smoke = parse_launch_options(&args(&["--smoke-compare"]));
+        assert!(!should_auto_elevate(&smoke));
+
+        let guarded = parse_launch_options(&args(&["--no-auto-elevate"]));
+        assert!(!should_auto_elevate(&guarded));
     }
 }

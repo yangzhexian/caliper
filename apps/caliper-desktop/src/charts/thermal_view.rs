@@ -1,4 +1,4 @@
-use crate::app::CaliperApp;
+use crate::app::{CaliperApp, NoticeTone};
 use crate::charts::multi_line::MultiSeriesLinePlot;
 use crate::charts::tone_color;
 use crate::ui::{
@@ -10,6 +10,7 @@ use caliper_view_logic::{
     build_thermal_comparison, compute_plot_height, direction_hint, metric_available,
     missing_sensor_hint, unit_label, workload_name,
 };
+use gpui_kit::component::button::*;
 use gpui_kit::component::*;
 use gpui_kit::*;
 
@@ -35,7 +36,7 @@ pub fn render_thermal_section(
         .min_w_0()
         .gap(px(14.0))
         .child(render_thermal_comparison_card(
-            app.lang,
+            app,
             &streams,
             baseline_id,
             cx,
@@ -44,14 +45,30 @@ pub fn render_thermal_section(
 }
 
 fn render_thermal_comparison_card(
-    lang: Lang,
+    app: &CaliperApp,
     streams: &[(&BenchmarkBatch, &[TelemetrySample])],
     baseline_id: &str,
-    cx: &App,
+    cx: &mut Context<CaliperApp>,
 ) -> impl IntoElement {
-    let theme = cx.theme();
+    let lang = app.lang;
+    let is_elevated = app.is_elevated;
+    let is_running = app.is_running;
+    let elevation_notice = app.elevation_notice.clone();
     let model = build_thermal_comparison(streams, baseline_id);
+    let any_missing = model.rows.iter().any(|r| !r.available);
 
+    let elevate_btn = (!is_elevated && any_missing).then(|| {
+        Button::new("thermal-restart-admin-btn")
+            .outline()
+            .small()
+            .disabled(is_running)
+            .label(t(lang, "Restart as administrator"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.restart_as_administrator(cx);
+            }))
+    });
+
+    let theme = cx.theme();
     let header = div()
         .h_flex()
         .flex_wrap()
@@ -77,6 +94,37 @@ fn render_thermal_comparison_card(
         }
         body = body.child(render_component_row(lang, row, idx, cx));
     }
+
+    if let Some(btn) = elevate_btn {
+        body = body.child(divider(cx)).child(
+            div()
+                .h_flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .pt_0p5()
+                .child(caption(
+                    t(
+                        lang,
+                        "Elevate to read ACPI and shared-memory CPU/motherboard temperature sensors.",
+                    ),
+                    cx,
+                ))
+                .child(btn),
+        );
+    }
+
+    if let Some(ref notice) = elevation_notice {
+        let color = match notice.tone {
+            NoticeTone::Error => cx.theme().danger,
+            NoticeTone::Warning => cx.theme().warning,
+            NoticeTone::Success => cx.theme().success,
+            NoticeTone::Info => cx.theme().muted_foreground,
+        };
+        body = body.child(div().text_xs().text_color(color).child(notice.render(lang)));
+    }
+
     body
 }
 

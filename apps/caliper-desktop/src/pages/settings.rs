@@ -26,6 +26,7 @@ pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElemen
         .child(page_header(t(lang, "Settings"), None, cx))
         .child(render_appearance(app, cx))
         .child(render_policy(app, cx))
+        .child(render_permissions(app, cx))
         .child(render_sources(app, cx))
         .child(render_data_dir(app, cx));
     if let Some(ref notice) = app.settings_notice {
@@ -167,6 +168,92 @@ fn render_policy(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoEle
                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                     this.set_default_telemetry(*checked, cx);
                 })),
+            cx,
+        ))
+}
+
+fn render_permissions(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
+    let lang = app.lang;
+    let is_elevated = app.is_elevated;
+    let is_running = app.is_running;
+    let run_as_admin = app.config.run_as_admin;
+
+    let elevate_btn = (!is_elevated).then(|| {
+        Button::new("settings-restart-admin-btn")
+            .outline()
+            .small()
+            .disabled(is_running)
+            .label(t(lang, "Restart as administrator"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.restart_as_administrator(cx);
+            }))
+    });
+
+    let admin_switch = Switch::new("settings-admin-switch")
+        .small()
+        .checked(run_as_admin)
+        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+            this.set_run_as_admin(*checked, cx);
+        }));
+
+    let theme = cx.theme();
+    let (badge_label, badge_fg, badge_bg, helper_text) = if is_elevated {
+        (
+            t(lang, "Administrator"),
+            theme.success,
+            theme.success.opacity(0.14),
+            t(
+                lang,
+                "Administrator access active. Hardware thermal sensors (ACPI, HWiNFO Shared Memory, LibreHardwareMonitor) are enabled.",
+            ),
+        )
+    } else {
+        (
+            t(lang, "Standard user"),
+            theme.muted_foreground,
+            theme.muted.opacity(0.5),
+            t(
+                lang,
+                "Running as standard user. Elevate to unlock ACPI and shared-memory CPU/motherboard temperature sensors.",
+            ),
+        )
+    };
+
+    let status_badge = div()
+        .px_2()
+        .py_0p5()
+        .rounded(px(6.0))
+        .bg(badge_bg)
+        .text_xs()
+        .font_medium()
+        .text_color(badge_fg)
+        .child(badge_label);
+
+    let mut priv_controls = div().h_flex().items_center().gap_2().child(status_badge);
+    if let Some(btn) = elevate_btn {
+        priv_controls = priv_controls.child(btn);
+    }
+
+    card(cx)
+        .gap_2()
+        .child(caption(t(lang, "Permissions"), cx))
+        .child(setting_row(
+            t(lang, "Privilege level"),
+            Some(helper_text.to_string()),
+            priv_controls,
+            cx,
+        ))
+        .child(divider(cx))
+        .child(setting_row(
+            t(lang, "Run as administrator on startup"),
+            Some(
+                t(
+                    lang,
+                    "Prompts for Windows UAC automatically when Caliper starts.",
+                )
+                .to_string(),
+            ),
+            admin_switch,
             cx,
         ))
 }
