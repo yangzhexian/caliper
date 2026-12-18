@@ -858,16 +858,16 @@ static ZH_ENTRIES: &[(&str, &str)] = &[
     ("GPU Utilization Timeline", "GPU 占用率时序"),
     ("Motherboard Temperature Timeline", "主板温度时序"),
     (
-        "No CPU temperature sensor was readable. Link Argus or HWiNFO logs to fill it in.",
-        "未读取到 CPU 温度传感器，可关联 Argus 或 HWiNFO 日志补全。",
+        "No CPU temperature sensor was readable. Run as administrator, enable HWiNFO Shared Memory, or link Argus/HWiNFO logs.",
+        "未读取到 CPU 温度传感器，可以管理员身份运行、开启 HWiNFO 共享内存或关联 Argus/HWiNFO 日志。",
     ),
     (
-        "No GPU temperature was reported by this adapter. Link Argus or HWiNFO logs to fill it in.",
-        "该显卡未上报温度，可关联 Argus 或 HWiNFO 日志补全。",
+        "No GPU temperature was reported by this adapter. Enable HWiNFO Shared Memory or link Argus/HWiNFO logs.",
+        "该显卡未上报温度，可开启 HWiNFO 共享内存或关联 Argus/HWiNFO 日志补全。",
     ),
     (
-        "Motherboard temperature needs Argus or HWiNFO logs (Windows exposes no board sensor without admin rights).",
-        "主板温度需关联 Argus 或 HWiNFO 日志（Windows 在无管理员权限时不开放主板传感器）。",
+        "No motherboard temperature sensor was readable. Run as administrator with HWiNFO Shared Memory / LibreHardwareMonitor, or link Argus/HWiNFO logs.",
+        "未读取到主板温度传感器，可以管理员身份运行并配合 HWiNFO 共享内存 / LibreHardwareMonitor，或关联 Argus/HWiNFO 日志。",
     ),
     ("Based on {0}", "基于{0}模板"),
     ("My presets", "我的预设"),
@@ -950,6 +950,66 @@ static ZH_ENTRIES: &[(&str, &str)] = &[
     (
         "No data for this sensor in the selected batches.",
         "所选批次暂无该传感器数据。",
+    ),
+    // ── Report thermal monitoring & Opt-in Administrator Elevation ──────────
+    ("Hardware Temperature Monitoring", "硬件温度监控对比"),
+    ("Hardware Temperature Comparison", "硬件温度对比"),
+    ("Component", "硬件部件"),
+    ("Avg Temp (°C)", "平均温度（°C）"),
+    ("Peak Delta", "峰值温差"),
+    ("Avg Delta", "均温差"),
+    ("Data Source", "数据来源"),
+    ("Telemetry Stream", "遥测时序流"),
+    ("Workload Summary", "测试汇总"),
+    ("Permissions", "权限"),
+    ("Privilege level", "当前权限"),
+    ("Administrator", "管理员"),
+    ("Standard user", "标准用户"),
+    ("Restart as administrator", "以管理员身份重启"),
+    ("Run as administrator on startup", "启动时以管理员身份运行"),
+    (
+        "Prompts for Windows UAC automatically when Caliper starts.",
+        "Caliper 启动时自动请求 Windows 管理员权限（UAC）。",
+    ),
+    (
+        "Administrator access active. Hardware thermal sensors (ACPI, HWiNFO Shared Memory, LibreHardwareMonitor) are enabled.",
+        "当前已具备管理员权限，已启用 ACPI、HWiNFO 共享内存与 LibreHardwareMonitor 硬件温度采集。",
+    ),
+    (
+        "Running as standard user. Elevate to unlock ACPI and shared-memory CPU/motherboard temperature sensors.",
+        "当前以标准用户运行，提权后可解锁 ACPI 与共享内存中的 CPU/主板温度传感器。",
+    ),
+    (
+        "Elevate to read ACPI and shared-memory CPU/motherboard temperature sensors.",
+        "以管理员身份运行可读取 ACPI 及共享内存中的 CPU/主板温度传感器。",
+    ),
+    (
+        "Administrator launch enabled. Restart as administrator to apply now.",
+        "已开启启动时以管理员身份运行，可点击“以管理员身份重启”立即生效。",
+    ),
+    (
+        "Will launch as administrator on startup.",
+        "下次启动时将自动以管理员身份运行。",
+    ),
+    (
+        "Startup administrator elevation disabled.",
+        "已关闭启动时自动以管理员身份运行。",
+    ),
+    (
+        "Already running as administrator.",
+        "当前已以管理员身份运行。",
+    ),
+    (
+        "Stop the active benchmark before restarting as administrator.",
+        "请先停止当前进行中的测试，再以管理员身份重启。",
+    ),
+    (
+        "Administrator elevation was cancelled.",
+        "已取消管理员权限提升。",
+    ),
+    (
+        "Could not restart as administrator: {0}",
+        "无法以管理员身份重启：{0}",
     ),
 ];
 

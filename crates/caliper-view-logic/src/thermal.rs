@@ -96,13 +96,13 @@ impl ThermalComparisonModel {
 pub fn missing_sensor_hint(component: SensorComponent) -> &'static str {
     match component {
         SensorComponent::Cpu => {
-            "No CPU temperature sensor was readable. Link Argus or HWiNFO logs to fill it in."
+            "No CPU temperature sensor was readable. Run as administrator, enable HWiNFO Shared Memory, or link Argus/HWiNFO logs."
         }
         SensorComponent::Gpu => {
-            "No GPU temperature was reported by this adapter. Link Argus or HWiNFO logs to fill it in."
+            "No GPU temperature was reported by this adapter. Enable HWiNFO Shared Memory or link Argus/HWiNFO logs."
         }
         SensorComponent::Board => {
-            "Motherboard temperature needs Argus or HWiNFO logs (Windows exposes no board sensor without admin rights)."
+            "No motherboard temperature sensor was readable. Run as administrator with HWiNFO Shared Memory / LibreHardwareMonitor, or link Argus/HWiNFO logs."
         }
     }
 }

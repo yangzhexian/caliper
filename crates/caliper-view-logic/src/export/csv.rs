@@ -1,14 +1,15 @@
 use super::{
-    ReportInput, ReportOptions, batch_baseline_label, batch_display_scenario_localized, find_batch,
-    format_verification, lookup_verification,
+    ReportInput, ReportOptions, batch_baseline_label, batch_display_scenario_localized,
+    build_report_thermal_model, find_batch, format_verification, lookup_verification,
 };
 use crate::build_stable_grouped_bar_chart;
 use crate::i18n::{Lang, format_points_number, subsystem_name, tr, unit_label, workload_name};
-use caliper_core::Significance;
+use crate::telemetry_timeline::SensorComponent;
+use caliper_core::{Significance, Subsystem};
 
 const UTF8_BOM: &[u8; 3] = b"\xEF\xBB\xBF";
 
-const CSV_HEADERS_EN: [&str; 21] = [
+const CSV_HEADERS_EN: [&str; 28] = [
     "batch_id",
     "batch_label",
     "is_baseline",
@@ -30,9 +31,16 @@ const CSV_HEADERS_EN: [&str; 21] = [
     "peak_temp_delta_c",
     "ccd_temp_delta_c",
     "clock_stretching_suspect",
+    "avg_temp_c",
+    "cpu_peak_temp_c",
+    "cpu_avg_temp_c",
+    "gpu_peak_temp_c",
+    "gpu_avg_temp_c",
+    "board_peak_temp_c",
+    "board_avg_temp_c",
 ];
 
-const CSV_HEADERS_ZH: [&str; 21] = [
+const CSV_HEADERS_ZH: [&str; 28] = [
     "批次 ID",
     "批次名称",
     "是否基准",
@@ -54,11 +62,19 @@ const CSV_HEADERS_ZH: [&str; 21] = [
     "峰值温差（°C）",
     "双 CCD 温差（°C）",
     "疑似时钟拉伸",
+    "平均温度（°C）",
+    "CPU 峰值温度（°C）",
+    "CPU 平均温度（°C）",
+    "GPU 峰值温度（°C）",
+    "GPU 平均温度（°C）",
+    "主板峰值温度（°C）",
+    "主板平均温度（°C）",
 ];
 
 pub(crate) fn render_csv(input: &ReportInput<'_>, options: &ReportOptions) -> Vec<u8> {
     let lang = options.lang;
     let grouped = build_stable_grouped_bar_chart(input.report, input.batches);
+    let thermal = build_report_thermal_model(input);
 
     let mut text = String::with_capacity(2048);
     let headers = match lang {
@@ -66,6 +82,12 @@ pub(crate) fn render_csv(input: &ReportInput<'_>, options: &ReportOptions) -> Ve
         Lang::Zh => &CSV_HEADERS_ZH,
     };
     write_csv_row(&mut text, headers);
+
+    let batch_thermal_cell = |comp: SensorComponent, batch_id: &str| {
+        thermal
+            .row(comp)
+            .and_then(|r| r.cells.iter().find(|c| c.batch_id == batch_id))
+    };
 
     for row in &grouped.rows {
         let wl_name = workload_name(lang, &row.workload_id, &row.title);
@@ -76,6 +98,13 @@ pub(crate) fn render_csv(input: &ReportInput<'_>, options: &ReportOptions) -> Ve
             let is_base = bar.batch_id == input.report.baseline_batch_id
                 || bar.significance == Significance::Baseline;
             let batch_opt = find_batch(input.batches, &bar.batch_id);
+            let wl_tel = batch_opt
+                .and_then(|b| b.results.iter().find(|r| r.workload_id == row.workload_id))
+                .and_then(|r| r.telemetry.as_ref());
+            let cpu_cell = batch_thermal_cell(SensorComponent::Cpu, &bar.batch_id);
+            let gpu_cell = batch_thermal_cell(SensorComponent::Gpu, &bar.batch_id);
+            let board_cell = batch_thermal_cell(SensorComponent::Board, &bar.batch_id);
+
             let scenario = batch_opt
                 .map(|b| batch_display_scenario_localized(b, lang))
                 .unwrap_or_default();
@@ -119,7 +148,48 @@ pub(crate) fn render_csv(input: &ReportInput<'_>, options: &ReportOptions) -> Ve
                 .unwrap_or_default();
             let stretch = format_bool(bar.clock_stretching_suspect, lang);
 
-            let fields: [&str; 21] = [
+            let avg_temp_val = match row.subsystem {
+                Subsystem::Gpu => wl_tel
+                    .and_then(|t| t.avg_gpu_temp_c.or(t.avg_cpu_temp_c))
+                    .or_else(|| gpu_cell.and_then(|c| c.avg_c)),
+                _ => wl_tel
+                    .and_then(|t| t.avg_cpu_temp_c.or(t.avg_gpu_temp_c))
+                    .or_else(|| cpu_cell.and_then(|c| c.avg_c)),
+            };
+            let fmt_temp = |v: Option<f64>| v.map(|t| format!("{t:.1}")).unwrap_or_default();
+            let avg_temp = fmt_temp(avg_temp_val);
+            let cpu_peak = fmt_temp(
+                wl_tel
+                    .and_then(|t| t.peak_cpu_temp_c)
+                    .or_else(|| cpu_cell.and_then(|c| c.peak_c)),
+            );
+            let cpu_avg = fmt_temp(
+                wl_tel
+                    .and_then(|t| t.avg_cpu_temp_c)
+                    .or_else(|| cpu_cell.and_then(|c| c.avg_c)),
+            );
+            let gpu_peak = fmt_temp(
+                wl_tel
+                    .and_then(|t| t.peak_gpu_temp_c)
+                    .or_else(|| gpu_cell.and_then(|c| c.peak_c)),
+            );
+            let gpu_avg = fmt_temp(
+                wl_tel
+                    .and_then(|t| t.avg_gpu_temp_c)
+                    .or_else(|| gpu_cell.and_then(|c| c.avg_c)),
+            );
+            let board_peak = fmt_temp(
+                wl_tel
+                    .and_then(|t| t.peak_board_temp_c)
+                    .or_else(|| board_cell.and_then(|c| c.peak_c)),
+            );
+            let board_avg = fmt_temp(
+                wl_tel
+                    .and_then(|t| t.avg_board_temp_c)
+                    .or_else(|| board_cell.and_then(|c| c.avg_c)),
+            );
+
+            let fields: [&str; 28] = [
                 &bar.batch_id,
                 &bar.batch_label,
                 is_base_str,
@@ -141,6 +211,13 @@ pub(crate) fn render_csv(input: &ReportInput<'_>, options: &ReportOptions) -> Ve
                 &peak_temp_delta,
                 &ccd_delta,
                 stretch,
+                &avg_temp,
+                &cpu_peak,
+                &cpu_avg,
+                &gpu_peak,
+                &gpu_avg,
+                &board_peak,
+                &board_avg,
             ];
             write_csv_row(&mut text, &fields);
         }

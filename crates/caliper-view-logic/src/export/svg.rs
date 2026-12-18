@@ -1,4 +1,7 @@
-use super::{ChartArtifact, ReportInput, ReportOptions, ReportTheme, resolve_baseline_summary};
+use super::{
+    ChartArtifact, ReportInput, ReportOptions, ReportTheme, build_report_thermal_model,
+    resolve_baseline_summary,
+};
 use crate::chart_helpers::{
     ScatterXAxis, build_capability_radar, direction_hint, format_axis_tick, list_curve_workloads,
     list_scatter_workloads, padded_linear_domain, summarize_radar_leaders,
@@ -10,6 +13,7 @@ use crate::i18n::{
 use crate::telemetry_timeline::{
     TelemetryTimelineMetric, build_telemetry_timeline_chart, list_available_telemetry_metrics,
 };
+use crate::thermal::{THERMAL_NOISE_C, missing_sensor_hint};
 use crate::{
     BATCH_PALETTE_HEX, BarSeriesItem, EfficiencyScatterModel, MultiBatchLineChartModel,
     build_efficiency_scatter, build_series_line_chart, build_stable_grouped_bar_chart,
@@ -88,6 +92,9 @@ pub(crate) fn generate_all_charts(
     }
     if let Some(radar_chart) = render_capability_radar_svg(input, options) {
         charts.push(radar_chart);
+    }
+    if let Some(thermal_chart) = render_thermal_comparison_svg(input, options) {
+        charts.push(thermal_chart);
     }
 
     charts.extend(render_curve_line_svgs(input, options));
@@ -500,6 +507,204 @@ fn render_capability_radar_svg(
     })
 }
 
+fn render_thermal_comparison_svg(
+    input: &ReportInput<'_>,
+    options: &ReportOptions,
+) -> Option<ChartArtifact> {
+    let thermal = build_report_thermal_model(input);
+    if thermal.is_empty() {
+        return None;
+    }
+
+    let lang = options.lang;
+    let pal = SvgPalette::for_theme(options.theme);
+    let legend_items = collect_batch_legend(input);
+    let legend_rows = layout_legend_rows(&legend_items, 900.0);
+    let legend_height = (legend_rows.len() as u32) * 24 + 8;
+
+    let header_bottom = 78 + legend_height;
+    let mut content_height: u32 = 0;
+    for row in &thermal.rows {
+        if row.available {
+            let bars_h = (row.cells.len().max(1) as u32) * 26;
+            content_height += 32 + bars_h + 16;
+        } else {
+            content_height += 62;
+        }
+    }
+    let height = (header_bottom + content_height + 44).max(260);
+    let title = tr(lang, "Hardware Temperature Comparison").to_string();
+    let subtitle = format!(
+        "{} | {}",
+        trf(
+            lang,
+            "Baseline anchor: {0}",
+            &[&input.report.baseline_label]
+        ),
+        tr(lang, "Peak and average per batch. Lower is better.")
+    );
+
+    let mut svg = begin_svg(CHART_WIDTH, height, &pal);
+    write_chart_header(&mut svg, &title, &subtitle, &pal);
+    write_legend_rows(&mut svg, &legend_rows, 30.0, 78.0, &pal, lang);
+
+    let mut y = header_bottom as f64 + 6.0;
+    for row in &thermal.rows {
+        let comp_name = tr(lang, row.component.label());
+        if !row.available {
+            let group_h = 50.0;
+            let _ = writeln!(
+                svg,
+                r#"  <rect x="24" y="{y:.1}" width="912" height="{group_h:.1}" rx="8" fill="{}" stroke="{}" stroke-width="1"/>"#,
+                pal.card_bg, pal.border
+            );
+            let _ = writeln!(
+                svg,
+                r#"  <text x="38" y="{:.1}" fill="{}" font-family="{FONT_STACK}" font-size="13" font-weight="700">{}</text>"#,
+                y + 20.0,
+                pal.text_primary,
+                escape_xml(comp_name)
+            );
+            let _ = writeln!(
+                svg,
+                r#"  <text x="922" y="{:.1}" text-anchor="end" fill="{}" font-family="{FONT_STACK}" font-size="11">{}</text>"#,
+                y + 20.0,
+                pal.text_muted,
+                escape_xml(tr(lang, "No sensor"))
+            );
+            let hint = truncate_display_width(tr(lang, missing_sensor_hint(row.component)), 118);
+            let _ = writeln!(
+                svg,
+                r#"  <text x="38" y="{:.1}" fill="{}" font-family="{FONT_STACK}" font-size="11">{}</text>"#,
+                y + 39.0,
+                pal.text_muted,
+                escape_xml(&hint)
+            );
+            y += group_h + 12.0;
+            continue;
+        }
+
+        let group_h = 30.0 + (row.cells.len().max(1) as f64) * 26.0 + 6.0;
+        let _ = writeln!(
+            svg,
+            r#"  <rect x="24" y="{y:.1}" width="912" height="{group_h:.1}" rx="8" fill="{}" stroke="{}" stroke-width="1"/>"#,
+            pal.card_bg, pal.border
+        );
+        let header_y = y + 20.0;
+        let _ = writeln!(
+            svg,
+            r#"  <text x="38" y="{header_y:.1}" fill="{}" font-family="{FONT_STACK}" font-size="13" font-weight="700">{}</text>"#,
+            pal.text_primary,
+            escape_xml(comp_name)
+        );
+        let scale_note = format!("{:.0}-{:.0} °C", row.scale_min_c, row.scale_max_c);
+        let _ = writeln!(
+            svg,
+            r#"  <text x="922" y="{header_y:.1}" text-anchor="end" fill="{}" font-family="{FONT_STACK}" font-size="11">{}</text>"#,
+            pal.text_muted,
+            escape_xml(&scale_note)
+        );
+
+        let mut bar_y = y + 34.0;
+        for cell in &row.cells {
+            let label = truncate_display_width(&cell.batch_label, 28);
+            let text_y = bar_y + 12.0;
+            let _ = writeln!(
+                svg,
+                r#"  <text x="38" y="{text_y:.1}" fill="{}" font-family="{FONT_STACK}" font-size="11.5">{}</text>"#,
+                pal.text_secondary,
+                escape_xml(&label)
+            );
+
+            let track_x = 248.0;
+            let track_w = 376.0;
+            let bar_h = 15.0;
+            let color = hex_color(cell.color_hex);
+
+            let _ = writeln!(
+                svg,
+                r#"  <rect x="{track_x:.1}" y="{bar_y:.1}" width="{track_w:.1}" height="{bar_h:.1}" rx="4" fill="{}"/>"#,
+                pal.track_bg
+            );
+            if let Some(peak) = cell.peak_c {
+                let frac = f64::from(row.bar_fraction(peak)).clamp(0.03, 1.0);
+                let fill_w = (frac * track_w).max(6.0);
+                let _ = writeln!(
+                    svg,
+                    r#"  <rect x="{track_x:.1}" y="{bar_y:.1}" width="{fill_w:.1}" height="{bar_h:.1}" rx="4" fill="{color}"/>"#,
+                );
+            }
+            if let Some(avg) = cell.avg_c {
+                let avg_x = track_x + f64::from(row.bar_fraction(avg)).clamp(0.02, 0.99) * track_w;
+                let _ = writeln!(
+                    svg,
+                    r#"  <line x1="{avg_x:.1}" y1="{:.1}" x2="{avg_x:.1}" y2="{:.1}" stroke="{}" stroke-width="2"/>"#,
+                    bar_y + 1.5,
+                    bar_y + bar_h - 1.5,
+                    pal.bg
+                );
+            }
+
+            let peak_text = cell
+                .peak_c
+                .map(|v| format!("{v:.1} °C"))
+                .unwrap_or_else(|| tr(lang, "No sensor").to_string());
+            let _ = writeln!(
+                svg,
+                r#"  <text x="638" y="{text_y:.1}" fill="{}" font-family="{FONT_STACK}" font-size="11.5" font-weight="600">{}</text>"#,
+                if cell.peak_c.is_some() {
+                    pal.text_primary
+                } else {
+                    pal.text_muted
+                },
+                escape_xml(&peak_text)
+            );
+
+            let avg_text = cell
+                .avg_c
+                .map(|v| trf(lang, "Avg {0}", &[&format!("{v:.1} °C")]))
+                .unwrap_or_default();
+            let _ = writeln!(
+                svg,
+                r#"  <text x="726" y="{text_y:.1}" fill="{}" font-family="{FONT_STACK}" font-size="11">{}</text>"#,
+                pal.text_muted,
+                escape_xml(&avg_text)
+            );
+
+            let (delta_text, delta_color) = if cell.is_baseline && cell.peak_c.is_some() {
+                (tr(lang, "Base").to_string(), pal.base_badge_fg)
+            } else {
+                match cell.delta_peak_c {
+                    Some(d) if d < -THERMAL_NOISE_C => (format!("{d:+.1} °C"), pal.positive),
+                    Some(d) if d > THERMAL_NOISE_C => (format!("{d:+.1} °C"), pal.negative),
+                    Some(d) => (format!("{d:+.1} °C"), pal.text_muted),
+                    None => ("—".to_string(), pal.text_muted),
+                }
+            };
+            let _ = writeln!(
+                svg,
+                r#"  <text x="922" y="{text_y:.1}" text-anchor="end" fill="{delta_color}" font-family="{FONT_STACK}" font-size="11.5" font-weight="700">{}</text>"#,
+                escape_xml(&delta_text)
+            );
+
+            bar_y += 26.0;
+        }
+        y += group_h + 12.0;
+    }
+
+    write_chart_footer(&mut svg, height, &pal, lang);
+    svg.push_str("</svg>\n");
+
+    Some(ChartArtifact {
+        id: "thermal_comparison".to_string(),
+        file_stem: "thermal_comparison".to_string(),
+        title,
+        svg,
+        width: CHART_WIDTH,
+        height,
+    })
+}
+
 fn render_curve_line_svgs(input: &ReportInput<'_>, options: &ReportOptions) -> Vec<ChartArtifact> {
     let mut out = Vec::new();
     for wl in list_curve_workloads(input.batches) {
@@ -541,10 +746,7 @@ fn render_telemetry_timeline_svgs(
 
     let mut out = Vec::new();
     let x_title = tr(options.lang, "Elapsed Time");
-    for metric in list_available_telemetry_metrics(&streams, None)
-        .into_iter()
-        .filter(|m| TelemetryTimelineMetric::EXPORT_DEFAULT.contains(m))
-    {
+    for metric in list_available_telemetry_metrics(&streams, None) {
         let Some(model) = build_telemetry_timeline_chart(&streams, None, metric) else {
             continue;
         };

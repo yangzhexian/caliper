@@ -1,15 +1,17 @@
 use super::{
     ReportInput, ReportOptions, alert_severity_label, batch_baseline_label,
-    batch_display_scenario_localized, collect_hardware_diffs, collect_report_alerts,
-    diff_severity_label, find_baseline_batch, find_batch, format_verification,
-    has_any_efficiency_telemetry, lookup_verification, reference_platform_summary,
-    resolve_baseline_summary, resolve_generated_at, resolve_scenario_summary, resolve_title,
+    batch_display_scenario_localized, build_report_thermal_model, collect_hardware_diffs,
+    collect_report_alerts, diff_severity_label, find_baseline_batch, find_batch,
+    format_verification, has_any_efficiency_telemetry, lookup_verification,
+    reference_platform_summary, resolve_baseline_summary, resolve_generated_at,
+    resolve_scenario_summary, resolve_title, thermal_source_label,
 };
 use crate::batches::DiffSeverity;
 use crate::i18n::{
     Lang, format_points, format_points_number, hardware_field_name, hardware_value,
     localize_display_value, subsystem_name, tr, workload_name,
 };
+use crate::thermal::{THERMAL_NOISE_C, missing_sensor_hint};
 use crate::{BarSeriesItem, GroupedBarChartModel, build_stable_grouped_bar_chart};
 use caliper_core::{Significance, hardware_fingerprint_entries};
 use std::fmt::Write;
@@ -58,6 +60,7 @@ pub(crate) fn render_markdown(
     write_overview_section(&mut out, input, lang);
     write_hardware_diff_section(&mut out, input, lang);
     write_workload_results_section(&mut out, input, &grouped, lang);
+    write_thermal_monitoring_section(&mut out, input, lang);
     write_efficiency_section(&mut out, &grouped, lang);
     write_charts_section(&mut out, chart_refs, lang);
 
@@ -266,6 +269,81 @@ fn format_bar_delta_md(bar: &BarSeriesItem, baseline_present: bool, lang: Lang) 
         Significance::Improved => format!("**{:+.2}%**", bar.delta_percent),
         Significance::Regressed => format!("{:+.2}%", bar.delta_percent),
         Significance::WithinNoise => format!("{:+.2}%", bar.delta_percent),
+    }
+}
+
+fn write_thermal_monitoring_section(out: &mut String, input: &ReportInput<'_>, lang: Lang) {
+    let thermal = build_report_thermal_model(input);
+    if thermal.is_empty() {
+        return;
+    }
+
+    let _ = writeln!(out, "## {}\n", tr(lang, "Hardware Temperature Monitoring"));
+    let _ = writeln!(
+        out,
+        "| {} | {} | {} | {} | {} | {} | {} |",
+        tr(lang, "Component"),
+        tr(lang, "Batch"),
+        tr(lang, "Peak Temp (°C)"),
+        tr(lang, "Avg Temp (°C)"),
+        tr(lang, "Peak Delta"),
+        tr(lang, "Avg Delta"),
+        tr(lang, "Data Source")
+    );
+    let _ = writeln!(out, "| :--- | :--- | ---: | ---: | ---: | ---: | :--- |");
+
+    let mut missing_notes = Vec::new();
+    for row in &thermal.rows {
+        let comp = tr(lang, row.component.label());
+        if !row.available {
+            missing_notes.push((comp, tr(lang, missing_sensor_hint(row.component))));
+            continue;
+        }
+        for cell in &row.cells {
+            let batch_label = if cell.is_baseline {
+                format!("**{}**", escape_md_cell(&cell.batch_label))
+            } else {
+                escape_md_cell(&cell.batch_label)
+            };
+            let peak = cell
+                .peak_c
+                .map(|v| format!("{v:.1} °C"))
+                .unwrap_or_else(|| "—".to_string());
+            let avg = cell
+                .avg_c
+                .map(|v| format!("{v:.1} °C"))
+                .unwrap_or_else(|| "—".to_string());
+            let peak_delta = if cell.is_baseline && cell.peak_c.is_some() {
+                tr(lang, "Base").to_string()
+            } else {
+                match cell.delta_peak_c {
+                    Some(d) if d < -THERMAL_NOISE_C => format!("**{d:+.1} °C**"),
+                    Some(d) => format!("{d:+.1} °C"),
+                    None => "—".to_string(),
+                }
+            };
+            let avg_delta = if cell.is_baseline && cell.avg_c.is_some() {
+                tr(lang, "Base").to_string()
+            } else {
+                cell.delta_avg_c
+                    .map(|d| format!("{d:+.1} °C"))
+                    .unwrap_or_else(|| "—".to_string())
+            };
+            let source = thermal_source_label(cell.source, lang);
+            let _ = writeln!(
+                out,
+                "| {} | {batch_label} | {peak} | {avg} | {peak_delta} | {avg_delta} | {} |",
+                escape_md_cell(comp),
+                escape_md_cell(source)
+            );
+        }
+    }
+    out.push('\n');
+    for (comp, hint) in missing_notes {
+        let _ = writeln!(out, "> **{comp}**: {hint}");
+    }
+    if thermal.rows.iter().any(|r| !r.available) {
+        out.push('\n');
     }
 }
 

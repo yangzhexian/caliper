@@ -23,6 +23,7 @@ pub use writer::{
 
 use crate::batches::{HardwareDiffSummary, build_hardware_diff_rows};
 use crate::i18n::{Lang, scenario_title, tr, trf, workload_name};
+use crate::thermal::{ThermalComparisonModel, ThermalSource, build_thermal_comparison};
 use crate::{GroupedBarChartModel, build_stable_grouped_bar_chart};
 use caliper_core::{
     BASELINE_REFERENCE_PROFILE, BASELINE_VERSION, BenchmarkBatch, ComparisonReport, ScenarioId,
@@ -544,6 +545,30 @@ pub(crate) fn collect_hardware_diffs<'a>(
         .collect()
 }
 
+pub(crate) fn build_report_thermal_model(input: &ReportInput<'_>) -> ThermalComparisonModel {
+    let streams: Vec<(&BenchmarkBatch, &[TelemetrySample])> = input
+        .batches
+        .iter()
+        .map(|batch| {
+            let samples = input
+                .telemetry_streams
+                .and_then(|map| map.get(&batch.id))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            (batch, samples)
+        })
+        .collect();
+    build_thermal_comparison(&streams, &input.report.baseline_batch_id)
+}
+
+pub(crate) fn thermal_source_label(source: ThermalSource, lang: Lang) -> &'static str {
+    match source {
+        ThermalSource::Stream => tr(lang, "Telemetry Stream"),
+        ThermalSource::Summary => tr(lang, "Workload Summary"),
+        ThermalSource::Missing => tr(lang, "No sensor"),
+    }
+}
+
 pub(crate) fn has_any_efficiency_telemetry(grouped: &GroupedBarChartModel) -> bool {
     grouped.rows.iter().any(|row| {
         row.bars.iter().any(|bar| {
@@ -705,6 +730,7 @@ mod tests {
         assert!(md_zh.contains("**关键差异**"));
         assert!(md_zh.contains("一般差异"));
         assert!(md_zh.contains("## 分项基准成绩对比"));
+        assert!(md_zh.contains("## 硬件温度监控对比"));
         assert!(md_zh.contains("## 能效与热表现对比"));
         assert!(md_zh.contains("![分项基准得分对比](./charts/grouped_bar.png)"));
         assert!(md_zh.contains("Daily OC Suite"));
@@ -713,6 +739,7 @@ mod tests {
         // Verify no English section headings leaked into ZH markdown.
         assert!(!md_zh.contains("## Hardware Environment Diff"));
         assert!(!md_zh.contains("## Per-Workload Benchmark Results"));
+        assert!(!md_zh.contains("## Hardware Temperature Monitoring"));
 
         // English report
         let en_opts = ReportOptions {
@@ -727,10 +754,53 @@ mod tests {
         assert!(md_en.contains("Cross-baseline recomputation"));
         assert!(md_en.contains("## Hardware Environment Diff"));
         assert!(md_en.contains("## Per-Workload Benchmark Results"));
+        assert!(md_en.contains("## Hardware Temperature Monitoring"));
         assert!(md_en.contains("## Efficiency & Thermal Comparison"));
         assert!(md_en.contains(" pts |"));
         assert!(!md_en.contains("## 硬件环境差异对比"));
+        assert!(!md_en.contains("## 硬件温度监控对比"));
         assert!(!md_en.contains("## Visual Charts"));
+    }
+
+    #[test]
+    fn markdown_and_html_include_cpu_gpu_and_board_thermal_monitoring_from_streams() {
+        let batches = sample_tuning_batches();
+        let report = compare_batches(&batches, &batches[0].id).expect("report");
+        let streams = sample_telemetry_streams();
+        let input = ReportInput {
+            batches: &batches,
+            report: &report,
+            telemetry_streams: Some(&streams),
+        };
+
+        let md_zh = export_markdown(
+            &input,
+            &ReportOptions {
+                lang: Lang::Zh,
+                ..Default::default()
+            },
+            &[],
+        )
+        .expect("md zh");
+        assert!(md_zh.contains("## 硬件温度监控对比"));
+        assert!(md_zh.contains("| CPU |"));
+        assert!(md_zh.contains("| GPU |"));
+        assert!(md_zh.contains("| 主板 |"));
+        assert!(md_zh.contains("遥测时序流"));
+
+        let html_en = export_html(
+            &input,
+            &ReportOptions {
+                lang: Lang::En,
+                theme: ReportTheme::Light,
+                ..Default::default()
+            },
+        )
+        .expect("html en");
+        assert!(html_en.contains("<h2>Hardware Temperature Monitoring</h2>"));
+        assert!(html_en.contains("<strong>Motherboard</strong>"));
+        assert!(html_en.contains("Telemetry Stream"));
+        assert!(html_en.contains("Hardware Temperature Comparison"));
     }
 
     #[test]
@@ -761,6 +831,7 @@ mod tests {
         .expect("md");
         assert!(md_zh.contains("受控 A/B 有效"));
         assert!(!md_zh.contains("## 告警与一致性提示"));
+        assert!(!md_zh.contains("## 硬件温度监控对比"));
         assert!(!md_zh.contains("## 能效与热表现对比"));
     }
 
@@ -769,10 +840,11 @@ mod tests {
         let mut batches = sample_tuning_batches();
         batches[1].label = "BIOS \"1402\", EXPO 6000\nPTM7950".into();
         let report = compare_batches(&batches, &batches[0].id).expect("report");
+        let streams = sample_telemetry_streams();
         let input = ReportInput {
             batches: &batches,
             report: &report,
-            telemetry_streams: None,
+            telemetry_streams: Some(&streams),
         };
 
         let bytes_zh = export_csv(
@@ -787,8 +859,9 @@ mod tests {
         assert_eq!(&bytes_zh[0..3], b"\xEF\xBB\xBF", "UTF-8 BOM required");
         let text_zh = std::str::from_utf8(&bytes_zh[3..]).expect("valid utf-8");
         let first_line = text_zh.lines().next().expect("header line");
-        assert_eq!(first_line.split(',').count(), 21);
+        assert_eq!(first_line.split(',').count(), 28);
         assert!(first_line.starts_with("批次 ID,批次名称,是否基准"));
+        assert!(first_line.ends_with("主板平均温度（°C）"));
         assert!(text_zh.contains("\"BIOS \"\"1402\"\", EXPO 6000\nPTM7950\""));
         assert!(text_zh.contains("\r\n"));
 
@@ -804,9 +877,16 @@ mod tests {
         assert_ne!(&bytes_en[0..3], b"\xEF\xBB\xBF");
         let text_en = std::str::from_utf8(&bytes_en).expect("valid utf-8");
         let en_header = text_en.lines().next().expect("en header");
-        assert_eq!(en_header.split(',').count(), 21);
+        assert_eq!(en_header.split(',').count(), 28);
         assert!(en_header.starts_with("batch_id,batch_label,is_baseline,scenario"));
-        assert!(en_header.ends_with("clock_stretching_suspect"));
+        assert!(en_header.ends_with("board_avg_temp_c"));
+        // Verify trailing hardware temperature columns are populated from stream/summary data.
+        let sample_row = text_en.lines().nth(1).expect("first data row");
+        let last_col = sample_row.rsplit(',').next().unwrap_or("");
+        assert!(
+            last_col.parse::<f64>().is_ok(),
+            "expected numeric board_avg_temp_c in CSV row, got '{last_col}'"
+        );
     }
 
     #[test]
@@ -835,6 +915,7 @@ mod tests {
         let stems: Vec<&str> = dark_charts.iter().map(|c| c.file_stem.as_str()).collect();
         assert!(stems.contains(&"grouped_bar"));
         assert!(stems.contains(&"capability_radar"));
+        assert!(stems.contains(&"thermal_comparison"));
         assert!(stems.contains(&"efficiency_scatter"));
         assert!(
             stems
@@ -850,6 +931,21 @@ mod tests {
             stems
                 .iter()
                 .any(|s| s.starts_with("line_telemetry_cpu_temp"))
+        );
+        assert!(
+            stems
+                .iter()
+                .any(|s| s.starts_with("line_telemetry_board_temp"))
+        );
+        assert!(
+            stems
+                .iter()
+                .any(|s| s.starts_with("line_telemetry_cpu_util"))
+        );
+        assert!(
+            stems
+                .iter()
+                .any(|s| s.starts_with("line_telemetry_gpu_util"))
         );
 
         for chart in &dark_charts {
@@ -1081,6 +1177,8 @@ mod tests {
         assert!(paths.contains(&"report.html"));
         assert!(paths.contains(&"summary.csv"));
         assert!(paths.contains(&"charts/grouped_bar.svg"));
+        assert!(paths.contains(&"charts/thermal_comparison.svg"));
+        assert!(paths.contains(&"charts/line_telemetry_board_temp_c.svg"));
 
         let md_file = bundle
             .files
@@ -1088,15 +1186,19 @@ mod tests {
             .find(|f| f.relative_path == "report.md")
             .unwrap();
         let md_text = std::str::from_utf8(&md_file.bytes).unwrap();
+        assert!(md_text.contains("## 硬件温度监控对比"));
         #[cfg(feature = "png-export")]
         {
             assert!(paths.contains(&"charts/grouped_bar.png"));
+            assert!(paths.contains(&"charts/thermal_comparison.png"));
             assert!(md_text.contains("./charts/grouped_bar.png"));
+            assert!(md_text.contains("./charts/thermal_comparison.png"));
         }
         #[cfg(not(feature = "png-export"))]
         {
             assert!(!paths.contains(&"charts/grouped_bar.png"));
             assert!(md_text.contains("./charts/grouped_bar.svg"));
+            assert!(md_text.contains("./charts/thermal_comparison.svg"));
         }
     }
 }

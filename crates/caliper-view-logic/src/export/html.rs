@@ -1,17 +1,18 @@
 use super::svg::escape_xml;
 use super::{
     AlertSeverity, ChartArtifact, ReportInput, ReportOptions, ReportTheme, alert_severity_label,
-    batch_baseline_label, batch_display_scenario_localized, collect_hardware_diffs,
-    collect_report_alerts, diff_severity_label, find_baseline_batch, find_batch,
-    format_verification, has_any_efficiency_telemetry, lookup_verification,
+    batch_baseline_label, batch_display_scenario_localized, build_report_thermal_model,
+    collect_hardware_diffs, collect_report_alerts, diff_severity_label, find_baseline_batch,
+    find_batch, format_verification, has_any_efficiency_telemetry, lookup_verification,
     reference_platform_summary, resolve_baseline_summary, resolve_generated_at,
-    resolve_scenario_summary, resolve_title,
+    resolve_scenario_summary, resolve_title, thermal_source_label,
 };
 use crate::batches::DiffSeverity;
 use crate::i18n::{
     Lang, format_points, hardware_field_name, hardware_value, localize_display_value,
     subsystem_name, tr, workload_name,
 };
+use crate::thermal::{THERMAL_NOISE_C, missing_sensor_hint};
 use crate::{GroupedBarChartModel, build_stable_grouped_bar_chart};
 use caliper_core::{
     BASELINE_VERSION, Significance, VerificationStatus, hardware_fingerprint_entries,
@@ -79,6 +80,7 @@ pub(crate) fn render_html(
     write_overview_html(&mut html, input, lang);
     write_hardware_diff_html(&mut html, input, lang);
     write_workload_results_html(&mut html, input, &grouped, lang);
+    write_thermal_monitoring_html(&mut html, input, lang);
     write_efficiency_html(&mut html, &grouped, lang);
     write_charts_html(&mut html, charts, lang);
 
@@ -355,6 +357,110 @@ fn write_workload_results_html(
         }
     }
     let _ = writeln!(html, "      </tbody></table></div>");
+    let _ = writeln!(html, "    </section>");
+}
+
+fn write_thermal_monitoring_html(html: &mut String, input: &ReportInput<'_>, lang: Lang) {
+    let thermal = build_report_thermal_model(input);
+    if thermal.is_empty() {
+        return;
+    }
+
+    let _ = writeln!(html, r#"    <section class="card">"#);
+    let _ = writeln!(
+        html,
+        "      <h2>{}</h2>",
+        escape_xml(tr(lang, "Hardware Temperature Monitoring"))
+    );
+    let _ = writeln!(html, r#"      <div class="table-wrap"><table><thead><tr>"#);
+    for h in [
+        tr(lang, "Component"),
+        tr(lang, "Batch"),
+        tr(lang, "Peak Temp (°C)"),
+        tr(lang, "Avg Temp (°C)"),
+        tr(lang, "Peak Delta"),
+        tr(lang, "Avg Delta"),
+        tr(lang, "Data Source"),
+    ] {
+        let _ = write!(html, "<th>{}</th>", escape_xml(h));
+    }
+    let _ = writeln!(html, "</tr></thead><tbody>");
+
+    let mut missing_notes = Vec::new();
+    for row in &thermal.rows {
+        let comp = tr(lang, row.component.label());
+        if !row.available {
+            missing_notes.push((comp, tr(lang, missing_sensor_hint(row.component))));
+            continue;
+        }
+        for cell in &row.cells {
+            let peak = cell
+                .peak_c
+                .map(|v| format!("{v:.1} °C"))
+                .unwrap_or_else(|| "—".to_string());
+            let avg = cell
+                .avg_c
+                .map(|v| format!("{v:.1} °C"))
+                .unwrap_or_else(|| "—".to_string());
+            let (peak_delta, peak_cls) = if cell.is_baseline && cell.peak_c.is_some() {
+                (tr(lang, "Base").to_string(), "delta-base")
+            } else {
+                match cell.delta_peak_c {
+                    Some(d) if d < -THERMAL_NOISE_C => (format!("{d:+.1} °C"), "delta-pos"),
+                    Some(d) if d > THERMAL_NOISE_C => (format!("{d:+.1} °C"), "delta-neg"),
+                    Some(d) => (format!("{d:+.1} °C"), "delta-flat"),
+                    None => ("—".to_string(), "delta-flat"),
+                }
+            };
+            let (avg_delta, avg_cls) = if cell.is_baseline && cell.avg_c.is_some() {
+                (tr(lang, "Base").to_string(), "delta-base")
+            } else {
+                match cell.delta_avg_c {
+                    Some(d) if d < -THERMAL_NOISE_C => (format!("{d:+.1} °C"), "delta-pos"),
+                    Some(d) if d > THERMAL_NOISE_C => (format!("{d:+.1} °C"), "delta-neg"),
+                    Some(d) => (format!("{d:+.1} °C"), "delta-flat"),
+                    None => ("—".to_string(), "delta-flat"),
+                }
+            };
+            let source = thermal_source_label(cell.source, lang);
+            let base_badge = if cell.is_baseline {
+                format!(
+                    r#" <span class="badge badge-base">{}</span>"#,
+                    escape_xml(tr(lang, "Base"))
+                )
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                html,
+                r#"        <tr><td><strong>{}</strong></td><td>{}{base_badge}</td><td class="num"><strong>{}</strong></td><td class="num">{}</td><td class="num {peak_cls}">{}</td><td class="num {avg_cls}">{}</td><td><span class="badge badge-muted">{}</span></td></tr>"#,
+                escape_xml(comp),
+                escape_xml(&cell.batch_label),
+                escape_xml(&peak),
+                escape_xml(&avg),
+                escape_xml(&peak_delta),
+                escape_xml(&avg_delta),
+                escape_xml(source),
+            );
+        }
+    }
+    let _ = writeln!(html, "      </tbody></table></div>");
+
+    if !missing_notes.is_empty() {
+        let _ = writeln!(
+            html,
+            r#"      <div class="alerts-list" style="margin-top:12px">"#
+        );
+        for (comp, hint) in missing_notes {
+            let _ = writeln!(
+                html,
+                r#"        <div class="alert alert-info"><span class="badge">{}</span><span>{}</span></div>"#,
+                escape_xml(comp),
+                escape_xml(hint),
+            );
+        }
+        let _ = writeln!(html, "      </div>");
+    }
     let _ = writeln!(html, "    </section>");
 }
 
