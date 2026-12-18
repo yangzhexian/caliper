@@ -93,7 +93,7 @@
 ### M5：场景化权重校准与报告分享中心
 - [x] **WP-501** `feat(core): calibrate reference baselines, scoring transparency, and custom presets`
   - 在 `caliper-core` 建立公开透明、版本化的参照基线注册表（`caliper-ref-2026-v1`）与基线文档，校准全部 20 项活跃负载的 `1000 pts` 锚定值并解决历史批次跨基线对比一致性；实现 `<data_dir>/presets/custom-scenarios.json` 自定义测试套装原子存储与 `caliper-workloads` / `caliper-cli`（`baselines` / `presets` / `run --preset`）全链路。
-- [ ] **WP-502** `feat(view-logic): add Markdown, CSV, HTML, and SVG/PNG comparison report exporter`
+- [x] **WP-502** `feat(view-logic): add Markdown, CSV, HTML, and SVG/PNG comparison report exporter`
   - 在 `caliper-view-logic` 实现零 UI 依赖的多格式对比报告导出引擎：论坛/Obsidian 友好 Markdown（含硬件差异表、整数分 Delta 表、Perf/Watt 与温差表）、Windows Excel 无乱码 UTF-8 BOM CSV、离线自包含单文件 HTML、4 类纯矢量 SVG 图表及复用 `Cargo.lock` 既有 `resvg`/`tiny-skia`/`fontdb` 的中英双语 2× PNG 栅格化，并在 `caliper-cli` 新增 `export` 子命令支持单格式与一键 Bundle 导出。
 - [ ] **WP-503** `feat(desktop): integrate custom preset editor and comparison report export center`
   - 将 M5 能力以极简无冗余方式融入 `caliper-desktop`：`Run` 页接入自定义套装选择与轻量编排器（支持基于内置场景克隆/新建/编辑/删除），`Compare` 页接入一键导出报告面板（格式/主题选择、复制 Markdown 至剪贴板、打开导出目录）与基线版本透明度提示，严格维持中/英单语覆盖与低资源占用并通过 M5 实机总验收。
