@@ -1,17 +1,19 @@
 use crate::charts::tone_color;
+use crate::charts::views::{PlotSlotView, cached_box_style};
 use crate::ui::{Lang, caption, card, ellipsize, hex_hsla, swatch, t};
 use caliper_view_logic::{
-    MultiBatchLineChartModel, align_line_hover_slice, compute_plot_height, direction_hint,
-    format_axis_tick, padded_linear_domain, unit_label, workload_name,
+    MultiBatchLineChartModel, align_line_hover_slice_dense, direction_hint, format_axis_tick,
+    monotone_cubic_segments, padded_linear_domain, unit_label, workload_name,
 };
 use gpui_kit::component::plot::label::{TEXT_SIZE, measure_text_width};
-use gpui_kit::component::plot::scale::{Scale, ScaleLinear, ScalePoint};
-use gpui_kit::component::plot::shape::Line;
+use gpui_kit::component::plot::scale::{Scale, ScaleLinear};
 use gpui_kit::component::plot::tooltip::{CrossLine, Dot, Tooltip, TooltipState};
-use gpui_kit::component::plot::{AxisLabelSide, AxisText, Curve, Grid, IntoPlot, Plot, PlotAxis};
+use gpui_kit::component::plot::{
+    AxisLabelSide, AxisText, Grid, IntoPlot, PathCaches, Plot, PlotAxis, ShapeKey,
+};
 use gpui_kit::component::*;
 use gpui_kit::*;
-use std::collections::HashMap;
+use std::sync::Arc;
 
 const PLOT_TOP_PAD: f32 = 14.0;
 const PLOT_RIGHT_PAD: f32 = 18.0;
@@ -22,41 +24,52 @@ const MIN_Y_GUTTER: f32 = 46.0;
 #[derive(IntoPlot)]
 pub struct MultiSeriesLinePlot {
     id: ElementId,
-    model: MultiBatchLineChartModel,
+    model: Arc<MultiBatchLineChartModel>,
+    dense_ys: Arc<[Vec<Option<f64>>]>,
     baseline_batch_id: Option<String>,
+    model_rev: u64,
+    y_domain: (f64, f64),
+    y_ticks: Vec<(f64, SharedString)>,
     y_axis_gutter: f32,
     lang: Lang,
+    smooth: bool,
+    fill_area: bool,
 }
 
 impl MultiSeriesLinePlot {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: impl Into<ElementId>,
-        model: MultiBatchLineChartModel,
+        model: Arc<MultiBatchLineChartModel>,
+        dense_ys: Arc<[Vec<Option<f64>>]>,
         baseline_batch_id: Option<String>,
+        model_rev: u64,
         lang: Lang,
+        smooth: bool,
+        fill_area: bool,
     ) -> Self {
-        Self {
-            id: id.into(),
-            model,
-            baseline_batch_id,
-            y_axis_gutter: MIN_Y_GUTTER,
-            lang,
-        }
-    }
-
-    fn y_domain(&self) -> (f64, f64) {
-        padded_linear_domain(self.model.y_min, self.model.y_max, 0.12, true)
-    }
-
-    fn y_ticks(&self) -> Vec<(f64, SharedString)> {
-        let (lo, hi) = self.y_domain();
+        let y_domain = padded_linear_domain(model.y_min, model.y_max, 0.12, true);
+        let (lo, hi) = y_domain;
         let steps = (Y_TICK_COUNT - 1) as f64;
-        (0..Y_TICK_COUNT)
+        let y_ticks: Vec<(f64, SharedString)> = (0..Y_TICK_COUNT)
             .map(|i| {
                 let val = hi - (hi - lo) * (i as f64 / steps);
                 (val, SharedString::from(format_axis_tick(val)))
             })
-            .collect()
+            .collect();
+        Self {
+            id: id.into(),
+            model,
+            dense_ys,
+            baseline_batch_id,
+            model_rev,
+            y_domain,
+            y_ticks,
+            y_axis_gutter: MIN_Y_GUTTER,
+            lang,
+            smooth,
+            fill_area,
+        }
     }
 
     fn plot_rect(&self, bounds: Bounds<Pixels>) -> (f32, f32, f32, f32) {
@@ -67,13 +80,123 @@ impl MultiSeriesLinePlot {
         (left, right, top, bottom)
     }
 
-    fn scales(&self, bounds: Bounds<Pixels>) -> (ScalePoint<String>, ScaleLinear<f64>) {
-        let (left, right, top, bottom) = self.plot_rect(bounds);
-        let x_scale = ScalePoint::new(self.model.x_labels.clone(), [left, right]);
-        let (y_lo, y_hi) = self.y_domain();
-        let y_scale = ScaleLinear::new([y_lo, y_hi], [bottom, top]);
-        (x_scale, y_scale)
+    fn y_scale(&self, top: f32, bottom: f32) -> ScaleLinear<f64> {
+        let (y_lo, y_hi) = self.y_domain;
+        ScaleLinear::new([y_lo, y_hi], [bottom, top])
     }
+
+    #[inline]
+    fn x_at(&self, idx: usize, left: f32, plot_w: f32) -> f32 {
+        let x_len = self.model.x_labels.len();
+        if x_len <= 1 {
+            left + plot_w * 0.5
+        } else {
+            left + (idx as f32 / (x_len - 1) as f32) * plot_w
+        }
+    }
+
+    #[inline]
+    fn nearest_x_index(&self, px_x: f32, left: f32, plot_w: f32) -> usize {
+        let x_len = self.model.x_labels.len();
+        if x_len <= 1 || plot_w <= 0.0 {
+            0
+        } else {
+            let norm = ((px_x - left) / plot_w).clamp(0.0, 1.0);
+            (norm * (x_len - 1) as f32).round() as usize
+        }
+    }
+}
+
+struct SeriesPathGeometry {
+    x_len: usize,
+    left: f32,
+    plot_w: f32,
+    bottom_abs: f32,
+    origin_x: f32,
+    origin_y: f32,
+    smooth: bool,
+}
+
+/// Builds a stroke path (and optional vertical fill area path) over contiguous finite runs.
+fn build_series_paths(
+    row: &[Option<f64>],
+    geom: &SeriesPathGeometry,
+    y_scale: &ScaleLinear<f64>,
+    want_fill: bool,
+) -> (Option<Path>, Option<Path>) {
+    let mut runs: Vec<Vec<(f32, f32)>> = Vec::new();
+    let mut current: Vec<(f32, f32)> = Vec::new();
+    let denom = (geom.x_len.saturating_sub(1)).max(1) as f32;
+
+    for (idx, val) in row.iter().enumerate() {
+        if let Some(y_val) = val
+            && let Some(y_local) = y_scale.tick(y_val)
+        {
+            let x_local = if geom.x_len <= 1 {
+                geom.left + geom.plot_w * 0.5
+            } else {
+                geom.left + (idx as f32 / denom) * geom.plot_w
+            };
+            current.push((geom.origin_x + x_local, geom.origin_y + y_local));
+        } else if !current.is_empty() {
+            runs.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        runs.push(current);
+    }
+
+    let mut stroke_builder = PathBuilder::stroke(px(2.0));
+    let mut has_stroke = false;
+    let mut fill_builder = want_fill.then(PathBuilder::fill);
+    let mut has_fill = false;
+
+    for run in &runs {
+        if run.len() < 2 {
+            continue;
+        }
+        has_stroke = true;
+        let first = run[0];
+        stroke_builder.move_to(point(px(first.0), px(first.1)));
+        if let Some(fb) = fill_builder.as_mut() {
+            has_fill = true;
+            fb.move_to(point(px(first.0), px(geom.bottom_abs)));
+            fb.line_to(point(px(first.0), px(first.1)));
+        }
+
+        if geom.smooth && run.len() >= 3 {
+            for seg in monotone_cubic_segments(run) {
+                let to = point(px(seg.p1.0), px(seg.p1.1));
+                let c1 = point(px(seg.c1.0), px(seg.c1.1));
+                let c2 = point(px(seg.c2.0), px(seg.c2.1));
+                stroke_builder.cubic_bezier_to(to, c1, c2);
+                if let Some(fb) = fill_builder.as_mut() {
+                    fb.cubic_bezier_to(to, c1, c2);
+                }
+            }
+        } else {
+            for &(x, y) in &run[1..] {
+                let pt = point(px(x), px(y));
+                stroke_builder.line_to(pt);
+                if let Some(fb) = fill_builder.as_mut() {
+                    fb.line_to(pt);
+                }
+            }
+        }
+
+        if let Some(fb) = fill_builder.as_mut()
+            && let Some(&(last_x, _)) = run.last()
+        {
+            fb.line_to(point(px(last_x), px(geom.bottom_abs)));
+            fb.close();
+        }
+    }
+
+    let stroke_path = has_stroke.then(|| stroke_builder.build().ok()).flatten();
+    let fill_path = fill_builder
+        .filter(|_| has_fill)
+        .and_then(|fb| fb.build().ok());
+    (stroke_path, fill_path)
 }
 
 impl Plot for MultiSeriesLinePlot {
@@ -85,7 +208,7 @@ impl Plot for MultiSeriesLinePlot {
     ) -> Vec<AnyElement> {
         let font_size = px(TEXT_SIZE);
         let max_w = self
-            .y_ticks()
+            .y_ticks
             .iter()
             .map(|(_, label)| measure_text_width(label, font_size, window))
             .fold(0.0_f32, f32::max);
@@ -97,17 +220,17 @@ impl Plot for MultiSeriesLinePlot {
         if self.model.x_labels.is_empty() || self.model.series.is_empty() {
             return;
         }
-        let (left, right, _top, bottom) = self.plot_rect(bounds);
+        let (left, right, top, bottom) = self.plot_rect(bounds);
         let plot_w = (right - left).max(1.0);
-        let (x_scale, y_scale) = self.scales(bounds);
-        let y_ticks = self.y_ticks();
+        let y_scale = self.y_scale(top, bottom);
         let chart_grid = cx.theme().chart_grid;
         let border = cx.theme().border;
         let muted_fg = cx.theme().muted_foreground;
         let bg = cx.theme().background;
 
-        // Horizontal dashed grid lines inside plot area
-        let grid_ys: Vec<Pixels> = y_ticks
+        // Solid low-opacity horizontal hairlines (5 quads vs ~750 dashed quads per frame).
+        let grid_ys: Vec<Pixels> = self
+            .y_ticks
             .iter()
             .filter_map(|(v, _)| y_scale.tick(v).map(px))
             .collect();
@@ -117,11 +240,10 @@ impl Plot for MultiSeriesLinePlot {
         };
         Grid::new()
             .y(grid_ys)
-            .stroke(chart_grid)
-            .dash_array(&[px(3.0), px(3.0)])
+            .stroke(chart_grid.opacity(0.45))
             .paint(&grid_bounds, window);
 
-        // X and Y axes with smart label stride so dense timelines never overlap
+        // X and Y axes with O(1) index mapping (zero ScalePoint / Vec<String> clones).
         let x_len = self.model.x_labels.len();
         let stride = (x_len / 9).max(1);
         let x_axis_labels: Vec<AxisText> = self
@@ -130,8 +252,8 @@ impl Plot for MultiSeriesLinePlot {
             .iter()
             .enumerate()
             .filter(|(i, _)| i % stride == 0 || *i + 1 == x_len)
-            .filter_map(|(i, lbl)| {
-                let tick = x_scale.tick_at(i)? - left;
+            .map(|(i, lbl)| {
+                let tick = self.x_at(i, 0.0, plot_w);
                 let align = if i == 0 {
                     TextAlign::Left
                 } else if i + 1 == x_len {
@@ -139,7 +261,7 @@ impl Plot for MultiSeriesLinePlot {
                 } else {
                     TextAlign::Center
                 };
-                Some(AxisText::new(lbl.clone(), px(tick), muted_fg).align(align))
+                AxisText::new(lbl.clone(), px(tick), muted_fg).align(align)
             })
             .collect();
         let x_axis_bounds = Bounds {
@@ -152,7 +274,8 @@ impl Plot for MultiSeriesLinePlot {
             .x_label(x_axis_labels)
             .paint(&x_axis_bounds, window, cx);
 
-        let y_axis_labels: Vec<AxisText> = y_ticks
+        let y_axis_labels: Vec<AxisText> = self
+            .y_ticks
             .iter()
             .filter_map(|(v, lbl)| {
                 let tick = y_scale.tick(v)?;
@@ -167,37 +290,92 @@ impl Plot for MultiSeriesLinePlot {
             .y_label(y_axis_labels)
             .paint(&bounds, window, cx);
 
-        // Build O(1) x-label -> index map for fast series painting
-        let label_index: HashMap<String, usize> = self
-            .model
-            .x_labels
-            .iter()
-            .enumerate()
-            .map(|(i, l)| (l.clone(), i))
-            .collect();
+        // Cached tessellated stroke + optional gradient fill paths (zero tessellation on hover).
+        let origin_x = bounds.origin.x.as_f32();
+        let origin_y = bounds.origin.y.as_f32();
+        let bottom_abs = origin_y + bottom;
         let show_dots = x_len <= 16;
 
-        for series in &self.model.series {
-            let stroke = hex_hsla(series.color_hex);
-            let mapped: Vec<(usize, f64)> = series
-                .points
-                .iter()
-                .filter_map(|pt| label_index.get(&pt.x_label).map(|&ix| (ix, pt.y_value)))
-                .collect();
-            let xs = x_scale.clone();
-            let ys = y_scale.clone();
-            let mut line = Line::new()
-                .data(mapped)
-                .x(move |(ix, _)| xs.tick_at(*ix))
-                .y(move |(_, yv)| ys.tick(yv))
-                .stroke(stroke)
-                .stroke_width(px(2.0))
-                .curve(Curve::Linear);
-            if show_dots {
-                line = line.dot().dot_size(px(6.0)).dot_fill(stroke).dot_stroke(bg);
+        let geom = SeriesPathGeometry {
+            x_len,
+            left,
+            plot_w,
+            bottom_abs,
+            origin_x,
+            origin_y,
+            smooth: self.smooth,
+        };
+        let caches = PathCaches::for_paint("caliper-line-paths", window, cx);
+        caches.update(cx, |caches, _| {
+            for (s_idx, series) in self.model.series.iter().enumerate() {
+                let Some(row) = self.dense_ys.get(s_idx) else {
+                    continue;
+                };
+                let stroke = hex_hsla(series.color_hex);
+                let key = ShapeKey::new((
+                    self.model_rev,
+                    s_idx,
+                    self.smooth,
+                    self.fill_area,
+                    plot_w.to_bits(),
+                    bottom.to_bits(),
+                    self.y_axis_gutter.to_bits(),
+                ))
+                .finish();
+
+                let (stroke_cache, fill_cache) = caches.slot_pair(s_idx);
+                let mut built_fill: Option<Option<Path>> = None;
+                let stroke_path = stroke_cache.get(key, bounds.origin, || {
+                    let (sp, fp) = build_series_paths(row, &geom, &y_scale, self.fill_area);
+                    built_fill = Some(fp);
+                    sp
+                });
+
+                if self.fill_area {
+                    let fill_path = fill_cache.get(key, bounds.origin, || {
+                        if let Some(fp) = built_fill.take() {
+                            fp
+                        } else {
+                            build_series_paths(row, &geom, &y_scale, true).1
+                        }
+                    });
+                    if let Some(fp) = fill_path {
+                        let gradient = linear_gradient(
+                            180.0,
+                            linear_color_stop(stroke.opacity(0.20), 0.0),
+                            linear_color_stop(stroke.opacity(0.01), 1.0),
+                        );
+                        window.paint_path(fp, gradient);
+                    }
+                }
+
+                if let Some(sp) = stroke_path {
+                    window.paint_path(sp, stroke);
+                }
+
+                if show_dots {
+                    let r = 3.0_f32;
+                    for (idx, val) in row.iter().enumerate() {
+                        if let Some(yv) = val
+                            && let Some(py_local) = y_scale.tick(yv)
+                        {
+                            let px_local = self.x_at(idx, left, plot_w);
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    bounds.origin + point(px(px_local - r), px(py_local - r)),
+                                    size(px(r * 2.0), px(r * 2.0)),
+                                ),
+                                px(r),
+                                stroke,
+                                px(1.0),
+                                bg,
+                                BorderStyle::default(),
+                            ));
+                        }
+                    }
+                }
             }
-            line.paint(&bounds, window);
-        }
+        });
     }
 
     fn id(&self) -> Option<ElementId> {
@@ -220,15 +398,18 @@ impl Plot for MultiSeriesLinePlot {
             return None;
         }
 
-        let (x_scale, y_scale) = self.scales(bounds);
-        let index = x_scale.nearest_index(px_x);
-        let x_tick = x_scale.tick_at(index)?;
-        let x_label = self.model.x_labels.get(index)?;
+        let plot_w = (right - left).max(1.0);
+        let index = self.nearest_x_index(px_x, left, plot_w);
+        let x_tick = self.x_at(index, left, plot_w);
+        let y_scale = self.y_scale(top, bottom);
 
-        let mut dots = Vec::new();
-        for series in &self.model.series {
-            if let Some(pt) = series.points.iter().find(|p| &p.x_label == x_label)
-                && let Some(y_tick) = y_scale.tick(&pt.y_value)
+        let mut dots = Vec::with_capacity(self.model.series.len());
+        for s_idx in 0..self.model.series.len() {
+            if let Some(y_val) = self
+                .dense_ys
+                .get(s_idx)
+                .and_then(|row| row.get(index).copied().flatten())
+                && let Some(y_tick) = y_scale.tick(&y_val)
             {
                 dots.push(point(px(x_tick), px(y_tick)));
             }
@@ -252,8 +433,9 @@ impl Plot for MultiSeriesLinePlot {
         _window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let slice = align_line_hover_slice(
+        let slice = align_line_hover_slice_dense(
             &self.model,
+            &self.dense_ys,
             state.index,
             self.baseline_batch_id.as_deref(),
             self.lang,
@@ -326,13 +508,13 @@ fn series_key_metric(
     None
 }
 
-/// Renders the overlaid multi-batch line chart card: channel pickers, legend, adaptive plot.
+/// Renders the overlaid multi-batch line chart card with a `.cached(...)` isolated plot slot.
 pub fn render_multi_line_card(
     lang: Lang,
-    model: MultiBatchLineChartModel,
-    baseline_batch_id: Option<String>,
+    model: &MultiBatchLineChartModel,
+    plot_view: Entity<PlotSlotView>,
+    plot_height: f32,
     pickers: Div,
-    viewport_h: f32,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
@@ -377,13 +559,9 @@ pub fn render_multi_line_card(
         )
         .child(caption(t(lang, direction_hint(model.direction)), cx));
 
-    let plot_id = SharedString::from(format!("multi-line-{}", model.workload_id));
-    let plot = MultiSeriesLinePlot::new(plot_id, model, baseline_batch_id, lang);
-
-    card(cx).child(pickers).child(header).child(legend).child(
-        div()
-            .w_full()
-            .h(px(compute_plot_height(viewport_h)))
-            .child(plot),
-    )
+    card(cx)
+        .child(pickers)
+        .child(header)
+        .child(legend)
+        .child(plot_view.cached(cached_box_style(None, plot_height)))
 }

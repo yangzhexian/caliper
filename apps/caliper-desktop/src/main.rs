@@ -12,9 +12,32 @@ mod runner;
 mod ui;
 
 use app::{CaliperApp, LaunchOptions};
+use gpui_kit::base::{Root, RootPlugin};
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Presentation-layer root plugin that applies tabular numerals (`tnum`) and clean Windows
+/// CJK/Latin font fallbacks across every window so live counters, scores, and deltas never jitter.
+struct CaliperSurface;
+
+impl Render for CaliperSurface {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+impl RootPlugin for CaliperSurface {
+    fn style(&self, surface: &mut Stateful<Div>, _window: &mut Window, _cx: &mut App) {
+        let text = surface.text_style();
+        text.font_features = Some(FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+        text.font_fallbacks = Some(FontFallbacks::from_fonts(vec![
+            "Microsoft YaHei UI".into(),
+            "Segoe UI".into(),
+        ]));
+    }
+}
 
 /// Parses desktop command line flags: `--smoke-compare`, `--no-auto-elevate`,
 /// `--data-dir <path>` / `--data-dir=<path>`.
@@ -68,6 +91,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            Root::register_plugin(cx, |_, _| CaliperSurface);
             let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
             let base = TitleBar::window_options();
             let options = WindowOptions {

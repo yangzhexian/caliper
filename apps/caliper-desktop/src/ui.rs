@@ -170,12 +170,14 @@ pub fn segmented(
             seg.text_color(muted_fg)
                 .hover(move |s| s.text_color(foreground))
         };
-        row = row.child(
+        row = row.child(if item.active {
+            seg
+        } else {
             seg.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 handler(this, idx, window, cx);
                 cx.notify();
-            })),
-        );
+            }))
+        });
     }
     row
 }

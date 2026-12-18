@@ -9,6 +9,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::sync::Arc;
 
 const LABEL_COL: f32 = 172.0;
 const VALUE_COL: f32 = 116.0;
@@ -21,12 +22,12 @@ const FLAG_COL: f32 = 10.0;
 /// `build_stable_grouped_bar_chart`, so switching the baseline only changes delta text/colors.
 pub fn render_grouped_bar_card(
     lang: Lang,
-    chart: GroupedBarChartModel,
+    chart: Arc<GroupedBarChartModel>,
     cx: &App,
 ) -> impl IntoElement {
     let mut body = card(cx).gap_0();
     let mut current_subsystem: Option<Subsystem> = None;
-    for (row_idx, row) in chart.rows.into_iter().enumerate() {
+    for (row_idx, row) in chart.rows.iter().enumerate() {
         if current_subsystem != Some(row.subsystem) {
             current_subsystem = Some(row.subsystem);
             body = body.child(
@@ -38,12 +39,18 @@ pub fn render_grouped_bar_card(
         } else {
             body = body.child(div().py_1().child(divider(cx)));
         }
-        body = body.child(render_workload_block(lang, row, row_idx, cx));
+        body = body.child(render_workload_block(lang, &chart, row, row_idx, cx));
     }
     body
 }
 
-fn render_workload_block(lang: Lang, row: GroupedBarRow, row_idx: usize, cx: &App) -> Div {
+fn render_workload_block(
+    lang: Lang,
+    chart: &Arc<GroupedBarChartModel>,
+    row: &GroupedBarRow,
+    row_idx: usize,
+    cx: &App,
+) -> Div {
     let theme = cx.theme();
     let hint = t(lang, direction_hint(row.direction));
     let mut title_right = div().h_flex().items_center().gap_3();
@@ -82,13 +89,27 @@ fn render_workload_block(lang: Lang, row: GroupedBarRow, row_idx: usize, cx: &Ap
             .child(title_right),
     );
 
-    for (bar_idx, bar) in row.bars.into_iter().enumerate() {
-        block = block.child(render_bar_line(lang, bar, row_idx * 16 + bar_idx, cx));
+    for (bar_idx, bar) in row.bars.iter().enumerate() {
+        block = block.child(render_bar_line(
+            lang,
+            Arc::clone(chart),
+            bar,
+            row_idx,
+            bar_idx,
+            cx,
+        ));
     }
     block
 }
 
-fn render_bar_line(lang: Lang, bar: BarSeriesItem, id: usize, cx: &App) -> impl IntoElement {
+fn render_bar_line(
+    lang: Lang,
+    chart: Arc<GroupedBarChartModel>,
+    bar: &BarSeriesItem,
+    row_idx: usize,
+    bar_idx: usize,
+    cx: &App,
+) -> impl IntoElement {
     let theme = cx.theme();
     let color = hex_hsla(bar.color_hex);
     let delta_text = match bar.significance {
@@ -97,14 +118,11 @@ fn render_bar_line(lang: Lang, bar: BarSeriesItem, id: usize, cx: &App) -> impl 
         _ => format!("{:+.1}%", bar.delta_percent),
     };
     let delta_color = significance_color(bar.significance, cx);
-    let tooltip_rows = format_bar_tooltip_rows(&bar, lang);
-    let tooltip_title = bar.batch_label.clone();
-    let accent = bar.color_hex;
     let ratio = bar.fill_ratio.clamp(0.0, 1.0) as f32;
     let hover_bg = theme.muted.opacity(0.35);
 
     div()
-        .id(("bar-line", id))
+        .id(("bar-line", row_idx * 16 + bar_idx))
         .h_flex()
         .items_center()
         .gap_3()
@@ -168,11 +186,16 @@ fn render_bar_line(lang: Lang, bar: BarSeriesItem, id: usize, cx: &App) -> impl 
                     d.child(div().size(px(6.0)).rounded_full().bg(theme.danger))
                 }),
         )
+        // Build tooltip detail rows lazily only on actual hover.
         .tooltip(move |window, cx| {
-            let rows = tooltip_rows.clone();
-            let title = tooltip_title.clone();
+            let chart = Arc::clone(&chart);
             Tooltip::element(move |_, cx| {
-                render_tooltip_detail_rows(title.clone(), accent, &rows, cx)
+                if let Some(bar) = chart.rows.get(row_idx).and_then(|r| r.bars.get(bar_idx)) {
+                    let rows = format_bar_tooltip_rows(bar, lang);
+                    render_tooltip_detail_rows(bar.batch_label.clone(), bar.color_hex, &rows, cx)
+                } else {
+                    div()
+                }
             })
             .build(window, cx)
         })

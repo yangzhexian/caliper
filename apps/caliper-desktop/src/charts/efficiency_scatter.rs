@@ -1,8 +1,9 @@
+use crate::charts::views::{PlotSlotView, cached_box_style};
 use crate::charts::{render_batch_legend, tone_color};
 use crate::ui::{Lang, caption, card, ellipsize, hex_hsla, t};
 use caliper_view_logic::{
-    EfficiencyScatterModel, ScatterXAxis, compute_plot_height, format_axis_tick,
-    format_scatter_tooltip_rows, padded_linear_domain, workload_name,
+    EfficiencyScatterModel, ScatterLabelAlign, ScatterXAxis, format_axis_tick,
+    format_scatter_tooltip_rows, padded_linear_domain, place_scatter_labels, workload_name,
 };
 use gpui_kit::component::plot::label::{PlotLabel, TEXT_SIZE, Text, measure_text_width};
 use gpui_kit::component::plot::scale::{Scale, ScaleLinear};
@@ -10,6 +11,7 @@ use gpui_kit::component::plot::tooltip::{CrossLine, Dot, Tooltip, TooltipState};
 use gpui_kit::component::plot::{AxisLabelSide, AxisText, Grid, IntoPlot, Plot, PlotAxis};
 use gpui_kit::component::*;
 use gpui_kit::*;
+use std::sync::Arc;
 
 const PLOT_TOP_PAD: f32 = 16.0;
 const PLOT_RIGHT_PAD: f32 = 24.0;
@@ -22,8 +24,11 @@ const SNAP_RADIUS_PX: f32 = 64.0;
 #[derive(IntoPlot)]
 pub struct EfficiencyScatterPlot {
     id: ElementId,
-    model: EfficiencyScatterModel,
-    x_axis: ScatterXAxis,
+    model: Arc<EfficiencyScatterModel>,
+    plottable: Vec<(usize, f64, f64)>,
+    domains: Option<((f64, f64), (f64, f64))>,
+    x_ticks: Vec<(f64, SharedString)>,
+    y_ticks: Vec<(f64, SharedString)>,
     y_axis_gutter: f32,
     lang: Lang,
 }
@@ -31,53 +36,61 @@ pub struct EfficiencyScatterPlot {
 impl EfficiencyScatterPlot {
     pub fn new(
         id: impl Into<ElementId>,
-        model: EfficiencyScatterModel,
+        model: Arc<EfficiencyScatterModel>,
         x_axis: ScatterXAxis,
         lang: Lang,
     ) -> Self {
-        Self {
-            id: id.into(),
-            model,
-            x_axis,
-            y_axis_gutter: MIN_Y_GUTTER,
-            lang,
-        }
-    }
-
-    fn plottable_points(&self) -> Vec<(usize, f64, f64)> {
-        self.model
+        let plottable: Vec<(usize, f64, f64)> = model
             .points
             .iter()
             .enumerate()
             .filter_map(|(idx, pt)| {
-                let x = self.x_axis.extract(pt)?;
+                let x = x_axis.extract(pt)?;
                 (x.is_finite() && pt.normalized_score.is_finite()).then_some((
                     idx,
                     x,
                     pt.normalized_score,
                 ))
             })
-            .collect()
-    }
+            .collect();
 
-    fn domains(&self, pts: &[(usize, f64, f64)]) -> Option<((f64, f64), (f64, f64))> {
-        if pts.is_empty() {
-            return None;
+        let domains = if plottable.is_empty() {
+            None
+        } else {
+            let mut x_lo = f64::INFINITY;
+            let mut x_hi = f64::NEG_INFINITY;
+            let mut y_lo = f64::INFINITY;
+            let mut y_hi = f64::NEG_INFINITY;
+            for &(_, x, y) in &plottable {
+                x_lo = x_lo.min(x);
+                x_hi = x_hi.max(x);
+                y_lo = y_lo.min(y);
+                y_hi = y_hi.max(y);
+            }
+            Some((
+                padded_linear_domain(x_lo, x_hi, 0.18, false),
+                padded_linear_domain(y_lo, y_hi, 0.18, false),
+            ))
+        };
+
+        let (x_ticks, y_ticks) = match domains {
+            Some(((x_lo, x_hi), (y_lo, y_hi))) => (
+                Self::build_ticks(x_lo, x_hi, x_axis.unit_symbol()),
+                Self::build_ticks(y_lo, y_hi, ""),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+
+        Self {
+            id: id.into(),
+            model,
+            plottable,
+            domains,
+            x_ticks,
+            y_ticks,
+            y_axis_gutter: MIN_Y_GUTTER,
+            lang,
         }
-        let mut x_lo = f64::INFINITY;
-        let mut x_hi = f64::NEG_INFINITY;
-        let mut y_lo = f64::INFINITY;
-        let mut y_hi = f64::NEG_INFINITY;
-        for &(_, x, y) in pts {
-            x_lo = x_lo.min(x);
-            x_hi = x_hi.max(x);
-            y_lo = y_lo.min(y);
-            y_hi = y_hi.max(y);
-        }
-        Some((
-            padded_linear_domain(x_lo, x_hi, 0.18, false),
-            padded_linear_domain(y_lo, y_hi, 0.18, false),
-        ))
     }
 
     fn plot_rect(&self, bounds: Bounds<Pixels>) -> (f32, f32, f32, f32) {
@@ -111,12 +124,12 @@ impl Plot for EfficiencyScatterPlot {
         window: &mut Window,
         _cx: &mut App,
     ) -> Vec<AnyElement> {
-        let pts = self.plottable_points();
-        let Some((_, (y_lo, y_hi))) = self.domains(&pts) else {
+        if self.y_ticks.is_empty() {
             return vec![];
-        };
+        }
         let font_size = px(TEXT_SIZE);
-        let max_w = Self::build_ticks(y_lo, y_hi, "")
+        let max_w = self
+            .y_ticks
             .iter()
             .map(|(_, lbl)| measure_text_width(lbl, font_size, window))
             .fold(0.0_f32, f32::max);
@@ -125,8 +138,7 @@ impl Plot for EfficiencyScatterPlot {
     }
 
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-        let pts = self.plottable_points();
-        let Some(((x_lo, x_hi), (y_lo, y_hi))) = self.domains(&pts) else {
+        let Some(((x_lo, x_hi), (y_lo, y_hi))) = self.domains else {
             return;
         };
         let (left, right, top, bottom) = self.plot_rect(bounds);
@@ -141,22 +153,21 @@ impl Plot for EfficiencyScatterPlot {
         let bg = cx.theme().background;
         let success = cx.theme().success;
 
-        // Top-left sweet spot quadrant shading (lower power/temp + higher score)
+        // Top-left sweet spot quadrant shading (lower power/temp + higher score).
         let sweet_bounds = Bounds::new(
             bounds.origin + point(px(left), px(top)),
             size(px(plot_w * 0.5), px(plot_h * 0.5)),
         );
         window.paint_quad(fill(sweet_bounds, success.opacity(0.06)));
 
-        let x_ticks = Self::build_ticks(x_lo, x_hi, self.x_axis.unit_symbol());
-        let y_ticks = Self::build_ticks(y_lo, y_hi, "");
-
-        // Background dashed grid
-        let grid_xs: Vec<Pixels> = x_ticks
+        // Solid low-opacity grid lines (~10 quads instead of ~1,200 dashed quads).
+        let grid_xs: Vec<Pixels> = self
+            .x_ticks
             .iter()
             .filter_map(|(v, _)| x_scale.tick(v).map(|x| px(x - left)))
             .collect();
-        let grid_ys: Vec<Pixels> = y_ticks
+        let grid_ys: Vec<Pixels> = self
+            .y_ticks
             .iter()
             .filter_map(|(v, _)| y_scale.tick(v).map(|y| px(y - top)))
             .collect();
@@ -167,19 +178,19 @@ impl Plot for EfficiencyScatterPlot {
         Grid::new()
             .x(grid_xs)
             .y(grid_ys)
-            .stroke(chart_grid)
-            .dash_array(&[px(3.0), px(3.0)])
+            .stroke(chart_grid.opacity(0.45))
             .paint(&grid_bounds, window);
 
-        // X and Y axes
-        let x_axis_labels: Vec<AxisText> = x_ticks
+        // X and Y axes.
+        let x_axis_labels: Vec<AxisText> = self
+            .x_ticks
             .iter()
             .enumerate()
             .filter_map(|(i, (v, lbl))| {
                 let tick = x_scale.tick(v)? - left;
                 let align = if i == 0 {
                     TextAlign::Left
-                } else if i + 1 == x_ticks.len() {
+                } else if i + 1 == self.x_ticks.len() {
                     TextAlign::Right
                 } else {
                     TextAlign::Center
@@ -197,7 +208,8 @@ impl Plot for EfficiencyScatterPlot {
             .x_label(x_axis_labels)
             .paint(&x_axis_bounds, window, cx);
 
-        let y_axis_labels: Vec<AxisText> = y_ticks
+        let y_axis_labels: Vec<AxisText> = self
+            .y_ticks
             .iter()
             .filter_map(|(v, lbl)| {
                 let tick = y_scale.tick(v)?;
@@ -212,25 +224,20 @@ impl Plot for EfficiencyScatterPlot {
             .y_label(y_axis_labels)
             .paint(&bounds, window, cx);
 
-        // Sweet spot hint + scatter point dots and labels
-        let mut labels = vec![
-            Text::new(
-                t(self.lang, "Sweet spot"),
-                point(px(left + 8.0), px(top + 6.0)),
-                success,
-            )
-            .font_size(px(10.0)),
-        ];
-
+        // Paint dots and collect screen-space coords for collision-free label placement.
         let radius = DOT_DIAMETER * 0.5;
-        for &(orig_idx, x_val, y_val) in &pts {
+        let label_font = px(10.0);
+        let mut label_inputs: Vec<(f32, f32, f32)> = Vec::with_capacity(self.plottable.len());
+        let mut label_texts: Vec<SharedString> = Vec::with_capacity(self.plottable.len());
+
+        for &(orig_idx, x_val, y_val) in &self.plottable {
             let (Some(px_x), Some(px_y)) = (x_scale.tick(&x_val), y_scale.tick(&y_val)) else {
                 continue;
             };
             let pt = &self.model.points[orig_idx];
             let color = hex_hsla(pt.color_hex);
 
-            // Soft halo + crisp circle marker
+            // Soft halo + crisp circle marker.
             let halo_size = DOT_DIAMETER + 8.0;
             window.paint_quad(quad(
                 Bounds::new(
@@ -255,21 +262,32 @@ impl Plot for EfficiencyScatterPlot {
                 BorderStyle::default(),
             ));
 
-            let near_right = px_x > right - 120.0;
-            let label_x = if near_right { px_x - 10.0 } else { px_x + 10.0 };
-            let align = if near_right {
-                TextAlign::Right
-            } else {
-                TextAlign::Left
+            let short = SharedString::from(ellipsize(&pt.batch_label, 20));
+            let w = measure_text_width(&short, label_font, window);
+            label_inputs.push((px_x, px_y, w));
+            label_texts.push(short);
+        }
+
+        let placements = place_scatter_labels(&label_inputs, (left, right, top, bottom));
+        let mut labels = Vec::with_capacity(1 + placements.len());
+        labels.push(
+            Text::new(
+                t(self.lang, "Sweet spot"),
+                point(px(left + 8.0), px(top + 6.0)),
+                success,
+            )
+            .font_size(label_font),
+        );
+        for (text, placed) in label_texts.into_iter().zip(placements) {
+            let align = match placed.align {
+                ScatterLabelAlign::Left => TextAlign::Left,
+                ScatterLabelAlign::Center => TextAlign::Center,
+                ScatterLabelAlign::Right => TextAlign::Right,
             };
             labels.push(
-                Text::new(
-                    ellipsize(&pt.batch_label, 20),
-                    point(px(label_x), px(px_y - 5.0)),
-                    fg,
-                )
-                .font_size(px(10.0))
-                .align(align),
+                Text::new(text, point(px(placed.x), px(placed.y)), fg)
+                    .font_size(label_font)
+                    .align(align),
             );
         }
 
@@ -286,8 +304,7 @@ impl Plot for EfficiencyScatterPlot {
         bounds: Bounds<Pixels>,
         _cx: &App,
     ) -> Option<TooltipState> {
-        let pts = self.plottable_points();
-        let ((x_lo, x_hi), (y_lo, y_hi)) = self.domains(&pts)?;
+        let ((x_lo, x_hi), (y_lo, y_hi)) = self.domains?;
         let (left, right, top, bottom) = self.plot_rect(bounds);
         let cx_px = position.x.as_f32();
         let cy_px = position.y.as_f32();
@@ -299,7 +316,7 @@ impl Plot for EfficiencyScatterPlot {
         let y_scale = ScaleLinear::new([y_lo, y_hi], [bottom, top]);
 
         let mut nearest: Option<(usize, f32, f32, f32)> = None;
-        for &(orig_idx, x_val, y_val) in &pts {
+        for &(orig_idx, x_val, y_val) in &self.plottable {
             let (Some(px_x), Some(px_y)) = (x_scale.tick(&x_val), y_scale.tick(&y_val)) else {
                 continue;
             };
@@ -357,23 +374,19 @@ impl Plot for EfficiencyScatterPlot {
     }
 }
 
-/// Renders the performance vs power/temperature efficiency scatter card.
+/// Renders the performance vs power/temperature efficiency scatter card with a `.cached(...)` plot.
 pub fn render_efficiency_scatter_card(
     lang: Lang,
-    model: EfficiencyScatterModel,
+    model: &EfficiencyScatterModel,
     x_axis: ScatterXAxis,
     axis_toggle: Div,
     pickers: Div,
-    viewport_h: f32,
+    plot_view: Entity<PlotSlotView>,
+    plot_height: f32,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
     let has_x_data = model.points.iter().any(|p| x_axis.extract(p).is_some());
-    let plot_id = SharedString::from(format!(
-        "efficiency-scatter-{}-{}",
-        model.workload_id,
-        x_axis.unit_symbol()
-    ));
 
     let legend_items: Vec<(String, u32)> = model
         .points
@@ -416,11 +429,5 @@ pub fn render_efficiency_scatter_card(
         ));
     }
 
-    let plot = EfficiencyScatterPlot::new(plot_id, model, x_axis, lang);
-    body.child(
-        div()
-            .w_full()
-            .h(px(compute_plot_height(viewport_h)))
-            .child(plot),
-    )
+    body.child(plot_view.cached(cached_box_style(None, plot_height)))
 }

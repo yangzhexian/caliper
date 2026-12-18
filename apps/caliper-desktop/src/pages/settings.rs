@@ -1,6 +1,7 @@
 use crate::app::{CaliperApp, NoticeTone};
 use crate::ui::{Lang, SegmentItem, caption, card, divider, page, page_header, segmented, t, tf};
 use caliper_core::{DataDirSource, LanguagePreference, ThemePreference, app_config_path};
+use caliper_telemetry::PawnIoStatus;
 use caliper_view_logic::language_native_name;
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::Input;
@@ -176,13 +177,17 @@ fn render_permissions(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl In
     let lang = app.lang;
     let is_elevated = app.is_elevated;
     let is_running = app.is_running;
+    let elevation_busy = app.elevation_busy;
     let run_as_admin = app.config.run_as_admin;
+    let pawnio_status = app.pawnio_status;
+    let elevation_notice = app.elevation_notice.clone();
 
     let elevate_btn = (!is_elevated).then(|| {
         Button::new("settings-restart-admin-btn")
             .outline()
             .small()
-            .disabled(is_running)
+            .loading(elevation_busy)
+            .disabled(is_running || elevation_busy)
             .label(t(lang, "Restart as administrator"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.restart_as_administrator(cx);
@@ -191,10 +196,33 @@ fn render_permissions(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl In
 
     let admin_switch = Switch::new("settings-admin-switch")
         .small()
+        .disabled(is_running || elevation_busy)
         .checked(run_as_admin)
         .on_click(cx.listener(|this, checked: &bool, _, cx| {
             this.set_run_as_admin(*checked, cx);
         }));
+
+    let refresh_pawnio_btn = Button::new("settings-refresh-pawnio-btn")
+        .ghost()
+        .small()
+        .label(t(lang, "Refresh"))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.refresh_pawnio_status(cx);
+        }));
+
+    let download_pawnio_btn = matches!(
+        pawnio_status,
+        PawnIoStatus::NotInstalled | PawnIoStatus::ServiceStopped
+    )
+    .then(|| {
+        Button::new("settings-download-pawnio-btn")
+            .outline()
+            .small()
+            .label(t(lang, "Download PawnIO"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_pawnio_download(cx);
+            }))
+    });
 
     let theme = cx.theme();
     let (badge_label, badge_fg, badge_bg, helper_text) = if is_elevated {
@@ -234,7 +262,74 @@ fn render_permissions(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl In
         priv_controls = priv_controls.child(btn);
     }
 
-    card(cx)
+    let (pawnio_badge_text, pawnio_fg, pawnio_bg, pawnio_helper) = match pawnio_status {
+        PawnIoStatus::Ready {
+            major,
+            minor,
+            patch,
+        } => (
+            tf(
+                lang,
+                "PawnIO v{0}.{1}.{2} active",
+                &[&major, &minor, &patch],
+            ),
+            theme.success,
+            theme.success.opacity(0.14),
+            t(
+                lang,
+                "Direct CPU temperature, package power, CCD delta, and motherboard thermal sensors are active.",
+            ),
+        ),
+        PawnIoStatus::NeedsAdmin => (
+            t(lang, "Installed (needs admin)").to_string(),
+            theme.info,
+            theme.info.opacity(0.14),
+            t(
+                lang,
+                "PawnIO driver is installed. Elevate as administrator to read live CPU and motherboard temperatures.",
+            ),
+        ),
+        PawnIoStatus::ServiceStopped => (
+            t(lang, "Driver stopped").to_string(),
+            theme.warning,
+            theme.warning.opacity(0.14),
+            t(
+                lang,
+                "PawnIO service is registered but not running. Repair or reinstall PawnIO to enable direct sensors.",
+            ),
+        ),
+        PawnIoStatus::NotInstalled | PawnIoStatus::Unsupported => (
+            t(lang, "Not installed").to_string(),
+            theme.muted_foreground,
+            theme.muted.opacity(0.5),
+            t(
+                lang,
+                "Install the official signed PawnIO driver (same as Argus) to read CPU and motherboard temperatures directly.",
+            ),
+        ),
+    };
+
+    let pawnio_badge = div()
+        .px_2()
+        .py_0p5()
+        .rounded(px(6.0))
+        .bg(pawnio_bg)
+        .text_xs()
+        .font_medium()
+        .text_color(pawnio_fg)
+        .child(pawnio_badge_text);
+
+    let mut pawnio_controls = div()
+        .h_flex()
+        .items_center()
+        .gap_2()
+        .child(pawnio_badge)
+        .child(refresh_pawnio_btn);
+    if let Some(btn) = download_pawnio_btn {
+        pawnio_controls = pawnio_controls.child(btn);
+    }
+
+    let mut body = card(cx)
         .gap_2()
         .child(caption(t(lang, "Permissions"), cx))
         .child(setting_row(
@@ -245,17 +340,38 @@ fn render_permissions(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl In
         ))
         .child(divider(cx))
         .child(setting_row(
-            t(lang, "Run as administrator on startup"),
+            t(lang, "Run as administrator"),
             Some(
                 t(
                     lang,
-                    "Prompts for Windows UAC automatically when Caliper starts.",
+                    "Triggers Windows UAC immediately and keeps administrator elevation on startup.",
                 )
                 .to_string(),
             ),
             admin_switch,
             cx,
         ))
+        .child(divider(cx))
+        .child(setting_row(
+            t(lang, "Kernel sensor driver (PawnIO)"),
+            Some(pawnio_helper.to_string()),
+            pawnio_controls,
+            cx,
+        ));
+
+    if let Some(ref notice) = elevation_notice {
+        let color = match notice.tone {
+            NoticeTone::Error => theme.danger,
+            NoticeTone::Warning => theme.warning,
+            NoticeTone::Success => theme.success,
+            NoticeTone::Info => theme.muted_foreground,
+        };
+        body = body
+            .child(divider(cx))
+            .child(div().text_xs().text_color(color).child(notice.render(lang)));
+    }
+
+    body
 }
 
 fn render_sources(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {

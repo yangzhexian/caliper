@@ -1,20 +1,20 @@
-use crate::app::{CaliperApp, NoticeTone};
-use crate::charts::multi_line::MultiSeriesLinePlot;
+use crate::app::CaliperApp;
+use crate::charts::views::{cached_box_style, render_mini_sparkline};
 use crate::ui::{
     Lang, caption, card, divider, format_short_timestamp, page, page_header, swatch, t, tf,
 };
 use caliper_core::{BenchmarkBatch, VerificationStatus, WorkloadResult};
 use caliper_view_logic::{
-    DashboardState, TelemetryDimension, batch_scenario_caption, build_live_dimension_chart,
-    compute_dashboard_progress, describe_run_strategy, format_live_value, format_metric_localized,
+    TelemetryDimension, batch_scenario_caption, format_live_value, format_metric_localized,
     format_points_number, live_readings, unit_label, workload_name,
 };
 use gpui_kit::component::button::*;
-use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{IconName, *};
 use gpui_kit::*;
 
-const LIVE_PLOT_HEIGHT: f32 = 220.0;
+pub const LIVE_PLOT_HEIGHT: f32 = 224.0;
+const SPARKLINE_MAX_POINTS: usize = 48;
+const SPARKLINE_HEIGHT: f32 = 22.0;
 
 pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
     let lang = app.lang;
@@ -30,7 +30,8 @@ pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElemen
             Some(render_header_actions(app, cx).into_any_element()),
             cx,
         ))
-        .child(render_progress_card(app, cx))
+        // Isolated 1 Hz progress card view so timer ticks don't invalidate the live plot.
+        .child(app.live_progress_view.clone())
         .child(render_live_sensors_card(app, cx));
 
     if let Some(ref batch) = app.last_completed_batch
@@ -93,92 +94,6 @@ fn render_header_actions(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl
     actions
 }
 
-fn render_progress_card(app: &CaliperApp, cx: &App) -> impl IntoElement {
-    let lang = app.lang;
-    let theme = cx.theme();
-    let progress = compute_dashboard_progress(
-        lang,
-        DashboardState {
-            strategy: app.run_strategy,
-            workload_id: app.run_current_workload.as_deref(),
-            step: app.run_step,
-            total: app.run_total,
-            pass: app.run_pass,
-            elapsed_ms: app.run_elapsed_ms,
-            running: app.is_running,
-            completed: app.run_completed,
-        },
-    );
-    let preset_iters = app
-        .selected_preset_id
-        .as_deref()
-        .and_then(|pid| app.custom_presets.iter().find(|p| p.id == pid))
-        .map_or(app.config.default_iterations, |p| p.default_iterations);
-    let strategy_text = describe_run_strategy(lang, app.run_strategy, preset_iters);
-
-    let mut meta = div().h_flex().flex_wrap().items_center().gap_3().text_xs();
-    meta = meta.child(
-        div()
-            .text_color(theme.muted_foreground)
-            .child(strategy_text),
-    );
-    if let Some(pass_lbl) = progress.pass_label {
-        meta = meta.child(
-            div()
-                .font_medium()
-                .text_color(theme.foreground)
-                .child(pass_lbl),
-        );
-    }
-    if !progress.step_label.is_empty() {
-        meta = meta.child(
-            div()
-                .text_color(theme.muted_foreground)
-                .child(progress.step_label),
-        );
-    }
-    meta = meta.child(
-        div()
-            .font_medium()
-            .text_color(theme.foreground)
-            .child(progress.time_label),
-    );
-    if let Some(rem) = progress.remaining_label {
-        meta = meta.child(div().text_color(theme.muted_foreground).child(rem));
-    }
-
-    let mut body = card(cx)
-        .gap_3()
-        .child(
-            div()
-                .h_flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(theme.foreground)
-                        .child(progress.status_text),
-                )
-                .child(meta),
-        )
-        .child(Progress::new("dash-progress-bar").value(progress.percent));
-
-    for notice in &app.run_notices {
-        let color = match notice.tone {
-            NoticeTone::Error => theme.danger,
-            NoticeTone::Warning => theme.warning,
-            NoticeTone::Success => theme.success,
-            NoticeTone::Info => theme.muted_foreground,
-        };
-        body = body.child(div().text_xs().text_color(color).child(notice.render(lang)));
-    }
-    body
-}
-
 fn render_live_sensors_card(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
     let lang = app.lang;
 
@@ -208,9 +123,7 @@ fn render_live_sensors_card(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> i
                 cx,
             ))
             .into_any_element()
-    } else if let Some(model) =
-        build_live_dimension_chart(lang, &app.live_buffer, app.dashboard_dimension)
-    {
+    } else if let Some(model) = app.cached_live_chart_model() {
         let unit = unit_label(lang, &model.unit_symbol);
         let mut legend = div().h_flex().flex_wrap().items_center().gap_4();
         for s in &model.series {
@@ -234,9 +147,6 @@ fn render_live_sensors_card(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> i
             }
             legend = legend.child(item);
         }
-
-        let plot_id = SharedString::from(format!("dash-live-plot-{}", model.workload_id));
-        let plot = MultiSeriesLinePlot::new(plot_id, model, None, lang);
 
         div()
             .v_flex()
@@ -263,7 +173,11 @@ fn render_live_sensors_card(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> i
                     )
                     .child(legend),
             )
-            .child(div().w_full().h(px(LIVE_PLOT_HEIGHT)).child(plot))
+            .child(
+                app.live_plot_view
+                    .clone()
+                    .cached(cached_box_style(None, LIVE_PLOT_HEIGHT)),
+            )
             .into_any_element()
     } else {
         div()
@@ -302,8 +216,21 @@ fn render_dimension_tile(
     let readings = live_readings(&app.live_buffer, dim);
     let has_samples = !app.live_buffer.is_empty();
 
+    // Pick the primary available reading for the KPI sparkline (e.g. CPU or first active channel).
+    let sparkline = readings
+        .iter()
+        .find(|r| r.available())
+        .map(|r| {
+            (
+                app.live_buffer
+                    .sparkline_values(r.metric, SPARKLINE_MAX_POINTS),
+                r.metric.component().color_hex(),
+            )
+        })
+        .filter(|(vals, _)| vals.len() >= 2);
+
     let mut rows = div().v_flex().gap_1p5();
-    for reading in readings {
+    for (r_idx, reading) in readings.iter().enumerate() {
         let comp = reading.metric.component();
         let current_text = if reading.available() {
             format_live_value(reading.metric, reading.current)
@@ -320,11 +247,26 @@ fn render_dimension_tile(
             )
         });
 
-        let mut line = div()
+        let val_el = if r_idx == 0 && reading.available() {
+            div()
+                .text_base()
+                .font_semibold()
+                .text_color(fg)
+                .child(current_text)
+        } else {
+            div()
+                .text_sm()
+                .font_semibold()
+                .text_color(if reading.available() { fg } else { muted })
+                .child(current_text)
+        };
+
+        let line = div()
             .h_flex()
             .items_center()
             .justify_between()
             .gap_2()
+            .min_w_0()
             .child(
                 div()
                     .h_flex()
@@ -346,22 +288,15 @@ fn render_dimension_tile(
                     .flex_none()
                     .items_baseline()
                     .gap_1p5()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(if reading.available() { fg } else { muted })
-                            .child(current_text),
-                    )
+                    .child(val_el)
                     .children(
                         peak_text.map(|p| div().text_size(px(11.0)).text_color(muted).child(p)),
                     ),
             );
-        line = line.min_w_0();
         rows = rows.child(line);
     }
 
-    let tile = div()
+    let mut tile = div()
         .id(("dash-dim-tile", idx))
         .v_flex()
         .flex_1()
@@ -381,9 +316,12 @@ fn render_dimension_tile(
         )
         .child(rows)
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.dashboard_dimension = dim;
-            cx.notify();
+            this.set_dashboard_dimension(dim, cx);
         }));
+
+    if let Some((vals, color_hex)) = sparkline {
+        tile = tile.child(render_mini_sparkline(vals, color_hex, SPARKLINE_HEIGHT));
+    }
 
     if active {
         tile.bg(primary.opacity(0.08))

@@ -34,6 +34,7 @@ const SOURCES: &[(&str, &str)] = &[
         "charts/capability_radar.rs",
         include_str!("charts/capability_radar.rs"),
     ),
+    ("charts/views.rs", include_str!("charts/views.rs")),
     (
         "components/hardware_diff_drawer.rs",
         include_str!("components/hardware_diff_drawer.rs"),

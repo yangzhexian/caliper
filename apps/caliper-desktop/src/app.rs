@@ -1,3 +1,6 @@
+use crate::charts::views::{
+    LiveProgressState, LiveProgressView, PlotSlot, PlotSlotKey, PlotSlotView,
+};
 use crate::components;
 use crate::pages;
 use crate::runner::{RunEvent, RunRequest, RunTarget, spawn_scenario_run};
@@ -9,21 +12,32 @@ use caliper_core::{
     import_legacy_batches, legacy_data_dir, load_app_config, resolve_data_dir, save_app_config,
 };
 use caliper_telemetry::{
-    ARGUS_HIST_SOURCE, CorrelateOptions, ElevationError, batch_time_window_utc,
-    build_relaunch_args, collect_hardware_fingerprint, correlate_batch_telemetry,
-    default_argus_history_dir, find_argus_hist_files_for_window, is_process_elevated,
-    merge_telemetry_streams, parse_argus_hist_file, relaunch_as_administrator,
+    ARGUS_HIST_SOURCE, CorrelateOptions, ElevationError, PAWNIO_DOWNLOAD_URL, PawnIoStatus,
+    batch_time_window_utc, build_relaunch_args, capture_foreground_hwnd,
+    collect_hardware_fingerprint, correlate_batch_telemetry, default_argus_history_dir,
+    find_argus_hist_files_for_window, is_process_elevated, merge_telemetry_streams,
+    open_external_url, parse_argus_hist_file, probe_pawnio_status,
+    relaunch_as_administrator_with_hwnd,
 };
+use caliper_view_logic::layout::CARD_PADDING_X;
 use caliper_view_logic::{
-    ExportThemePreference, ExportWriteSummary, LiveTelemetryBuffer, PresetFormInput,
-    PresetValidationError, ReportFormat, ReportInput, ReportOptions, ScatterXAxis, SensorComponent,
-    TITLE_BAR_HEIGHT, TelemetryDimension, batch_scenario_key, collect_unique_tags,
-    current_export_timestamp_utc, default_export_target, equalize_preset_weights, export_format,
-    export_markdown, format_tags, live_buffer_from_stream, metric_available,
-    normalize_optional_setting, parse_cooldown_ms, parse_rounds_input, parse_stress_minutes_input,
-    parse_tags, pick_quick_compare_baseline, resolve_batch_label, sample_telemetry_streams,
-    sample_tuning_batches, scenario_title, step_editable_weight, template_from_builtin_scenario,
-    trf, unique_clone_preset_name, validate_and_build_preset, weights_to_editable_points,
+    DashboardState, EfficiencyScatterModel, ExportThemePreference, ExportWriteSummary,
+    GroupedBarChartModel, LiveTelemetryBuffer, MultiBatchLineChartModel, PresetFormInput,
+    PresetValidationError, RadarAxis, RadarAxisLeader, RadarChartModel, ReportFormat, ReportInput,
+    ReportOptions, ScatterXAxis, SensorComponent, TITLE_BAR_HEIGHT, TelemetryDimension,
+    ThermalComparisonModel, TimedTelemetrySample, WorkloadOption, batch_scenario_key,
+    build_capability_radar, build_dense_series_grid, build_efficiency_scatter,
+    build_live_dimension_chart, build_series_line_chart, build_stable_grouped_bar_chart,
+    build_telemetry_timeline_chart_preparsed, build_thermal_comparison_preparsed,
+    collect_unique_tags, compute_dashboard_progress, compute_plot_height, compute_radar_layout,
+    current_export_timestamp_utc, default_export_target, describe_run_strategy,
+    equalize_preset_weights, export_format, export_markdown, format_tags, list_curve_workloads,
+    list_scatter_workloads, live_buffer_from_stream, metric_available_preparsed,
+    normalize_optional_setting, page_content_width, parse_cooldown_ms, parse_rounds_input,
+    parse_stress_minutes_input, parse_tags, pick_quick_compare_baseline, preparse_telemetry_stream,
+    resolve_batch_label, sample_telemetry_streams, sample_tuning_batches, scenario_title,
+    step_editable_weight, summarize_radar_leaders, template_from_builtin_scenario, tr, trf,
+    unique_clone_preset_name, validate_and_build_preset, weights_to_editable_points,
     write_report_bundle_atomic,
 };
 use caliper_workloads::RunConfig;
@@ -41,6 +55,7 @@ use std::time::Instant;
 pub const MIN_COMPARE_BATCHES: usize = 2;
 pub const MAX_COMPARE_BATCHES: usize = 6;
 const DEFAULT_COMPARE_COUNT: usize = 4;
+const MAX_CACHED_TELEMETRY_BATCHES: usize = 12;
 
 const PRIMARY_NAV_ITEMS: [(&str, IconName, ActiveTab); 3] = [
     ("nav-run", IconName::Play, ActiveTab::Run),
@@ -209,6 +224,67 @@ enum SmokePresets {
     Empty,
 }
 
+/// Cached telemetry stream with pre-parsed timestamps and LRU tracking to bound memory use.
+pub struct CachedTelemetryStream {
+    pub raw: Vec<TelemetrySample>,
+    pub timed: Arc<[TimedTelemetrySample]>,
+    last_used_seq: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct CompareCacheKey {
+    batches_rev: u64,
+    using_sample: bool,
+    selected_ids: Vec<String>,
+    baseline_id: Option<String>,
+    mode: CompareChartMode,
+    curve_workload: Option<String>,
+    scatter_workload: Option<String>,
+    thermal_dimension: TelemetryDimension,
+    thermal_component: SensorComponent,
+    lang: Lang,
+}
+
+/// Precomputed dense `[series_idx][tick_idx]` value grid shared via `Arc`.
+pub type DenseSeriesGrid = Arc<[Vec<Option<f64>>]>;
+/// Cached multi-series line chart model paired with its O(1) dense value grid.
+pub type CachedLineChart = (Arc<MultiBatchLineChartModel>, DenseSeriesGrid);
+
+/// Revision-cached Compare view models shared via `Arc` so mouse-move hover frames never re-run
+/// `compare_batches`, batch cloning, or RFC-3339 telemetry timestamp parsing.
+pub struct CompareViewCache {
+    key: CompareCacheKey,
+    pub rev: u64,
+    pub selected: Arc<[BenchmarkBatch]>,
+    pub baseline_id: String,
+    pub report: Option<Arc<ComparisonReport>>,
+    pub grouped_bar: Option<Arc<GroupedBarChartModel>>,
+    pub thermal_comparison: Option<Arc<ThermalComparisonModel>>,
+    pub thermal_component_available: Vec<bool>,
+    pub thermal_timeline: Option<CachedLineChart>,
+    pub curve_workloads: Vec<WorkloadOption>,
+    pub active_curve_workload: Option<String>,
+    pub multi_line: Option<CachedLineChart>,
+    pub radar: Option<(Arc<RadarChartModel>, Vec<RadarAxisLeader>)>,
+    pub scatter_workloads: Vec<WorkloadOption>,
+    pub active_scatter_workload: Option<String>,
+    pub scatter: Option<Arc<EfficiencyScatterModel>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LiveChartCacheKey {
+    live_rev: u64,
+    dimension: TelemetryDimension,
+    lang: Lang,
+}
+
+struct LiveChartCache {
+    key: LiveChartCacheKey,
+    rev: u64,
+    model: Option<Arc<MultiBatchLineChartModel>>,
+    dense_ys: Option<DenseSeriesGrid>,
+}
+
 pub struct CaliperApp {
     pub active_tab: ActiveTab,
     pub lang: Lang,
@@ -216,18 +292,25 @@ pub struct CaliperApp {
     pub data_dir_source: DataDirSource,
     launch_data_dir: Option<PathBuf>,
     pub is_elevated: bool,
+    pub pawnio_status: PawnIoStatus,
+    pub elevation_busy: bool,
     pub elevation_notice: Option<Notice>,
+    _elevation_task: Option<Task<()>>,
+    _pawnio_probe_task: Option<Task<()>>,
     pub legacy_dir: Option<PathBuf>,
     pub legacy_batch_count: usize,
     pub config: AppConfig,
     pub hardware: HardwareFingerprint,
     pub hardware_ready: bool,
     pub persisted_batches: Vec<BenchmarkBatch>,
+    batches_rev: u64,
     pub viewport_w: f32,
     pub viewport_h: f32,
     sample_batches: Vec<BenchmarkBatch>,
     sample_telemetry_cache: BTreeMap<String, Vec<TelemetrySample>>,
-    pub telemetry_stream_cache: HashMap<String, Vec<TelemetrySample>>,
+    sample_timed_telemetry_cache: BTreeMap<String, Arc<[TimedTelemetrySample]>>,
+    telemetry_stream_cache: HashMap<String, CachedTelemetryStream>,
+    telemetry_lru_seq: u64,
     pub selected_compare_ids: Vec<String>,
     pub baseline_batch_id: Option<String>,
     pub force_sample_preview: bool,
@@ -237,6 +320,14 @@ pub struct CaliperApp {
     pub scatter_x_axis: ScatterXAxis,
     pub thermal_dimension: TelemetryDimension,
     pub thermal_component: SensorComponent,
+    compare_cache: Option<CompareViewCache>,
+    compare_cache_rev: u64,
+    pub compare_plot_view: Entity<PlotSlotView>,
+    pub live_plot_view: Entity<PlotSlotView>,
+    pub live_progress_view: Entity<LiveProgressView>,
+    live_buffer_rev: u64,
+    live_chart_cache: Option<LiveChartCache>,
+    live_chart_rev: u64,
 
     pub custom_presets: Vec<CustomPreset>,
     pub selected_preset_id: Option<String>,
@@ -357,6 +448,14 @@ impl CaliperApp {
         let custom_presets = PresetStore::open(&data_dir).list().unwrap_or_default();
         let sample_batches = sample_tuning_batches();
         let sample_telemetry_cache = sample_telemetry_streams();
+        let sample_timed_telemetry_cache: BTreeMap<String, Arc<[TimedTelemetrySample]>> =
+            sample_telemetry_cache
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::from(preparse_telemetry_stream(v))))
+                .collect();
+        let compare_plot_view = cx.new(|_| PlotSlotView::new());
+        let live_plot_view = cx.new(|_| PlotSlotView::new());
+        let live_progress_view = cx.new(|_| LiveProgressView::new());
 
         let label_input = input(
             window,
@@ -416,13 +515,14 @@ impl CaliperApp {
         });
 
         let hardware_task = cx.spawn(async move |this, cx| {
-            let detected = cx
+            let (detected, pawnio) = cx
                 .background_executor()
-                .spawn(async move { collect_hardware_fingerprint() })
+                .spawn(async move { (collect_hardware_fingerprint(), probe_pawnio_status()) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.hardware = detected;
                 app.hardware_ready = true;
+                app.pawnio_status = pawnio;
                 cx.notify();
             });
         });
@@ -451,7 +551,11 @@ impl CaliperApp {
             data_dir_source: resolution.source,
             launch_data_dir,
             is_elevated,
+            pawnio_status: PawnIoStatus::NotInstalled,
+            elevation_busy: false,
             elevation_notice: None,
+            _elevation_task: None,
+            _pawnio_probe_task: None,
             legacy_dir,
             legacy_batch_count,
             run_mode,
@@ -460,11 +564,14 @@ impl CaliperApp {
             hardware,
             hardware_ready: false,
             persisted_batches,
+            batches_rev: 1,
             viewport_w: 1280.0,
             viewport_h: 800.0,
             sample_batches,
             sample_telemetry_cache,
+            sample_timed_telemetry_cache,
             telemetry_stream_cache: HashMap::new(),
+            telemetry_lru_seq: 0,
             selected_compare_ids: Vec::new(),
             baseline_batch_id: None,
             force_sample_preview: false,
@@ -474,6 +581,14 @@ impl CaliperApp {
             scatter_x_axis: ScatterXAxis::AvgPowerW,
             thermal_dimension: TelemetryDimension::Temperature,
             thermal_component: SensorComponent::Cpu,
+            compare_cache: None,
+            compare_cache_rev: 0,
+            compare_plot_view,
+            live_plot_view,
+            live_progress_view,
+            live_buffer_rev: 0,
+            live_chart_cache: None,
+            live_chart_rev: 0,
             custom_presets,
             selected_preset_id,
             label_input,
@@ -608,12 +723,79 @@ impl CaliperApp {
                 } else {
                     self.telemetry_stream_cache
                         .get(&batch.id)
-                        .map(Vec::as_slice)
+                        .map(|entry| entry.raw.as_slice())
                         .unwrap_or(&[])
                 };
                 (batch, slice)
             })
             .collect()
+    }
+
+    /// Returns cached pre-parsed telemetry streams (zero RFC-3339 parsing on render/hover).
+    fn cached_timed_telemetry_streams<'a>(
+        &'a self,
+        selected: &'a [BenchmarkBatch],
+        using_sample: bool,
+    ) -> Vec<(&'a BenchmarkBatch, &'a [TimedTelemetrySample])> {
+        selected
+            .iter()
+            .map(|batch| {
+                let slice: &[TimedTelemetrySample] = if using_sample {
+                    self.sample_timed_telemetry_cache
+                        .get(&batch.id)
+                        .map(|a| a.as_ref())
+                        .unwrap_or(&[])
+                } else {
+                    self.telemetry_stream_cache
+                        .get(&batch.id)
+                        .map(|entry| entry.timed.as_ref())
+                        .unwrap_or(&[])
+                };
+                (batch, slice)
+            })
+            .collect()
+    }
+
+    pub fn compare_cache(&self) -> Option<&CompareViewCache> {
+        self.compare_cache.as_ref()
+    }
+
+    pub fn cached_live_chart_model(&self) -> Option<&Arc<MultiBatchLineChartModel>> {
+        self.live_chart_cache.as_ref()?.model.as_ref()
+    }
+
+    fn bump_batches_rev(&mut self) {
+        self.batches_rev = self.batches_rev.wrapping_add(1).max(1);
+    }
+
+    fn insert_telemetry_cache_entry(&mut self, id: String, raw: Vec<TelemetrySample>) {
+        self.telemetry_lru_seq = self.telemetry_lru_seq.wrapping_add(1);
+        let seq = self.telemetry_lru_seq;
+        let timed = Arc::from(preparse_telemetry_stream(&raw));
+        self.telemetry_stream_cache.insert(
+            id,
+            CachedTelemetryStream {
+                raw,
+                timed,
+                last_used_seq: seq,
+            },
+        );
+        self.evict_telemetry_cache_lru();
+    }
+
+    fn evict_telemetry_cache_lru(&mut self) {
+        while self.telemetry_stream_cache.len() > MAX_CACHED_TELEMETRY_BATCHES {
+            let victim = self
+                .telemetry_stream_cache
+                .iter()
+                .filter(|(id, _)| !self.selected_compare_ids.iter().any(|s| s == *id))
+                .min_by_key(|(_, entry)| entry.last_used_seq)
+                .map(|(id, _)| id.clone());
+            let Some(victim_id) = victim else {
+                break;
+            };
+            self.telemetry_stream_cache.remove(&victim_id);
+        }
     }
 
     fn sync_compare_selection(&mut self) {
@@ -645,11 +827,15 @@ impl CaliperApp {
     }
 
     fn ensure_telemetry_cached_for(&mut self, batch_ids: &[String]) {
-        let missing: Vec<String> = batch_ids
-            .iter()
-            .filter(|id| !self.telemetry_stream_cache.contains_key(*id))
-            .cloned()
-            .collect();
+        let mut missing = Vec::new();
+        for id in batch_ids {
+            if let Some(entry) = self.telemetry_stream_cache.get_mut(id) {
+                self.telemetry_lru_seq = self.telemetry_lru_seq.wrapping_add(1);
+                entry.last_used_seq = self.telemetry_lru_seq;
+            } else {
+                missing.push(id.clone());
+            }
+        }
         if missing.is_empty() {
             return;
         }
@@ -658,8 +844,365 @@ impl CaliperApp {
         };
         for id in missing {
             let samples = store.load_telemetry_stream(&id).unwrap_or_default();
-            self.telemetry_stream_cache.insert(id, samples);
+            self.insert_telemetry_cache_entry(id, samples);
         }
+    }
+
+    /// Rebuilds the revision-keyed [`CompareViewCache`] only when inputs changed, eliminating
+    /// per-frame batch cloning, `compare_batches`, and timestamp parsing during chart hovers.
+    fn ensure_compare_cache(&mut self) {
+        let (_, using_sample) = self.compare_pool();
+        let key = CompareCacheKey {
+            batches_rev: self.batches_rev,
+            using_sample,
+            selected_ids: self.selected_compare_ids.clone(),
+            baseline_id: self.baseline_batch_id.clone(),
+            mode: self.compare_chart_mode,
+            curve_workload: self.selected_curve_workload.clone(),
+            scatter_workload: self.selected_scatter_workload.clone(),
+            thermal_dimension: self.thermal_dimension,
+            thermal_component: self.thermal_component,
+            lang: self.lang,
+        };
+        if self.compare_cache.as_ref().is_some_and(|c| c.key == key) {
+            return;
+        }
+
+        let (selected_vec, using_sample) = self.selected_compare_batches();
+        let baseline_id = self
+            .active_baseline_id(&selected_vec)
+            .unwrap_or_default()
+            .to_string();
+        let report = if !baseline_id.is_empty() {
+            compare_batches(&selected_vec, &baseline_id).map(Arc::new)
+        } else {
+            None
+        };
+
+        let mut grouped_bar = None;
+        let mut thermal_comparison = None;
+        let mut thermal_component_available = Vec::new();
+        let mut thermal_timeline = None;
+        let mut curve_workloads = Vec::new();
+        let mut active_curve_workload = None;
+        let mut multi_line = None;
+        let mut radar = None;
+        let mut scatter_workloads = Vec::new();
+        let mut active_scatter_workload = None;
+        let mut scatter = None;
+
+        if let Some(ref rep) = report {
+            match self.compare_chart_mode {
+                CompareChartMode::GroupedBar => {
+                    grouped_bar =
+                        Some(Arc::new(build_stable_grouped_bar_chart(rep, &selected_vec)));
+                }
+                CompareChartMode::Thermals => {
+                    let timed_streams =
+                        self.cached_timed_telemetry_streams(&selected_vec, using_sample);
+                    thermal_comparison = Some(Arc::new(build_thermal_comparison_preparsed(
+                        &timed_streams,
+                        &baseline_id,
+                    )));
+                    let dim = self.thermal_dimension;
+                    let metrics = dim.metrics();
+                    let active_metric =
+                        dim.metric_for(self.thermal_component).unwrap_or(metrics[0]);
+                    thermal_component_available = metrics
+                        .iter()
+                        .map(|&m| metric_available_preparsed(&timed_streams, None, m))
+                        .collect();
+                    thermal_timeline = build_telemetry_timeline_chart_preparsed(
+                        &timed_streams,
+                        None,
+                        active_metric,
+                    )
+                    .map(|m| {
+                        let dense = Arc::from(build_dense_series_grid(&m));
+                        (Arc::new(m), dense)
+                    });
+                }
+                CompareChartMode::MultiLine => {
+                    curve_workloads = list_curve_workloads(&selected_vec);
+                    active_curve_workload = self
+                        .selected_curve_workload
+                        .as_ref()
+                        .filter(|wid| curve_workloads.iter().any(|w| &w.workload_id == *wid))
+                        .cloned()
+                        .or_else(|| curve_workloads.first().map(|w| w.workload_id.clone()));
+                    multi_line = active_curve_workload
+                        .as_deref()
+                        .and_then(|wid| build_series_line_chart(&selected_vec, wid))
+                        .map(|m| {
+                            let dense = Arc::from(build_dense_series_grid(&m));
+                            (Arc::new(m), dense)
+                        });
+                }
+                CompareChartMode::Radar => {
+                    let model = build_capability_radar(rep);
+                    let leaders = summarize_radar_leaders(&model);
+                    radar = Some((Arc::new(model), leaders));
+                }
+                CompareChartMode::Scatter => {
+                    scatter_workloads = list_scatter_workloads(&selected_vec);
+                    active_scatter_workload = self
+                        .selected_scatter_workload
+                        .as_ref()
+                        .filter(|wid| scatter_workloads.iter().any(|w| &w.workload_id == *wid))
+                        .cloned()
+                        .or_else(|| scatter_workloads.first().map(|w| w.workload_id.clone()));
+                    scatter = active_scatter_workload
+                        .as_deref()
+                        .and_then(|wid| build_efficiency_scatter(&selected_vec, wid))
+                        .map(Arc::new);
+                }
+            }
+        }
+
+        self.compare_cache_rev = self.compare_cache_rev.wrapping_add(1).max(1);
+        self.compare_cache = Some(CompareViewCache {
+            key,
+            rev: self.compare_cache_rev,
+            selected: Arc::from(selected_vec),
+            baseline_id,
+            report,
+            grouped_bar,
+            thermal_comparison,
+            thermal_component_available,
+            thermal_timeline,
+            curve_workloads,
+            active_curve_workload,
+            multi_line,
+            radar,
+            scatter_workloads,
+            active_scatter_workload,
+            scatter,
+        });
+    }
+
+    /// Synchronizes the isolated `.cached(...)` [`PlotSlotView`] for the Compare tab.
+    fn sync_compare_plot_view(&mut self, cx: &mut Context<Self>) {
+        let is_dark = cx.theme().mode.is_dark();
+        let lang = self.lang;
+        let plot_h = compute_plot_height(self.viewport_h);
+        let Some(cache) = self.compare_cache.as_ref() else {
+            self.compare_plot_view.update(cx, |v, cx| {
+                v.set_slot(PlotSlotKey::empty(is_dark), PlotSlot::Empty, cx)
+            });
+            return;
+        };
+
+        let (key, slot) = match self.compare_chart_mode {
+            CompareChartMode::Thermals => match cache.thermal_timeline.as_ref() {
+                Some((model, dense)) => {
+                    let id = format!("thermal-timeline-{}", model.workload_id);
+                    let key =
+                        PlotSlotKey::multi_line(&id, cache.rev, plot_h, lang, is_dark, true, false);
+                    let slot = PlotSlot::MultiLine {
+                        id: SharedString::from(id),
+                        model: Arc::clone(model),
+                        dense_ys: Arc::clone(dense),
+                        baseline_batch_id: Some(cache.baseline_id.clone()),
+                        lang,
+                        model_rev: cache.rev,
+                        height: plot_h,
+                        smooth: true,
+                        fill_area: false,
+                    };
+                    (key, slot)
+                }
+                None => (PlotSlotKey::empty(is_dark), PlotSlot::Empty),
+            },
+            CompareChartMode::MultiLine => match cache.multi_line.as_ref() {
+                Some((model, dense)) => {
+                    let id = format!("multi-line-{}", model.workload_id);
+                    let smooth = model.workload_id.starts_with("cpu.thermal_soak.")
+                        || model.workload_id.starts_with("telemetry.");
+                    let key = PlotSlotKey::multi_line(
+                        &id, cache.rev, plot_h, lang, is_dark, smooth, false,
+                    );
+                    let slot = PlotSlot::MultiLine {
+                        id: SharedString::from(id),
+                        model: Arc::clone(model),
+                        dense_ys: Arc::clone(dense),
+                        baseline_batch_id: Some(cache.baseline_id.clone()),
+                        lang,
+                        model_rev: cache.rev,
+                        height: plot_h,
+                        smooth,
+                        fill_area: false,
+                    };
+                    (key, slot)
+                }
+                None => (PlotSlotKey::empty(is_dark), PlotSlot::Empty),
+            },
+            CompareChartMode::Scatter => match cache.scatter.as_ref() {
+                Some(model)
+                    if model
+                        .points
+                        .iter()
+                        .any(|p| self.scatter_x_axis.extract(p).is_some()) =>
+                {
+                    let id = format!(
+                        "efficiency-scatter-{}-{}",
+                        model.workload_id,
+                        self.scatter_x_axis.unit_symbol()
+                    );
+                    let key = PlotSlotKey::scatter(
+                        &id,
+                        cache.rev,
+                        self.scatter_x_axis,
+                        plot_h,
+                        lang,
+                        is_dark,
+                    );
+                    let slot = PlotSlot::Scatter {
+                        id: SharedString::from(id),
+                        model: Arc::clone(model),
+                        x_axis: self.scatter_x_axis,
+                        lang,
+                        height: plot_h,
+                    };
+                    (key, slot)
+                }
+                _ => (PlotSlotKey::empty(is_dark), PlotSlot::Empty),
+            },
+            CompareChartMode::Radar => match cache.radar.as_ref() {
+                Some((radar, _)) if radar.axes.len() >= 3 => {
+                    let inner_w = page_content_width(self.viewport_w, self.is_drawer_open())
+                        - CARD_PADDING_X * 2.0;
+                    let layout = compute_radar_layout(inner_w, self.viewport_h);
+                    let key = PlotSlotKey::radar(
+                        cache.rev,
+                        layout.chart_width,
+                        layout.chart_height,
+                        layout.outer_radius,
+                        lang,
+                        is_dark,
+                    );
+                    let localized_axes: Arc<[RadarAxis]> = radar
+                        .axes
+                        .iter()
+                        .map(|a| RadarAxis {
+                            axis_label: tr(lang, &a.axis_label).to_string(),
+                            batch_values: a.batch_values.clone(),
+                        })
+                        .collect();
+                    let slot = PlotSlot::Radar {
+                        axes: localized_axes,
+                        batch_labels: Arc::from(radar.batch_labels.clone()),
+                        batch_colors: Arc::from(radar.batch_colors.clone()),
+                        outer_radius: layout.outer_radius,
+                        width: layout.chart_width,
+                        height: layout.chart_height,
+                    };
+                    (key, slot)
+                }
+                _ => (PlotSlotKey::empty(is_dark), PlotSlot::Empty),
+            },
+            CompareChartMode::GroupedBar => (PlotSlotKey::empty(is_dark), PlotSlot::Empty),
+        };
+
+        self.compare_plot_view
+            .update(cx, |v, cx| v.set_slot(key, slot, cx));
+    }
+
+    fn ensure_live_chart_cache(&mut self) {
+        let key = LiveChartCacheKey {
+            live_rev: self.live_buffer_rev,
+            dimension: self.dashboard_dimension,
+            lang: self.lang,
+        };
+        if self.live_chart_cache.as_ref().is_some_and(|c| c.key == key) {
+            return;
+        }
+        let built = if self.live_buffer.is_empty() {
+            None
+        } else {
+            build_live_dimension_chart(self.lang, &self.live_buffer, self.dashboard_dimension)
+        };
+        let (model, dense_ys) = match built {
+            Some(m) => {
+                let dense = Arc::from(build_dense_series_grid(&m));
+                (Some(Arc::new(m)), Some(dense))
+            }
+            None => (None, None),
+        };
+        self.live_chart_rev = self.live_chart_rev.wrapping_add(1).max(1);
+        self.live_chart_cache = Some(LiveChartCache {
+            key,
+            rev: self.live_chart_rev,
+            model,
+            dense_ys,
+        });
+    }
+
+    fn sync_live_progress_view(&self, cx: &mut Context<Self>) {
+        let lang = self.lang;
+        let is_dark = cx.theme().mode.is_dark();
+        let progress = compute_dashboard_progress(
+            lang,
+            DashboardState {
+                strategy: self.run_strategy,
+                workload_id: self.run_current_workload.as_deref(),
+                step: self.run_step,
+                total: self.run_total,
+                pass: self.run_pass,
+                elapsed_ms: self.run_elapsed_ms,
+                running: self.is_running,
+                completed: self.run_completed,
+            },
+        );
+        let preset_iters = self
+            .selected_preset_id
+            .as_deref()
+            .and_then(|pid| self.custom_presets.iter().find(|p| p.id == pid))
+            .map_or(self.config.default_iterations, |p| p.default_iterations);
+        let strategy_text = describe_run_strategy(lang, self.run_strategy, preset_iters);
+        let state = LiveProgressState {
+            lang,
+            is_dark,
+            progress,
+            strategy_text,
+            run_notices: self.run_notices.clone(),
+        };
+        self.live_progress_view
+            .update(cx, |v, cx| v.set_state(state, cx));
+    }
+
+    fn sync_live_views(&mut self, cx: &mut Context<Self>) {
+        self.sync_live_progress_view(cx);
+        let is_dark = cx.theme().mode.is_dark();
+        let lang = self.lang;
+        let plot_h = pages::run_dashboard::LIVE_PLOT_HEIGHT;
+        let (key, slot) = match self.live_chart_cache.as_ref() {
+            Some(cache)
+                if cache.model.is_some()
+                    && cache.dense_ys.is_some()
+                    && self.run_telemetry_active =>
+            {
+                let model = cache.model.as_ref().unwrap();
+                let dense = cache.dense_ys.as_ref().unwrap();
+                let id = format!("dash-live-plot-{}", model.workload_id);
+                let key =
+                    PlotSlotKey::multi_line(&id, cache.rev, plot_h, lang, is_dark, true, true);
+                let slot = PlotSlot::MultiLine {
+                    id: SharedString::from(id),
+                    model: Arc::clone(model),
+                    dense_ys: Arc::clone(dense),
+                    baseline_batch_id: None,
+                    lang,
+                    model_rev: cache.rev,
+                    height: plot_h,
+                    smooth: true,
+                    fill_area: true,
+                };
+                (key, slot)
+            }
+            _ => (PlotSlotKey::empty(is_dark), PlotSlot::Empty),
+        };
+        self.live_plot_view
+            .update(cx, |v, cx| v.set_slot(key, slot, cx));
     }
 
     pub fn toggle_compare_batch(&mut self, batch_id: String, cx: &mut Context<Self>) {
@@ -777,6 +1320,7 @@ impl CaliperApp {
             Ok(loaded) => {
                 self.persisted_batches = loaded;
                 self.telemetry_stream_cache.clear();
+                self.bump_batches_rev();
                 self.prune_stale_batch_ui_state();
                 self.sync_compare_selection();
                 self.batches_notice = Some(Notice::info(
@@ -1024,15 +1568,44 @@ impl CaliperApp {
         cx.notify();
     }
 
+    pub fn set_thermal_component(&mut self, component: SensorComponent, cx: &mut Context<Self>) {
+        self.thermal_component = component;
+        cx.notify();
+    }
+
+    pub fn set_selected_curve_workload(&mut self, workload_id: String, cx: &mut Context<Self>) {
+        self.selected_curve_workload = Some(workload_id);
+        cx.notify();
+    }
+
+    pub fn set_selected_scatter_workload(&mut self, workload_id: String, cx: &mut Context<Self>) {
+        self.selected_scatter_workload = Some(workload_id);
+        cx.notify();
+    }
+
+    pub fn set_scatter_x_axis(&mut self, axis: ScatterXAxis, cx: &mut Context<Self>) {
+        self.scatter_x_axis = axis;
+        cx.notify();
+    }
+
+    pub fn set_dashboard_dimension(
+        &mut self,
+        dimension: TelemetryDimension,
+        cx: &mut Context<Self>,
+    ) {
+        self.dashboard_dimension = dimension;
+        cx.notify();
+    }
+
     /// Keeps `thermal_component` if it exists in `thermal_dimension` and has data; otherwise
     /// prefers the first component in that dimension with live readings (e.g. GPU on native
-    /// Windows where CPU/board temp needs Argus/HWiNFO), falling back to CPU.
+    /// Windows where CPU/board temp needs PawnIO/Argus/HWiNFO), falling back to CPU.
     fn prefer_available_thermal_component(&mut self) {
         let dim = self.thermal_dimension;
         let (selected, using_sample) = self.selected_compare_batches();
-        let streams = self.cached_telemetry_streams(&selected, using_sample);
+        let streams = self.cached_timed_telemetry_streams(&selected, using_sample);
         if let Some(m) = dim.metric_for(self.thermal_component)
-            && metric_available(&streams, None, m)
+            && metric_available_preparsed(&streams, None, m)
         {
             return;
         }
@@ -1040,7 +1613,7 @@ impl CaliperApp {
             .metrics()
             .iter()
             .copied()
-            .find(|&m| metric_available(&streams, None, m))
+            .find(|&m| metric_available_preparsed(&streams, None, m))
         {
             self.thermal_component = first_with_data.component();
         } else if dim.metric_for(self.thermal_component).is_none() {
@@ -1384,6 +1957,7 @@ impl CaliperApp {
                 if let Some(slot) = self.persisted_batches.iter_mut().find(|b| b.id == batch_id) {
                     *slot = updated.clone();
                 }
+                self.bump_batches_rev();
                 self.editing_batch_id = None;
                 self.prune_stale_batch_ui_state();
                 self.sync_compare_selection();
@@ -1431,6 +2005,7 @@ impl CaliperApp {
             Ok(true) => {
                 self.persisted_batches.retain(|b| b.id != batch_id);
                 self.telemetry_stream_cache.remove(&batch_id);
+                self.bump_batches_rev();
                 self.pending_delete_batch_id = None;
                 if self.editing_batch_id.as_deref() == Some(batch_id.as_str()) {
                     self.editing_batch_id = None;
@@ -1479,6 +2054,7 @@ impl CaliperApp {
                 if let Ok(loaded) = BatchStore::open(&self.data_dir).and_then(|s| s.load_all()) {
                     self.persisted_batches = loaded;
                     self.telemetry_stream_cache.clear();
+                    self.bump_batches_rev();
                     self.prune_stale_batch_ui_state();
                     self.sync_compare_selection();
                 }
@@ -1548,6 +2124,7 @@ impl CaliperApp {
                     self.persisted_batches = loaded;
                 }
                 self.telemetry_stream_cache.remove(&batch_id);
+                self.bump_batches_rev();
                 self.sync_compare_selection();
                 self.batches_notice = Some(Notice::success(
                     "Linked {0} Argus samples to {1}/{2} tests from {3} files.",
@@ -1632,6 +2209,7 @@ impl CaliperApp {
                         } else {
                             user_batches.clone()
                         };
+                    app.bump_batches_rev();
                     if !app.compare_pool().1 {
                         app.force_sample_preview = true;
                         app.sync_compare_selection();
@@ -1714,6 +2292,7 @@ impl CaliperApp {
             SmokeDashboard::Running | SmokeDashboard::Finished => {
                 if self.live_buffer.is_empty() {
                     self.live_buffer = live_buffer_from_stream(stream);
+                    self.live_buffer_rev = self.live_buffer_rev.wrapping_add(1).max(1);
                 }
                 let finished = state == SmokeDashboard::Finished;
                 self.dashboard_open = true;
@@ -1825,63 +2404,132 @@ impl CaliperApp {
     }
 
     pub fn set_run_as_admin(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.config.run_as_admin = enabled;
-        if self.persist_config() {
-            let notice = if enabled {
-                if self.is_elevated {
-                    Notice::success("Will launch as administrator on startup.", vec![])
-                } else {
-                    Notice::info(
-                        "Administrator launch enabled. Restart as administrator to apply now.",
+        if enabled {
+            if self.is_elevated {
+                self.config.run_as_admin = true;
+                if self.persist_config() {
+                    self.elevation_notice = Some(Notice::success(
+                        "Will launch as administrator on startup.",
                         vec![],
-                    )
+                    ));
                 }
+                cx.notify();
             } else {
-                Notice::info("Startup administrator elevation disabled.", vec![])
-            };
-            self.settings_notice = Some(notice);
+                // Trigger Windows UAC immediately; `run_as_admin = true` is persisted only when
+                // the user approves UAC so cancelling snaps the switch cleanly back to OFF.
+                self.trigger_uac_elevation(true, cx);
+            }
+        } else {
+            self.config.run_as_admin = false;
+            if self.persist_config() {
+                self.elevation_notice = Some(Notice::info(
+                    "Startup administrator elevation disabled.",
+                    vec![],
+                ));
+            }
+            cx.notify();
         }
-        cx.notify();
     }
 
     pub fn restart_as_administrator(&mut self, cx: &mut Context<Self>) {
+        self.trigger_uac_elevation(false, cx);
+    }
+
+    fn trigger_uac_elevation(&mut self, persist_startup: bool, cx: &mut Context<Self>) {
         if self.is_elevated {
-            let notice = Notice::info("Already running as administrator.", vec![]);
-            self.settings_notice = Some(notice.clone());
-            self.elevation_notice = Some(notice);
+            self.elevation_notice = Some(Notice::info("Already running as administrator.", vec![]));
             cx.notify();
             return;
         }
         if self.is_running {
-            let notice = Notice::warning(
+            self.elevation_notice = Some(Notice::warning(
                 "Stop the active benchmark before restarting as administrator.",
                 vec![],
-            );
-            self.settings_notice = Some(notice.clone());
-            self.elevation_notice = Some(notice);
+            ));
             cx.notify();
             return;
         }
+        if self.elevation_busy {
+            return;
+        }
+
+        let owner_hwnd = capture_foreground_hwnd();
         let relaunch = build_relaunch_args(self.launch_data_dir.as_deref());
-        match relaunch_as_administrator(&relaunch) {
-            Ok(()) => {
-                cx.quit();
-            }
-            Err(ElevationError::Cancelled) => {
-                let notice = Notice::warning("Administrator elevation was cancelled.", vec![]);
-                self.settings_notice = Some(notice.clone());
-                self.elevation_notice = Some(notice);
+        self.elevation_busy = true;
+        self.elevation_notice = Some(Notice::info("Waiting for Windows UAC…", vec![]));
+        cx.notify();
+
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    // Dedicated OS thread so ShellExecuteExW initializes a clean STA COM apartment
+                    // without blocking GPUI's window message pump or polluting pool worker threads.
+                    std::thread::Builder::new()
+                        .name("caliper-uac".into())
+                        .spawn(move || relaunch_as_administrator_with_hwnd(&relaunch, owner_hwnd))
+                        .map_err(|e| ElevationError::Failed(e.to_string()))
+                        .and_then(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(ElevationError::Failed("UAC worker panicked".into()))
+                            })
+                        })
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.elevation_busy = false;
+                app._elevation_task = None;
+                match result {
+                    Ok(()) => {
+                        if persist_startup {
+                            app.config.run_as_admin = true;
+                            app.persist_config();
+                        }
+                        cx.quit();
+                    }
+                    Err(ElevationError::Cancelled) => {
+                        app.elevation_notice = Some(Notice::warning(
+                            "Administrator elevation was cancelled.",
+                            vec![],
+                        ));
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        app.elevation_notice = Some(Notice::error(
+                            "Could not restart as administrator: {0}",
+                            vec![err.to_string()],
+                        ));
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self._elevation_task = Some(task);
+    }
+
+    pub fn refresh_pawnio_status(&mut self, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move { probe_pawnio_status() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.pawnio_status = status;
+                app._pawnio_probe_task = None;
                 cx.notify();
-            }
-            Err(err) => {
-                let notice = Notice::error(
-                    "Could not restart as administrator: {0}",
-                    vec![err.to_string()],
-                );
-                self.settings_notice = Some(notice.clone());
-                self.elevation_notice = Some(notice);
-                cx.notify();
-            }
+            });
+        });
+        self._pawnio_probe_task = Some(task);
+    }
+
+    pub fn open_pawnio_download(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = open_external_url(PAWNIO_DOWNLOAD_URL) {
+            self.elevation_notice = Some(Notice::error(
+                "Could not open link: {0}",
+                vec![err.to_string()],
+            ));
+            cx.notify();
         }
     }
 
@@ -2010,6 +2658,7 @@ impl CaliperApp {
         self.dashboard_open = true;
         self.stop_requested = false;
         self.live_buffer.clear();
+        self.live_buffer_rev = self.live_buffer_rev.wrapping_add(1).max(1);
         self.last_completed_batch = None;
         self.run_started_at = Some(Instant::now());
         self.run_cancel = Some(Arc::clone(&cancel));
@@ -2036,12 +2685,20 @@ impl CaliperApp {
         let task = cx.spawn(async move |this, cx| {
             loop {
                 let rx_clone = Arc::clone(&rx);
-                let next_event = cx
+                let batch_events = cx
                     .background_executor()
-                    .spawn(async move { rx_clone.lock().ok().and_then(|g| g.recv().ok()) })
+                    .spawn(async move {
+                        let guard = rx_clone.lock().ok()?;
+                        let first = guard.recv().ok()?;
+                        let mut batch = vec![first];
+                        while let Ok(more) = guard.try_recv() {
+                            batch.push(more);
+                        }
+                        Some(batch)
+                    })
                     .await;
 
-                let Some(event) = next_event else {
+                let Some(events) = batch_events else {
                     let _ = this.update(cx, |app, cx| {
                         app.is_running = false;
                         app.active_run_task = None;
@@ -2051,9 +2708,13 @@ impl CaliperApp {
                     break;
                 };
 
-                let finished = matches!(event, RunEvent::Completed { .. } | RunEvent::Failed(_));
+                let finished = events
+                    .iter()
+                    .any(|e| matches!(e, RunEvent::Completed { .. } | RunEvent::Failed(_)));
                 let updated = this.update(cx, |app, cx| {
-                    app.handle_run_event(event);
+                    for event in events {
+                        app.handle_run_event(event);
+                    }
                     cx.notify();
                 });
 
@@ -2064,7 +2725,8 @@ impl CaliperApp {
         });
         self.active_run_task = Some(task);
 
-        // 1 Hz clock so elapsed time keeps moving even when telemetry is off.
+        // 1 Hz clock updates only the isolated `live_progress_view` so elapsed timer ticks never
+        // re-render the live telemetry plot, KPI tiles, or outer app chrome.
         let ticker = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -2076,7 +2738,7 @@ impl CaliperApp {
                             return false;
                         }
                         app.refresh_run_elapsed();
-                        cx.notify();
+                        app.sync_live_progress_view(cx);
                         true
                     })
                     .unwrap_or(false);
@@ -2168,6 +2830,7 @@ impl CaliperApp {
                     .unwrap_or(0);
                 self.run_elapsed_ms = t_ms;
                 self.live_buffer.push(t_ms, *sample);
+                self.live_buffer_rev = self.live_buffer_rev.wrapping_add(1).max(1);
             }
             RunEvent::Completed {
                 output,
@@ -2240,9 +2903,12 @@ impl CaliperApp {
                 if let Ok(all) = store.load_all() {
                     self.persisted_batches = all;
                     if !output.telemetry_samples.is_empty() {
-                        self.telemetry_stream_cache
-                            .insert(output.batch.id.clone(), output.telemetry_samples);
+                        self.insert_telemetry_cache_entry(
+                            output.batch.id.clone(),
+                            output.telemetry_samples,
+                        );
                     }
+                    self.bump_batches_rev();
                     self.sync_compare_selection();
                 }
             }
@@ -2385,6 +3051,18 @@ impl Render for CaliperApp {
         let viewport = window.viewport_size();
         self.viewport_w = viewport.width.as_f32();
         self.viewport_h = viewport.height.as_f32();
+
+        match self.active_tab {
+            ActiveTab::Compare => {
+                self.ensure_compare_cache();
+                self.sync_compare_plot_view(cx);
+            }
+            ActiveTab::Run if self.dashboard_open => {
+                self.ensure_live_chart_cache();
+                self.sync_live_views(cx);
+            }
+            _ => {}
+        }
 
         let content = match self.active_tab {
             ActiveTab::Run if self.dashboard_open => {

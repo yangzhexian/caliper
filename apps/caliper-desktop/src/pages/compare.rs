@@ -1,25 +1,27 @@
 use crate::app::{
-    ActiveTab, CaliperApp, CompareChartMode, MAX_COMPARE_BATCHES, MIN_COMPARE_BATCHES,
+    ActiveTab, CaliperApp, CompareChartMode, CompareViewCache, MAX_COMPARE_BATCHES,
+    MIN_COMPARE_BATCHES,
 };
 use crate::charts::capability_radar::render_capability_radar_card;
 use crate::charts::efficiency_scatter::render_efficiency_scatter_card;
 use crate::charts::grouped_bar::render_grouped_bar_card;
 use crate::charts::multi_line::render_multi_line_card;
-use crate::charts::thermal_view::render_thermal_section;
+use crate::charts::thermal_view::{ThermalViewData, render_thermal_section};
 use crate::ui::{
     Lang, SegmentItem, caption, card, chip, ellipsize, page, page_header, segmented, swatch, t, tf,
 };
 use caliper_core::{BenchmarkBatch, ComparisonReport};
+use caliper_view_logic::layout::CARD_PADDING_X;
 use caliper_view_logic::{
-    BATCH_PALETTE_HEX, ScatterXAxis, build_capability_radar, build_efficiency_scatter,
-    build_series_line_chart, build_stable_grouped_bar_chart, classify_comparison_warnings,
-    format_batch_meta_tooltip, format_points_number, list_curve_workloads, list_scatter_workloads,
+    BATCH_PALETTE_HEX, ScatterXAxis, classify_comparison_warnings, compute_plot_height,
+    compute_radar_layout, format_batch_meta_tooltip, format_points_number, page_content_width,
     summarize_comparison_baseline, workload_name,
 };
 use gpui_kit::component::button::*;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{IconName, *};
 use gpui_kit::*;
+use std::sync::Arc;
 
 /// Width of a batch selector chip (fixed so toggling the baseline never reflows the row).
 const BATCH_CHIP_WIDTH: f32 = 224.0;
@@ -31,39 +33,29 @@ const DELTA_SLOT_WIDTH: f32 = 64.0;
 pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
     let lang = app.lang;
     let (pool, using_sample) = app.compare_pool();
-    let (selected, _) = app.selected_compare_batches();
-    let Some(report) = app.current_report() else {
+    let Some(cache) = app.compare_cache() else {
         return render_empty_state(lang, cx).into_any_element();
     };
-    let baseline_id = app.active_baseline_id(&selected).unwrap_or_default();
+    let Some(report) = cache.report.as_deref() else {
+        return render_empty_state(lang, cx).into_any_element();
+    };
+    let selected = cache.selected.as_ref();
+    let baseline_id = cache.baseline_id.as_str();
 
     page()
         .child(page_header(
             t(lang, "Compare"),
             Some(
-                render_header_actions(app, &selected, baseline_id, using_sample, cx)
+                render_header_actions(app, selected, baseline_id, using_sample, cx)
                     .into_any_element(),
             ),
             cx,
         ))
-        .child(render_batch_selector(
-            lang,
-            pool,
-            &selected,
-            baseline_id,
-            cx,
-        ))
-        .child(render_composite_strip(lang, &selected, &report, cx))
-        .child(render_insight_bar(app, &selected, baseline_id, &report, cx))
+        .child(render_batch_selector(lang, pool, selected, baseline_id, cx))
+        .child(render_composite_strip(lang, selected, report, cx))
+        .child(render_insight_bar(app, selected, baseline_id, report, cx))
         .child(render_chart_mode_tabs(lang, app.compare_chart_mode, cx))
-        .child(render_active_chart(
-            app,
-            &selected,
-            &report,
-            baseline_id,
-            using_sample,
-            cx,
-        ))
+        .child(render_active_chart(app, cache, cx))
         .into_any_element()
 }
 
@@ -577,84 +569,105 @@ fn render_chart_mode_tabs(
 
 fn render_active_chart(
     app: &CaliperApp,
-    selected: &[BenchmarkBatch],
-    report: &ComparisonReport,
-    baseline_id: &str,
-    using_sample: bool,
+    cache: &CompareViewCache,
     cx: &mut Context<CaliperApp>,
 ) -> AnyElement {
     let lang = app.lang;
+    let plot_h = compute_plot_height(app.viewport_h);
+
     match app.compare_chart_mode {
         CompareChartMode::GroupedBar => {
-            let chart = build_stable_grouped_bar_chart(report, selected);
+            let Some(chart) = cache.grouped_bar.as_ref() else {
+                return card(cx)
+                    .child(caption(t(lang, "The selected batches share no tests."), cx))
+                    .into_any_element();
+            };
             if chart.rows.is_empty() {
                 return card(cx)
                     .child(caption(t(lang, "The selected batches share no tests."), cx))
                     .into_any_element();
             }
-            render_grouped_bar_card(lang, chart, cx).into_any_element()
+            render_grouped_bar_card(lang, Arc::clone(chart), cx).into_any_element()
         }
         CompareChartMode::Thermals => {
-            render_thermal_section(app, selected, baseline_id, using_sample, cx).into_any_element()
+            let Some(comparison) = cache.thermal_comparison.as_ref() else {
+                return card(cx)
+                    .child(caption(
+                        t(lang, "No data for this sensor in the selected batches."),
+                        cx,
+                    ))
+                    .into_any_element();
+            };
+            let data = ThermalViewData {
+                comparison: Arc::clone(comparison),
+                component_available: cache.thermal_component_available.clone(),
+                timeline_model: cache.thermal_timeline.as_ref().map(|(m, _)| Arc::clone(m)),
+                plot_height: plot_h,
+            };
+            render_thermal_section(app, &data, app.compare_plot_view.clone(), cx).into_any_element()
         }
         CompareChartMode::MultiLine => {
-            render_multi_line_section(app, selected, baseline_id, cx).into_any_element()
+            render_multi_line_section(app, cache, plot_h, cx).into_any_element()
         }
         CompareChartMode::Radar => {
-            let radar = build_capability_radar(report);
+            let Some((radar, leaders)) = cache.radar.as_ref() else {
+                return card(cx)
+                    .child(caption(
+                        t(
+                            lang,
+                            "At least 3 capability dimensions are needed. Run a broader scenario.",
+                        ),
+                        cx,
+                    ))
+                    .into_any_element();
+            };
+            let inner_w =
+                page_content_width(app.viewport_w, app.is_drawer_open()) - CARD_PADDING_X * 2.0;
+            let layout = compute_radar_layout(inner_w, app.viewport_h);
             render_capability_radar_card(
                 lang,
                 radar,
-                app.viewport_w,
-                app.viewport_h,
-                app.is_drawer_open(),
+                leaders,
+                app.compare_plot_view.clone(),
+                layout,
                 cx,
             )
             .into_any_element()
         }
-        CompareChartMode::Scatter => render_scatter_section(app, selected, cx).into_any_element(),
+        CompareChartMode::Scatter => {
+            render_scatter_section(app, cache, plot_h, cx).into_any_element()
+        }
     }
 }
 
 fn render_multi_line_section(
     app: &CaliperApp,
-    selected: &[BenchmarkBatch],
-    baseline_id: &str,
+    cache: &CompareViewCache,
+    plot_h: f32,
     cx: &mut Context<CaliperApp>,
 ) -> impl IntoElement {
     let lang = app.lang;
-    let curve_workloads = list_curve_workloads(selected);
-    let active_wid = app
-        .selected_curve_workload
-        .as_ref()
-        .filter(|wid| curve_workloads.iter().any(|w| &w.workload_id == *wid))
-        .cloned()
-        .or_else(|| curve_workloads.first().map(|w| w.workload_id.clone()));
+    let active_wid = cache.active_curve_workload.as_deref();
 
     let mut pickers = div().h_flex().gap_1p5().flex_wrap();
-    for (idx, opt) in curve_workloads.iter().enumerate() {
+    for (idx, opt) in cache.curve_workloads.iter().enumerate() {
         let wid = opt.workload_id.clone();
-        let active = active_wid.as_deref() == Some(wid.as_str());
+        let active = active_wid == Some(wid.as_str());
         let label = workload_name(lang, &opt.workload_id, &opt.title).to_string();
         pickers = pickers.child(chip(("line-src-wl", idx), label, active, cx).on_click(
             cx.listener(move |this, _, _, cx| {
-                this.selected_curve_workload = Some(wid.clone());
-                cx.notify();
+                this.set_selected_curve_workload(wid.clone(), cx);
             }),
         ));
     }
 
-    let chart_model = active_wid
-        .as_deref()
-        .and_then(|wid| build_series_line_chart(selected, wid));
-
-    match chart_model {
-        Some(model) => render_multi_line_card(
+    match cache.multi_line.as_ref() {
+        Some((model, _)) => render_multi_line_card(
             lang,
             model,
-            Some(baseline_id.to_string()),
+            app.compare_plot_view.clone(),
+            plot_h,
             pickers,
-            app.viewport_h,
             cx,
         )
         .into_any_element(),
@@ -669,27 +682,21 @@ fn render_multi_line_section(
 
 fn render_scatter_section(
     app: &CaliperApp,
-    selected: &[BenchmarkBatch],
+    cache: &CompareViewCache,
+    plot_h: f32,
     cx: &mut Context<CaliperApp>,
 ) -> impl IntoElement {
     let lang = app.lang;
-    let scatter_workloads = list_scatter_workloads(selected);
-    let active_wid = app
-        .selected_scatter_workload
-        .as_ref()
-        .filter(|wid| scatter_workloads.iter().any(|w| &w.workload_id == *wid))
-        .cloned()
-        .or_else(|| scatter_workloads.first().map(|w| w.workload_id.clone()));
+    let active_wid = cache.active_scatter_workload.as_deref();
 
     let mut pickers = div().h_flex().gap_1p5().flex_wrap();
-    for (idx, opt) in scatter_workloads.iter().enumerate() {
-        let active = active_wid.as_deref() == Some(opt.workload_id.as_str());
+    for (idx, opt) in cache.scatter_workloads.iter().enumerate() {
+        let active = active_wid == Some(opt.workload_id.as_str());
         let wid = opt.workload_id.clone();
         let label = ellipsize(workload_name(lang, &opt.workload_id, &opt.title), 32);
         pickers = pickers.child(chip(("scatter-wl", idx), label, active, cx).on_click(
             cx.listener(move |this, _, _, cx| {
-                this.selected_scatter_workload = Some(wid.clone());
-                cx.notify();
+                this.set_selected_scatter_workload(wid.clone(), cx);
             }),
         ));
     }
@@ -707,28 +714,26 @@ fn render_scatter_section(
     let axis_toggle = segmented(
         "scatter-axis",
         axis_items,
-        |this: &mut CaliperApp, idx, _, _| {
-            this.scatter_x_axis = if idx == 0 {
+        |this: &mut CaliperApp, idx, _, cx| {
+            let next = if idx == 0 {
                 ScatterXAxis::AvgPowerW
             } else {
                 ScatterXAxis::PeakTempC
             };
+            this.set_scatter_x_axis(next, cx);
         },
         cx,
     );
 
-    let scatter_model = active_wid
-        .as_deref()
-        .and_then(|wid| build_efficiency_scatter(selected, wid));
-
-    match scatter_model {
+    match cache.scatter.as_ref() {
         Some(model) => render_efficiency_scatter_card(
             lang,
             model,
             app.scatter_x_axis,
             axis_toggle,
             pickers,
-            app.viewport_h,
+            app.compare_plot_view.clone(),
+            plot_h,
             cx,
         )
         .into_any_element(),

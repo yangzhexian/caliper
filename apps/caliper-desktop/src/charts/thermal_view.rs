@@ -1,67 +1,67 @@
 use crate::app::{CaliperApp, NoticeTone};
-use crate::charts::multi_line::MultiSeriesLinePlot;
 use crate::charts::tone_color;
+use crate::charts::views::{PlotSlotView, cached_box_style};
 use crate::ui::{
     Lang, SegmentItem, caption, card, chip, divider, ellipsize, hex_hsla, segmented, swatch, t, tf,
 };
-use caliper_core::{BenchmarkBatch, TelemetrySample};
 use caliper_view_logic::{
-    TelemetryDimension, ThermalCell, ThermalComponentRow, build_telemetry_timeline_chart,
-    build_thermal_comparison, compute_plot_height, direction_hint, metric_available,
-    missing_sensor_hint, unit_label, workload_name,
+    MultiBatchLineChartModel, TelemetryDimension, ThermalCell, ThermalComparisonModel,
+    ThermalComponentRow, direction_hint, missing_sensor_hint, unit_label, workload_name,
 };
 use gpui_kit::component::button::*;
 use gpui_kit::component::*;
 use gpui_kit::*;
+use std::sync::Arc;
 
 const LABEL_COL: f32 = 176.0;
 const PEAK_COL: f32 = 64.0;
 const AVG_COL: f32 = 88.0;
 const DELTA_COL: f32 = 72.0;
 
+/// Pre-computed view snapshot for the Thermals tab, cached in [`CaliperApp`] so hover frames never
+/// re-parse telemetry streams.
+pub struct ThermalViewData {
+    pub comparison: Arc<ThermalComparisonModel>,
+    pub component_available: Vec<bool>,
+    pub timeline_model: Option<Arc<MultiBatchLineChartModel>>,
+    pub plot_height: f32,
+}
+
 /// Renders the dedicated Hardware Thermal Comparison + Four-Dimension Sensor Timeline view
 /// inside the `Compare` page (`CompareChartMode::Thermals`).
 pub fn render_thermal_section(
     app: &CaliperApp,
-    selected: &[BenchmarkBatch],
-    baseline_id: &str,
-    using_sample: bool,
+    data: &ThermalViewData,
+    plot_view: Entity<PlotSlotView>,
     cx: &mut Context<CaliperApp>,
 ) -> impl IntoElement {
-    let streams = app.cached_telemetry_streams(selected, using_sample);
-
     div()
         .v_flex()
         .w_full()
         .min_w_0()
         .gap(px(14.0))
-        .child(render_thermal_comparison_card(
-            app,
-            &streams,
-            baseline_id,
-            cx,
-        ))
-        .child(render_sensor_timeline_card(app, &streams, baseline_id, cx))
+        .child(render_thermal_comparison_card(app, &data.comparison, cx))
+        .child(render_sensor_timeline_card(app, data, plot_view, cx))
 }
 
 fn render_thermal_comparison_card(
     app: &CaliperApp,
-    streams: &[(&BenchmarkBatch, &[TelemetrySample])],
-    baseline_id: &str,
+    model: &ThermalComparisonModel,
     cx: &mut Context<CaliperApp>,
 ) -> impl IntoElement {
     let lang = app.lang;
     let is_elevated = app.is_elevated;
     let is_running = app.is_running;
+    let elevation_busy = app.elevation_busy;
     let elevation_notice = app.elevation_notice.clone();
-    let model = build_thermal_comparison(streams, baseline_id);
     let any_missing = model.rows.iter().any(|r| !r.available);
 
     let elevate_btn = (!is_elevated && any_missing).then(|| {
         Button::new("thermal-restart-admin-btn")
             .outline()
             .small()
-            .disabled(is_running)
+            .loading(elevation_busy)
+            .disabled(is_running || elevation_busy)
             .label(t(lang, "Restart as administrator"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.restart_as_administrator(cx);
@@ -96,6 +96,21 @@ fn render_thermal_comparison_card(
     }
 
     if let Some(btn) = elevate_btn {
+        let hint_text = if matches!(
+            app.pawnio_status,
+            caliper_telemetry::PawnIoStatus::Ready { .. }
+                | caliper_telemetry::PawnIoStatus::NeedsAdmin
+        ) {
+            t(
+                lang,
+                "PawnIO driver is installed. Elevate as administrator to read live CPU and motherboard temperatures.",
+            )
+        } else {
+            t(
+                lang,
+                "Elevate to read ACPI and shared-memory CPU/motherboard temperature sensors.",
+            )
+        };
         body = body.child(divider(cx)).child(
             div()
                 .h_flex()
@@ -104,13 +119,7 @@ fn render_thermal_comparison_card(
                 .justify_between()
                 .gap_3()
                 .pt_0p5()
-                .child(caption(
-                    t(
-                        lang,
-                        "Elevate to read ACPI and shared-memory CPU/motherboard temperature sensors.",
-                    ),
-                    cx,
-                ))
+                .child(caption(hint_text, cx))
                 .child(btn),
         );
     }
@@ -170,18 +179,62 @@ fn render_thermal_cell(
     let color = hex_hsla(cell.color_hex);
     let hover_bg = theme.muted.opacity(0.35);
 
-    let bar_track = match cell.peak_c {
-        Some(peak) => {
+    // Dual-marker thermal bar: solid fill up to Avg °C + translucent extension up to Peak °C
+    // with a crisp 2px peak marker so steady-state thermal load and peak headroom show together.
+    let bar_track = match (cell.avg_c, cell.peak_c) {
+        (Some(avg), Some(peak)) => {
+            let peak_ratio = row.bar_fraction(peak);
+            let avg_ratio = row.bar_fraction(avg).min(peak_ratio);
+            div()
+                .relative()
+                .flex_1()
+                .min_w(px(64.0))
+                .h(px(8.0))
+                .rounded_full()
+                .bg(theme.muted.opacity(0.55))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .h_full()
+                        .w(relative(peak_ratio))
+                        .rounded_full()
+                        .bg(color.opacity(0.30)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .h_full()
+                        .w(relative(avg_ratio))
+                        .rounded_full()
+                        .bg(color),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(-1.0))
+                        .left(relative(peak_ratio))
+                        .ml(px(-2.0))
+                        .w(px(2.0))
+                        .h(px(10.0))
+                        .rounded_full()
+                        .bg(color),
+                )
+        }
+        (None, Some(peak)) => {
             let ratio = row.bar_fraction(peak);
             div()
                 .flex_1()
                 .min_w(px(64.0))
                 .h(px(8.0))
                 .rounded_full()
-                .bg(theme.muted.opacity(0.6))
+                .bg(theme.muted.opacity(0.55))
                 .child(div().h_full().w(relative(ratio)).rounded_full().bg(color))
         }
-        None => div()
+        _ => div()
             .flex_1()
             .min_w(px(64.0))
             .h(px(8.0))
@@ -270,8 +323,8 @@ fn render_thermal_cell(
 
 fn render_sensor_timeline_card(
     app: &CaliperApp,
-    streams: &[(&BenchmarkBatch, &[TelemetrySample])],
-    baseline_id: &str,
+    data: &ThermalViewData,
+    plot_view: Entity<PlotSlotView>,
     cx: &mut Context<CaliperApp>,
 ) -> impl IntoElement {
     let lang = app.lang;
@@ -297,7 +350,7 @@ fn render_sensor_timeline_card(
     for (idx, &m) in metrics.iter().enumerate() {
         let comp = m.component();
         let active = m == active_metric;
-        let has_data = metric_available(streams, None, m);
+        let has_data = data.component_available.get(idx).copied().unwrap_or(false);
         let label = if has_data {
             t(lang, comp.label()).to_string()
         } else {
@@ -305,8 +358,7 @@ fn render_sensor_timeline_card(
         };
         comp_chips = comp_chips.child(chip(("thermal-comp", idx), label, active, cx).on_click(
             cx.listener(move |this, _, _, cx| {
-                this.thermal_component = comp;
-                cx.notify();
+                this.set_thermal_component(comp, cx);
             }),
         ));
     }
@@ -336,7 +388,7 @@ fn render_sensor_timeline_card(
         )
         .child(comp_chips);
 
-    let chart_body = match build_telemetry_timeline_chart(streams, None, active_metric) {
+    let chart_body = match data.timeline_model.as_deref() {
         Some(model) => {
             let unit = unit_label(lang, &model.unit_symbol);
             let mut legend = div().h_flex().gap_4().flex_wrap().items_center();
@@ -386,21 +438,12 @@ fn render_sensor_timeline_card(
                 )
                 .child(caption(t(lang, direction_hint(model.direction)), cx));
 
-            let plot_id = SharedString::from(format!("thermal-timeline-{}", model.workload_id));
-            let plot =
-                MultiSeriesLinePlot::new(plot_id, model, Some(baseline_id.to_string()), lang);
-
             div()
                 .v_flex()
                 .gap_2()
                 .child(sub_header)
                 .child(legend)
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(compute_plot_height(app.viewport_h)))
-                        .child(plot),
-                )
+                .child(plot_view.cached(cached_box_style(None, data.plot_height)))
                 .into_any_element()
         }
         None => {
