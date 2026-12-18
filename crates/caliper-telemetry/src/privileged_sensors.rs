@@ -58,10 +58,13 @@ impl PrivilegedSensorSnapshot {
     }
 
     /// Returns `true` when this snapshot comes from a dedicated hardware sensor provider
-    /// (HWiNFO Shared Memory or LibreHardwareMonitor) whose CPU package temp is preferred over
-    /// generic ACPI thermal zone stubs.
+    /// (PawnIO, HWiNFO Shared Memory, or LibreHardwareMonitor) whose CPU package temp is
+    /// preferred over generic ACPI thermal zone stubs.
     pub fn prefers_over_generic_cpu_thermal(&self) -> bool {
-        matches!(self.source, Some(HWINFO_SHM_SOURCE | LHM_WMI_SOURCE))
+        matches!(
+            self.source,
+            Some(crate::pawnio_sensors::PAWNIO_SOURCE | HWINFO_SHM_SOURCE | LHM_WMI_SOURCE)
+        )
     }
 
     /// Fills any missing fields in `self` from `fallback`.
@@ -628,6 +631,7 @@ mod imp {
         classify_lhm_wmi_rows, classify_thermal_zones, parse_hwinfo_shm_bytes, read_u32_le,
     };
     use crate::elevation::is_process_elevated;
+    use crate::pawnio_sensors::PawnIoSensorCollector;
     use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -650,10 +654,11 @@ mod imp {
     const RPC_C_AUTHN_WINNT: u32 = 10;
     const RPC_C_AUTHZ_NONE: u32 = 0;
 
-    /// In-process collector combining HWiNFO64 Shared Memory and COM WMI thermal namespaces.
+    /// In-process collector combining PawnIO, HWiNFO64 Shared Memory, and COM WMI thermal namespaces.
     ///
     /// Must be created and dropped on the same thread (COM apartment affine).
     pub struct PrivilegedSensorCollector {
+        pawnio: Option<PawnIoSensorCollector>,
         has_hwinfo_shm: bool,
         com_initialized: bool,
         lhm_services: Option<IWbemServices>,
@@ -664,6 +669,7 @@ mod imp {
         /// Probes available privileged / shared-memory backends once and caches open handles.
         /// Returns `None` when none of the optional backends are accessible.
         pub fn open() -> Option<Self> {
+            let pawnio = PawnIoSensorCollector::open();
             let has_hwinfo_shm = read_hwinfo_shm_snapshot().is_some();
 
             let mut com_initialized = false;
@@ -704,7 +710,11 @@ mod imp {
                 (None, None)
             };
 
-            if !has_hwinfo_shm && lhm_services.is_none() && acpi_services.is_none() {
+            if pawnio.is_none()
+                && !has_hwinfo_shm
+                && lhm_services.is_none()
+                && acpi_services.is_none()
+            {
                 if com_initialized {
                     unsafe { CoUninitialize() };
                 }
@@ -712,6 +722,7 @@ mod imp {
             }
 
             Some(Self {
+                pawnio,
                 has_hwinfo_shm,
                 com_initialized,
                 lhm_services,
@@ -719,14 +730,27 @@ mod imp {
             })
         }
 
-        /// Polls all connected backends in priority order (HWiNFO SHM -> LHM/OHM WMI -> ACPI WMI).
+        /// Polls all connected backends in priority order (PawnIO -> HWiNFO SHM -> LHM/OHM WMI -> ACPI WMI).
         pub fn collect_snapshot(&mut self) -> Option<PrivilegedSensorSnapshot> {
             let mut combined = PrivilegedSensorSnapshot::default();
 
+            if let Some(ref mut pawnio) = self.pawnio
+                && let Some(p) = pawnio.collect_snapshot()
+            {
+                combined = p;
+            }
+
             if self.has_hwinfo_shm
+                && (combined.cpu_temp_c.is_none()
+                    || combined.board_temp_c.is_none()
+                    || combined.cpu_power_w.is_none())
                 && let Some(hw) = read_hwinfo_shm_snapshot()
             {
-                combined = hw;
+                if combined.has_any_reading() {
+                    combined.fill_missing_from(&hw);
+                } else {
+                    combined = hw;
+                }
             }
 
             if let Some(ref svc) = self.lhm_services
@@ -757,6 +781,7 @@ mod imp {
 
     impl Drop for PrivilegedSensorCollector {
         fn drop(&mut self) {
+            self.pawnio = None;
             self.lhm_services = None;
             self.acpi_services = None;
             if self.com_initialized {

@@ -4,6 +4,7 @@ pub mod gpu_dxgi_adl;
 pub mod gpu_nvml;
 pub mod import_argus;
 pub mod import_hwinfo;
+pub mod pawnio_sensors;
 pub mod pdh_cpu;
 pub mod privileged_sensors;
 pub mod sampler;
@@ -15,8 +16,9 @@ pub use correlate::{
     merge_telemetry_summary, parse_rfc3339_utc, resolve_workload_windows,
 };
 pub use elevation::{
-    ElevationError, NO_AUTO_ELEVATE_FLAG, build_relaunch_args, format_win32_args,
-    is_process_elevated, relaunch_as_administrator,
+    ElevationError, NO_AUTO_ELEVATE_FLAG, PAWNIO_DOWNLOAD_URL, build_relaunch_args,
+    capture_foreground_hwnd, format_win32_args, is_process_elevated, open_external_url,
+    relaunch_as_administrator, relaunch_as_administrator_with_hwnd,
 };
 pub use gpu_dxgi_adl::{
     ADL_BACKEND_NAME, CrossVendorGpuCollector, DXGI_PDH_BACKEND_NAME, GpuTelemetryCollector,
@@ -29,6 +31,9 @@ pub use import_argus::{
 pub use import_hwinfo::{
     HWINFO_CSV_SOURCE, decode_cp1252_lossless, local_tz_offset_minutes, parse_hwinfo_csv_bytes,
     parse_hwinfo_csv_file,
+};
+pub use pawnio_sensors::{
+    PAWNIO_MIN_VERSION, PAWNIO_SOURCE, PawnIoSensorCollector, PawnIoStatus, probe_pawnio_status,
 };
 pub use pdh_cpu::{CpuSensorSnapshot, PdhCpuCollector};
 pub use privileged_sensors::{
