@@ -242,7 +242,7 @@ fn render_permissions(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl In
             theme.muted.opacity(0.5),
             t(
                 lang,
-                "Running as standard user. Elevate to unlock ACPI and shared-memory CPU/motherboard temperature sensors.",
+                "Running as standard user. Elevate to unlock ACPI and shared-memory CPU temperature sensors.",
             ),
         )
     };
@@ -277,7 +277,7 @@ fn render_permissions(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl In
             theme.success.opacity(0.14),
             t(
                 lang,
-                "Direct CPU temperature, package power, CCD delta, and motherboard thermal sensors are active.",
+                "Direct CPU temperature, package power, and CCD delta sensors are active.",
             ),
         ),
         PawnIoStatus::NeedsAdmin => (
@@ -286,7 +286,7 @@ fn render_permissions(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl In
             theme.info.opacity(0.14),
             t(
                 lang,
-                "PawnIO driver is installed. Elevate as administrator to read live CPU and motherboard temperatures.",
+                "PawnIO driver is installed. Elevate as administrator to read live CPU temperatures.",
             ),
         ),
         PawnIoStatus::ServiceStopped => (
@@ -304,7 +304,7 @@ fn render_permissions(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl In
             theme.muted.opacity(0.5),
             t(
                 lang,
-                "Install the official signed PawnIO driver (same as Argus) to read CPU and motherboard temperatures directly.",
+                "Install the official signed PawnIO driver (same as Argus) to read CPU temperatures directly.",
             ),
         ),
     };

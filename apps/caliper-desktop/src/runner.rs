@@ -1,6 +1,8 @@
 use crate::app::Notice;
 use caliper_core::{CustomPreset, HardwareFingerprint, RunStrategy, ScenarioId, TelemetrySample};
-use caliper_telemetry::{LiveSampleSink, LiveTelemetryProvider, collect_hardware_fingerprint};
+use caliper_telemetry::{
+    DEFAULT_SAMPLE_INTERVAL_MS, LiveSampleSink, LiveTelemetryProvider, collect_hardware_fingerprint,
+};
 use caliper_workloads::{BatchRunOutput, PlanTarget, RunConfig, run_with_strategy};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -10,9 +12,31 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Minimum spacing between live samples forwarded to the UI (keeps repaints at ~1 Hz so the
-/// dashboard never competes with the benchmark for CPU time).
-const MIN_LIVE_EMIT_INTERVAL: Duration = Duration::from_millis(900);
+/// Unified live telemetry sampling and UI refresh cadence (0.5 s / 500 ms).
+pub const LIVE_MONITOR_INTERVAL: Duration = Duration::from_millis(DEFAULT_SAMPLE_INTERVAL_MS);
+
+/// Minimum burst guard for forwarding samples to the UI (400 ms). Allows 100% of regular 500 ms
+/// ticks through even with ±20 ms Windows timer jitter while deduplicating sub-interval fallback
+/// samples emitted right at short-workload boundaries.
+const LIVE_FORWARD_BURST_GUARD: Duration = Duration::from_millis(400);
+
+/// Jitter-tolerant cadence gate ensuring steady 500 ms UI updates without dropping frames.
+#[derive(Debug, Default)]
+struct LiveCadenceGate {
+    last_emit: Option<Instant>,
+}
+
+impl LiveCadenceGate {
+    fn should_emit(&mut self, now: Instant) -> bool {
+        let ready = self
+            .last_emit
+            .is_none_or(|prev| now.duration_since(prev) >= LIVE_FORWARD_BURST_GUARD);
+        if ready {
+            self.last_emit = Some(now);
+        }
+        ready
+    }
+}
 
 /// Benchmark target dispatched to the background worker thread.
 #[derive(Debug, Clone)]
@@ -54,18 +78,13 @@ pub enum RunEvent {
     Failed(Notice),
 }
 
-/// Builds a throttled live sample sink forwarding readings to the UI channel.
+/// Builds a 500 ms live sample sink forwarding readings cleanly to the UI channel.
 fn live_sink(tx: Sender<RunEvent>) -> LiveSampleSink {
-    let last_emit: Mutex<Option<Instant>> = Mutex::new(None);
+    let gate: Mutex<LiveCadenceGate> = Mutex::new(LiveCadenceGate::default());
     Arc::new(move |sample: &TelemetrySample| {
         let ready = {
-            let mut guard = last_emit.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            let ready = guard.is_none_or(|prev| now.duration_since(prev) >= MIN_LIVE_EMIT_INTERVAL);
-            if ready {
-                *guard = Some(now);
-            }
-            ready
+            let mut guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+            guard.should_emit(Instant::now())
         };
         if ready {
             let mut slim = sample.clone();
@@ -110,12 +129,21 @@ fn execute_in_worker(request: RunRequest, tx: Sender<RunEvent>) {
 
     let provider = request.enable_telemetry.then(|| {
         LiveTelemetryProvider::new()
+            .with_interval(LIVE_MONITOR_INTERVAL)
             .with_gpu_filter(request.run_config.gpu_adapter_filter.clone())
             .with_live_sink(live_sink(tx.clone()))
     });
-    let provider_ref = provider
+    // Start a single continuous 500 ms sampler session for the entire run so warm-ups, workload
+    // switches, and cooldowns never cause live dashboard dropouts; falls back cleanly to per-window
+    // sampling if unavailable and joins on Drop when the run ends.
+    let session = provider
         .as_ref()
-        .map(|p| p as &dyn caliper_core::TelemetryProvider);
+        .and_then(LiveTelemetryProvider::start_continuous_session);
+    let provider_ref: Option<&dyn caliper_core::TelemetryProvider> = match (&session, &provider) {
+        (Some(s), _) => Some(s as &dyn caliper_core::TelemetryProvider),
+        (None, Some(p)) => Some(p as &dyn caliper_core::TelemetryProvider),
+        (None, None) => None,
+    };
 
     let progress_tx = tx.clone();
     let cancel = Arc::clone(&request.cancel);
@@ -362,6 +390,21 @@ mod tests {
         assert!(output.batch.composite_score.unwrap_or(0.0) > 0.0);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn live_cadence_gate_forwards_every_500ms_tick_with_jitter_and_drops_sub_interval_bursts() {
+        assert_eq!(LIVE_MONITOR_INTERVAL, Duration::from_millis(500));
+        let mut gate = LiveCadenceGate::default();
+        let t0 = Instant::now();
+        assert!(gate.should_emit(t0));
+        // Duplicate burst 120 ms later is suppressed.
+        assert!(!gate.should_emit(t0 + Duration::from_millis(120)));
+        // Jittered 500 ms ticks (485 ms, 515 ms, 495 ms) all pass through at full 2 Hz.
+        assert!(gate.should_emit(t0 + Duration::from_millis(485)));
+        assert!(gate.should_emit(t0 + Duration::from_millis(1000)));
+        assert!(gate.should_emit(t0 + Duration::from_millis(1495)));
+        assert!(gate.should_emit(t0 + Duration::from_millis(2000)));
     }
 
     #[test]

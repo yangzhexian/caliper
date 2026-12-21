@@ -103,12 +103,12 @@ fn render_thermal_comparison_card(
         ) {
             t(
                 lang,
-                "PawnIO driver is installed. Elevate as administrator to read live CPU and motherboard temperatures.",
+                "PawnIO driver is installed. Elevate as administrator to read live CPU temperatures.",
             )
         } else {
             t(
                 lang,
-                "Elevate to read ACPI and shared-memory CPU/motherboard temperature sensors.",
+                "Elevate to read ACPI and shared-memory CPU temperature sensors.",
             )
         };
         body = body.child(divider(cx)).child(

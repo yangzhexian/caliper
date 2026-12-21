@@ -34,6 +34,8 @@ pub struct MultiSeriesLinePlot {
     lang: Lang,
     smooth: bool,
     fill_area: bool,
+    exact_y_domain: bool,
+    live_tail_dot: bool,
 }
 
 impl MultiSeriesLinePlot {
@@ -47,8 +49,18 @@ impl MultiSeriesLinePlot {
         lang: Lang,
         smooth: bool,
         fill_area: bool,
+        exact_y_domain: bool,
+        live_tail_dot: bool,
     ) -> Self {
-        let y_domain = padded_linear_domain(model.y_min, model.y_max, 0.12, true);
+        let y_domain = if exact_y_domain
+            && model.y_min.is_finite()
+            && model.y_max.is_finite()
+            && model.y_max > model.y_min
+        {
+            (model.y_min, model.y_max)
+        } else {
+            padded_linear_domain(model.y_min, model.y_max, 0.12, true)
+        };
         let (lo, hi) = y_domain;
         let steps = (Y_TICK_COUNT - 1) as f64;
         let y_ticks: Vec<(f64, SharedString)> = (0..Y_TICK_COUNT)
@@ -69,6 +81,8 @@ impl MultiSeriesLinePlot {
             lang,
             smooth,
             fill_area,
+            exact_y_domain,
+            live_tail_dot,
         }
     }
 
@@ -294,7 +308,7 @@ impl Plot for MultiSeriesLinePlot {
         let origin_x = bounds.origin.x.as_f32();
         let origin_y = bounds.origin.y.as_f32();
         let bottom_abs = origin_y + bottom;
-        let show_dots = x_len <= 16;
+        let show_dots = !self.live_tail_dot && x_len <= 16;
 
         let geom = SeriesPathGeometry {
             x_len,
@@ -317,6 +331,7 @@ impl Plot for MultiSeriesLinePlot {
                     s_idx,
                     self.smooth,
                     self.fill_area,
+                    self.exact_y_domain,
                     plot_w.to_bits(),
                     bottom.to_bits(),
                     self.y_axis_gutter.to_bits(),
@@ -351,6 +366,41 @@ impl Plot for MultiSeriesLinePlot {
 
                 if let Some(sp) = stroke_path {
                     window.paint_path(sp, stroke);
+                }
+
+                if self.live_tail_dot
+                    && let Some((last_idx, last_val)) = row
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find_map(|(i, v)| v.map(|yv| (i, yv)))
+                    && let Some(py_local) = y_scale.tick(&last_val)
+                {
+                    let px_local = self.x_at(last_idx, left, plot_w);
+                    let halo_r = 7.0_f32;
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            bounds.origin + point(px(px_local - halo_r), px(py_local - halo_r)),
+                            size(px(halo_r * 2.0), px(halo_r * 2.0)),
+                        ),
+                        px(halo_r),
+                        stroke.opacity(0.22),
+                        px(0.0),
+                        stroke.opacity(0.0),
+                        BorderStyle::default(),
+                    ));
+                    let r = 3.5_f32;
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            bounds.origin + point(px(px_local - r), px(py_local - r)),
+                            size(px(r * 2.0), px(r * 2.0)),
+                        ),
+                        px(r),
+                        stroke,
+                        px(1.5),
+                        bg,
+                        BorderStyle::default(),
+                    ));
                 }
 
                 if show_dots {

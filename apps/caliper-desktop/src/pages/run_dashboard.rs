@@ -1,7 +1,8 @@
 use crate::app::CaliperApp;
-use crate::charts::views::{cached_box_style, render_mini_sparkline};
+use crate::charts::views::{cached_box_style, render_multi_sparkline};
 use crate::ui::{
-    Lang, caption, card, divider, format_short_timestamp, page, page_header, swatch, t, tf,
+    Lang, caption, card, divider, format_short_timestamp, hex_hsla, page, page_header, swatch, t,
+    tf,
 };
 use caliper_core::{BenchmarkBatch, VerificationStatus, WorkloadResult};
 use caliper_view_logic::{
@@ -13,8 +14,8 @@ use gpui_kit::component::{IconName, *};
 use gpui_kit::*;
 
 pub const LIVE_PLOT_HEIGHT: f32 = 224.0;
-const SPARKLINE_MAX_POINTS: usize = 48;
-const SPARKLINE_HEIGHT: f32 = 22.0;
+const SPARKLINE_MAX_POINTS: usize = 64;
+const SPARKLINE_HEIGHT: f32 = 26.0;
 
 pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
     let lang = app.lang;
@@ -215,23 +216,26 @@ fn render_dimension_tile(
     );
     let readings = live_readings(&app.live_buffer, dim);
     let has_samples = !app.live_buffer.is_empty();
+    let y_domain = app.live_buffer.stabilized_domain(dim);
 
-    // Pick the primary available reading for the KPI sparkline (e.g. CPU or first active channel).
-    let sparkline = readings
+    // Collect smoothed sparklines for every available channel (CPU & GPU) on the stabilized domain.
+    let sparkline_series: Vec<(Vec<f64>, u32)> = readings
         .iter()
-        .find(|r| r.available())
+        .filter(|r| r.available())
         .map(|r| {
             (
                 app.live_buffer
-                    .sparkline_values(r.metric, SPARKLINE_MAX_POINTS),
+                    .smoothed_sparkline_values(r.metric, SPARKLINE_MAX_POINTS),
                 r.metric.component().color_hex(),
             )
         })
-        .filter(|(vals, _)| vals.len() >= 2);
+        .filter(|(vals, _)| vals.len() >= 2)
+        .collect();
 
-    let mut rows = div().v_flex().gap_1p5();
+    let mut rows = div().v_flex().gap_2();
     for (r_idx, reading) in readings.iter().enumerate() {
         let comp = reading.metric.component();
+        let comp_color = hex_hsla(comp.color_hex());
         let current_text = if reading.available() {
             format_live_value(reading.metric, reading.current)
         } else if has_samples {
@@ -261,7 +265,7 @@ fn render_dimension_tile(
                 .child(current_text)
         };
 
-        let line = div()
+        let header_row = div()
             .h_flex()
             .items_center()
             .justify_between()
@@ -293,7 +297,24 @@ fn render_dimension_tile(
                         peak_text.map(|p| div().text_size(px(11.0)).text_color(muted).child(p)),
                     ),
             );
-        rows = rows.child(line);
+
+        // Sleek stabilized level indicator bar per channel.
+        let level_bar = div()
+            .w_full()
+            .h(px(3.0))
+            .rounded_full()
+            .bg(theme.muted.opacity(0.45))
+            .overflow_hidden()
+            .children(reading.available().then(|| {
+                let frac = reading.fill_ratio.clamp(0.02, 1.0);
+                div()
+                    .h_full()
+                    .w(relative(frac))
+                    .rounded_full()
+                    .bg(comp_color.opacity(0.85))
+            }));
+
+        rows = rows.child(div().v_flex().gap_1().child(header_row).child(level_bar));
     }
 
     let mut tile = div()
@@ -319,8 +340,12 @@ fn render_dimension_tile(
             this.set_dashboard_dimension(dim, cx);
         }));
 
-    if let Some((vals, color_hex)) = sparkline {
-        tile = tile.child(render_mini_sparkline(vals, color_hex, SPARKLINE_HEIGHT));
+    if !sparkline_series.is_empty() {
+        tile = tile.child(render_multi_sparkline(
+            sparkline_series,
+            y_domain,
+            SPARKLINE_HEIGHT,
+        ));
     }
 
     if active {

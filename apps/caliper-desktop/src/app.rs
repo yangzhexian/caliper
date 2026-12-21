@@ -996,11 +996,21 @@ impl CaliperApp {
             CompareChartMode::Thermals => match cache.thermal_timeline.as_ref() {
                 Some((model, dense)) => {
                     let id = format!("thermal-timeline-{}", model.workload_id);
-                    let key =
-                        PlotSlotKey::multi_line(&id, cache.rev, plot_h, lang, is_dark, true, false);
+                    let is_pct = model.unit_symbol == "%";
+                    let model_arc = if is_pct {
+                        let mut clamped = (**model).clone();
+                        clamped.y_min = 0.0;
+                        clamped.y_max = 100.0;
+                        Arc::new(clamped)
+                    } else {
+                        Arc::clone(model)
+                    };
+                    let key = PlotSlotKey::multi_line(
+                        &id, cache.rev, plot_h, lang, is_dark, true, false, is_pct, false,
+                    );
                     let slot = PlotSlot::MultiLine {
                         id: SharedString::from(id),
-                        model: Arc::clone(model),
+                        model: model_arc,
                         dense_ys: Arc::clone(dense),
                         baseline_batch_id: Some(cache.baseline_id.clone()),
                         lang,
@@ -1008,6 +1018,8 @@ impl CaliperApp {
                         height: plot_h,
                         smooth: true,
                         fill_area: false,
+                        exact_y_domain: is_pct,
+                        live_tail_dot: false,
                     };
                     (key, slot)
                 }
@@ -1019,7 +1031,7 @@ impl CaliperApp {
                     let smooth = model.workload_id.starts_with("cpu.thermal_soak.")
                         || model.workload_id.starts_with("telemetry.");
                     let key = PlotSlotKey::multi_line(
-                        &id, cache.rev, plot_h, lang, is_dark, smooth, false,
+                        &id, cache.rev, plot_h, lang, is_dark, smooth, false, false, false,
                     );
                     let slot = PlotSlot::MultiLine {
                         id: SharedString::from(id),
@@ -1031,6 +1043,8 @@ impl CaliperApp {
                         height: plot_h,
                         smooth,
                         fill_area: false,
+                        exact_y_domain: false,
+                        live_tail_dot: false,
                     };
                     (key, slot)
                 }
@@ -1184,8 +1198,9 @@ impl CaliperApp {
                 let model = cache.model.as_ref().unwrap();
                 let dense = cache.dense_ys.as_ref().unwrap();
                 let id = format!("dash-live-plot-{}", model.workload_id);
-                let key =
-                    PlotSlotKey::multi_line(&id, cache.rev, plot_h, lang, is_dark, true, true);
+                let key = PlotSlotKey::multi_line(
+                    &id, cache.rev, plot_h, lang, is_dark, true, true, true, true,
+                );
                 let slot = PlotSlot::MultiLine {
                     id: SharedString::from(id),
                     model: Arc::clone(model),
@@ -1196,6 +1211,8 @@ impl CaliperApp {
                     height: plot_h,
                     smooth: true,
                     fill_area: true,
+                    exact_y_domain: true,
+                    live_tail_dot: true,
                 };
                 (key, slot)
             }
@@ -1599,7 +1616,7 @@ impl CaliperApp {
 
     /// Keeps `thermal_component` if it exists in `thermal_dimension` and has data; otherwise
     /// prefers the first component in that dimension with live readings (e.g. GPU on native
-    /// Windows where CPU/board temp needs PawnIO/Argus/HWiNFO), falling back to CPU.
+    /// Windows where CPU temp needs PawnIO/Argus/HWiNFO), falling back to CPU.
     fn prefer_available_thermal_component(&mut self) {
         let dim = self.thermal_dimension;
         let (selected, using_sample) = self.selected_compare_batches();
@@ -2725,12 +2742,12 @@ impl CaliperApp {
         });
         self.active_run_task = Some(task);
 
-        // 1 Hz clock updates only the isolated `live_progress_view` so elapsed timer ticks never
-        // re-render the live telemetry plot, KPI tiles, or outer app chrome.
+        // 0.5 s (500 ms) ticker updates only the isolated `live_progress_view` while a run is
+        // active (zero timers when idle) so progress/time stay aligned with 500 ms telemetry.
         let ticker = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_secs(1))
+                    .timer(crate::runner::LIVE_MONITOR_INTERVAL)
                     .await;
                 let keep = this
                     .update(cx, |app, cx| {
@@ -3682,6 +3699,13 @@ mod tests {
         );
         assert!(
             summary
+                .output_path
+                .join("charts")
+                .join("line_telemetry_cpu_temp_c.svg")
+                .exists()
+        );
+        assert!(
+            !summary
                 .output_path
                 .join("charts")
                 .join("line_telemetry_board_temp_c.svg")

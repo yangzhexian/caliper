@@ -692,16 +692,6 @@ fn print_cpu_probe_lines(
                 |v| format!("{v:.1} C")
             )
     );
-    println!(
-        "  Board Temp : {}",
-        summary
-            .peak_board_temp_c
-            .or(summary.avg_board_temp_c)
-            .map_or_else(
-                || "n/a (sensor unavailable)".into(),
-                |v| format!("{v:.1} C")
-            )
-    );
 
     if let Some(last) = last_sample {
         if !last.per_core_util_pct.is_empty() {

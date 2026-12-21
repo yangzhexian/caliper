@@ -54,6 +54,8 @@ pub enum PlotSlot {
         height: f32,
         smooth: bool,
         fill_area: bool,
+        exact_y_domain: bool,
+        live_tail_dot: bool,
     },
     Scatter {
         id: SharedString,
@@ -96,6 +98,7 @@ impl PlotSlotKey {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn multi_line(
         id: &str,
         rev: u64,
@@ -104,6 +107,8 @@ impl PlotSlotKey {
         is_dark: bool,
         smooth: bool,
         fill_area: bool,
+        exact_y_domain: bool,
+        live_tail_dot: bool,
     ) -> Self {
         Self {
             kind: 1,
@@ -114,7 +119,10 @@ impl PlotSlotKey {
             radius_bits: 0,
             lang,
             is_dark,
-            flags: (smooth as u8) | ((fill_area as u8) << 1),
+            flags: (smooth as u8)
+                | ((fill_area as u8) << 1)
+                | ((exact_y_domain as u8) << 2)
+                | ((live_tail_dot as u8) << 3),
         }
     }
 
@@ -203,6 +211,8 @@ impl Render for PlotSlotView {
                 height,
                 smooth,
                 fill_area,
+                exact_y_domain,
+                live_tail_dot,
             } => {
                 let plot = MultiSeriesLinePlot::new(
                     id.clone(),
@@ -213,6 +223,8 @@ impl Render for PlotSlotView {
                     *lang,
                     *smooth,
                     *fill_area,
+                    *exact_y_domain,
+                    *live_tail_dot,
                 );
                 div().w_full().h(px(*height)).child(plot).into_any_element()
             }
@@ -371,97 +383,125 @@ impl Render for LiveProgressView {
     }
 }
 
-/// Compact, zero-listener trend sparkline painted directly with a monotone cubic path + subtle
-/// vertical gradient fill for Run Dashboard KPI cards.
-pub fn render_mini_sparkline(values: Vec<f64>, color_hex: u32, height: f32) -> impl IntoElement {
-    let stroke = hex_hsla(color_hex);
+/// Compact, zero-listener multi-channel trend sparkline painted directly with Fritsch-Carlson
+/// monotone cubic paths, subtle vertical gradient fill, and a stabilized Y-axis domain so 0.5 s
+/// KPI cards stay calm and proportional across all 4 sensor dimensions.
+pub fn render_multi_sparkline(
+    series: Vec<(Vec<f64>, u32)>,
+    y_domain: (f64, f64),
+    height: f32,
+) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _cx| {
-            if values.len() < 2 {
-                return;
-            }
             let w = bounds.size.width.as_f32();
             let h = bounds.size.height.as_f32();
-            if w <= 2.0 || h <= 2.0 {
+            if w <= 2.0 || h <= 2.0 || series.is_empty() {
                 return;
             }
-            let mut min_v = f64::INFINITY;
-            let mut max_v = f64::NEG_INFINITY;
-            for &v in &values {
-                if v.is_finite() {
-                    min_v = min_v.min(v);
-                    max_v = max_v.max(v);
-                }
-            }
-            if !min_v.is_finite() || !max_v.is_finite() {
-                return;
-            }
-            let span = (max_v - min_v).abs();
-            let (lo, hi) = if span > 1e-4 {
-                (min_v - span * 0.12, max_v + span * 0.12)
-            } else {
-                let pad = (max_v.abs() * 0.1).max(1.0);
-                (min_v - pad, max_v + pad)
-            };
+            let (lo, hi) =
+                if y_domain.0.is_finite() && y_domain.1.is_finite() && y_domain.1 > y_domain.0 {
+                    y_domain
+                } else {
+                    let mut min_v = f64::INFINITY;
+                    let mut max_v = f64::NEG_INFINITY;
+                    for (vals, _) in &series {
+                        for &v in vals {
+                            if v.is_finite() {
+                                min_v = min_v.min(v);
+                                max_v = max_v.max(v);
+                            }
+                        }
+                    }
+                    if !min_v.is_finite() || !max_v.is_finite() {
+                        return;
+                    }
+                    let span = (max_v - min_v).abs();
+                    let pad = if span > 1e-4 {
+                        span * 0.12
+                    } else {
+                        (max_v.abs() * 0.1).max(1.0)
+                    };
+                    (min_v - pad, max_v + pad)
+                };
             let inv_span = 1.0 / (hi - lo).max(1e-6);
 
             let ox = bounds.origin.x.as_f32();
             let oy = bounds.origin.y.as_f32();
-            let pad_y = 2.0_f32;
+            let pad_y = 3.0_f32;
             let usable_h = (h - pad_y * 2.0).max(1.0);
-            let denom = (values.len() - 1) as f32;
-
-            let pts: Vec<(f32, f32)> = values
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| {
-                    let x = ox + (i as f32 / denom) * w;
-                    let norm = ((v - lo) * inv_span).clamp(0.0, 1.0) as f32;
-                    let y = oy + pad_y + (1.0 - norm) * usable_h;
-                    (x, y)
-                })
-                .collect();
-
             let bottom_y = oy + h;
-            let mut fill_builder = PathBuilder::fill();
-            fill_builder.move_to(point(px(pts[0].0), px(bottom_y)));
-            fill_builder.line_to(point(px(pts[0].0), px(pts[0].1)));
 
-            let mut stroke_builder = PathBuilder::stroke(px(1.5));
-            stroke_builder.move_to(point(px(pts[0].0), px(pts[0].1)));
-
-            if pts.len() >= 3 {
-                for seg in monotone_cubic_segments(&pts) {
-                    let to = point(px(seg.p1.0), px(seg.p1.1));
-                    let c1 = point(px(seg.c1.0), px(seg.c1.1));
-                    let c2 = point(px(seg.c2.0), px(seg.c2.1));
-                    stroke_builder.cubic_bezier_to(to, c1, c2);
-                    fill_builder.cubic_bezier_to(to, c1, c2);
+            for (idx, (values, color_hex)) in series.iter().enumerate() {
+                if values.len() < 2 {
+                    continue;
                 }
-            } else {
-                for &(x, y) in &pts[1..] {
-                    let pt = point(px(x), px(y));
-                    stroke_builder.line_to(pt);
-                    fill_builder.line_to(pt);
+                let stroke = hex_hsla(*color_hex);
+                let denom = (values.len() - 1) as f32;
+                let pts: Vec<(f32, f32)> = values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| {
+                        let x = ox + (i as f32 / denom) * w;
+                        let norm = ((v - lo) * inv_span).clamp(0.0, 1.0) as f32;
+                        let y = oy + pad_y + (1.0 - norm) * usable_h;
+                        (x, y)
+                    })
+                    .collect();
+
+                let mut fill_builder = PathBuilder::fill();
+                fill_builder.move_to(point(px(pts[0].0), px(bottom_y)));
+                fill_builder.line_to(point(px(pts[0].0), px(pts[0].1)));
+
+                let mut stroke_builder = PathBuilder::stroke(px(1.5));
+                stroke_builder.move_to(point(px(pts[0].0), px(pts[0].1)));
+
+                if pts.len() >= 3 {
+                    for seg in monotone_cubic_segments(&pts) {
+                        let to = point(px(seg.p1.0), px(seg.p1.1));
+                        let c1 = point(px(seg.c1.0), px(seg.c1.1));
+                        let c2 = point(px(seg.c2.0), px(seg.c2.1));
+                        stroke_builder.cubic_bezier_to(to, c1, c2);
+                        fill_builder.cubic_bezier_to(to, c1, c2);
+                    }
+                } else {
+                    for &(x, y) in &pts[1..] {
+                        let pt = point(px(x), px(y));
+                        stroke_builder.line_to(pt);
+                        fill_builder.line_to(pt);
+                    }
                 }
-            }
 
-            if let Some(&(last_x, _)) = pts.last() {
-                fill_builder.line_to(point(px(last_x), px(bottom_y)));
-                fill_builder.close();
-            }
+                if let Some(&(last_x, last_y)) = pts.last() {
+                    fill_builder.line_to(point(px(last_x), px(bottom_y)));
+                    fill_builder.close();
 
-            if let Ok(path) = fill_builder.build() {
-                let gradient = linear_gradient(
-                    180.0,
-                    linear_color_stop(stroke.opacity(0.22), 0.0),
-                    linear_color_stop(stroke.opacity(0.0), 1.0),
-                );
-                window.paint_path(path, gradient);
-            }
-            if let Ok(path) = stroke_builder.build() {
-                window.paint_path(path, stroke);
+                    let fill_opacity = if idx == 0 { 0.20 } else { 0.11 };
+                    if let Ok(path) = fill_builder.build() {
+                        let gradient = linear_gradient(
+                            180.0,
+                            linear_color_stop(stroke.opacity(fill_opacity), 0.0),
+                            linear_color_stop(stroke.opacity(0.0), 1.0),
+                        );
+                        window.paint_path(path, gradient);
+                    }
+                    if let Ok(path) = stroke_builder.build() {
+                        window.paint_path(path, stroke);
+                    }
+                    // Crisp live leading-edge dot.
+                    let r = 2.0_f32;
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(px(last_x - r), px(last_y - r)),
+                            size(px(r * 2.0), px(r * 2.0)),
+                        ),
+                        px(r),
+                        stroke,
+                        px(0.0),
+                        stroke,
+                        BorderStyle::default(),
+                    ));
+                }
             }
         },
     )
