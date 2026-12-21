@@ -206,10 +206,12 @@ pub struct TelemetrySummary {
     pub sample_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// Average motherboard / system temperature (Argus or HWiNFO import only).
+    /// Deprecated in WP-505: retained solely for Schema v1 deserialization backward compatibility.
+    /// New batches never populate or serialize motherboard temperature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_board_temp_c: Option<f64>,
-    /// Peak motherboard / system temperature (Argus or HWiNFO import only).
+    /// Deprecated in WP-505: retained solely for Schema v1 deserialization backward compatibility.
+    /// New batches never populate or serialize motherboard temperature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_board_temp_c: Option<f64>,
     /// Average GPU engine utilization percentage.
@@ -253,7 +255,8 @@ pub struct TelemetrySample {
     pub per_core_util_pct: Vec<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub per_core_clock_mhz: Vec<f64>,
-    /// Motherboard / system temperature (Argus or HWiNFO import only; `None` natively).
+    /// Deprecated in WP-505: retained solely for Schema v1 deserialization backward compatibility.
+    /// New samples never populate or serialize motherboard temperature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_temp_c: Option<f64>,
     /// GPU engine utilization percentage.
@@ -503,30 +506,53 @@ mod tests {
     }
 
     #[test]
-    fn legacy_samples_and_summaries_lack_board_and_gpu_util_fields_losslessly() {
-        let legacy_line =
-            r#"{"timestamp_utc":"2026-12-14T08:00:00Z","elapsed_ms":500,"cpu_temp_c":71.5}"#;
-        let sample: TelemetrySample = serde_json::from_str(legacy_line).expect("legacy sample");
+    fn legacy_v1_board_temp_fields_deserialize_losslessly_and_new_outputs_omit_them() {
+        // Legacy v1 .tel.jsonl line with deprecated `board_temp_c` must deserialize without error.
+        let legacy_board_line = r#"{"timestamp_utc":"2026-12-14T08:00:00Z","elapsed_ms":500,"cpu_temp_c":71.5,"board_temp_c":41.0,"gpu_util_pct":97.0}"#;
+        let sample: TelemetrySample =
+            serde_json::from_str(legacy_board_line).expect("legacy sample with board_temp_c");
         assert_eq!(sample.cpu_temp_c, Some(71.5));
-        assert!(sample.board_temp_c.is_none());
-        assert!(sample.gpu_util_pct.is_none());
-        let out = serde_json::to_string(&sample).unwrap();
-        assert!(!out.contains("board_temp_c"));
-        assert!(!out.contains("gpu_util_pct"));
+        assert_eq!(sample.board_temp_c, Some(41.0));
+        assert_eq!(sample.gpu_util_pct, Some(97.0));
 
-        let with_new = TelemetrySample {
-            board_temp_c: Some(41.0),
-            gpu_util_pct: Some(97.0),
-            ..sample
+        // Legacy v1 batch JSON with deprecated `avg_board_temp_c` / `peak_board_temp_c` must deserialize losslessly.
+        let legacy_tel_json = r#"{"avg_cpu_temp_c":70.0,"peak_cpu_temp_c":78.5,"avg_board_temp_c":39.0,"peak_board_temp_c":43.5}"#;
+        let tel: TelemetrySummary =
+            serde_json::from_str(legacy_tel_json).expect("legacy summary with board temps");
+        assert_eq!(tel.avg_cpu_temp_c, Some(70.0));
+        assert_eq!(tel.peak_cpu_temp_c, Some(78.5));
+        assert_eq!(tel.avg_board_temp_c, Some(39.0));
+        assert_eq!(tel.peak_board_temp_c, Some(43.5));
+
+        // Fresh samples and summaries omit deprecated motherboard temperature fields on disk.
+        let fresh_sample = TelemetrySample {
+            timestamp_utc: "2026-12-20T08:00:00Z".into(),
+            elapsed_ms: 500,
+            cpu_temp_c: Some(72.0),
+            gpu_temp_c: Some(64.0),
+            ..Default::default()
         };
-        let round: TelemetrySample =
-            serde_json::from_str(&serde_json::to_string(&with_new).unwrap()).unwrap();
-        assert_eq!(round.board_temp_c, Some(41.0));
-        assert_eq!(round.gpu_util_pct, Some(97.0));
+        let fresh_sample_json = serde_json::to_string(&fresh_sample).unwrap();
+        assert!(!fresh_sample_json.contains("board_temp_c"));
 
-        let tel: TelemetrySummary = serde_json::from_str(r#"{"avg_cpu_temp_c":70.0}"#).unwrap();
-        assert!(tel.avg_board_temp_c.is_none());
-        assert!(tel.peak_board_temp_c.is_none());
-        assert!(tel.avg_gpu_util_pct.is_none());
+        let fresh_summary = TelemetrySummary {
+            avg_cpu_temp_c: Some(72.0),
+            peak_cpu_temp_c: Some(76.0),
+            ..Default::default()
+        };
+        let fresh_summary_json = serde_json::to_string(&fresh_summary).unwrap();
+        assert!(!fresh_summary_json.contains("avg_board_temp_c"));
+        assert!(!fresh_summary_json.contains("peak_board_temp_c"));
+
+        // Minimal v1 payloads lacking optional fields still deserialize cleanly.
+        let minimal_line = r#"{"timestamp_utc":"2026-12-14T08:00:00Z","elapsed_ms":500}"#;
+        let min_sample: TelemetrySample = serde_json::from_str(minimal_line).unwrap();
+        assert!(min_sample.board_temp_c.is_none());
+        assert!(min_sample.gpu_util_pct.is_none());
+
+        let min_tel: TelemetrySummary = serde_json::from_str(r#"{"avg_cpu_temp_c":70.0}"#).unwrap();
+        assert!(min_tel.avg_board_temp_c.is_none());
+        assert!(min_tel.peak_board_temp_c.is_none());
+        assert!(min_tel.avg_gpu_util_pct.is_none());
     }
 }

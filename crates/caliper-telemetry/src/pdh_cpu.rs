@@ -16,7 +16,6 @@ pub struct CpuSensorSnapshot {
     pub cpu_clock_mhz: Option<f64>,
     pub cpu_effective_clock_mhz: Option<f64>,
     pub cpu_temp_c: Option<f64>,
-    pub board_temp_c: Option<f64>,
     pub cpu_power_w: Option<f64>,
     pub mem_used_gib: Option<f64>,
     pub per_core_util_pct: Vec<f64>,
@@ -33,7 +32,6 @@ impl CpuSensorSnapshot {
             cpu_clock_mhz: self.cpu_clock_mhz,
             cpu_effective_clock_mhz: self.cpu_effective_clock_mhz,
             cpu_temp_c: self.cpu_temp_c,
-            board_temp_c: self.board_temp_c,
             cpu_power_w: self.cpu_power_w,
             mem_used_gib: self.mem_used_gib,
             per_core_util_pct: self.per_core_util_pct,
@@ -88,11 +86,11 @@ pub(crate) fn extract_ordered_core_values(
 }
 
 /// Converts PDH thermal readings (high-precision tenths-of-Kelvin or whole Kelvin)
-/// into valid Celsius readings (`5.0..=125.0 °C`), classifying into `(cpu_temp_c, board_temp_c)`.
-pub(crate) fn extract_thermal_zones_celsius(
+/// into a valid CPU Celsius reading (`5.0..=125.0 °C`), excluding board/ambient zones.
+pub(crate) fn extract_cpu_thermal_zone_celsius(
     items: &[(String, f64)],
     tenths_of_kelvin: bool,
-) -> (Option<f64>, Option<f64>) {
+) -> Option<f64> {
     let zones: Vec<(String, f64)> = items
         .iter()
         .filter_map(|(name, raw)| {
@@ -107,7 +105,7 @@ pub(crate) fn extract_thermal_zones_celsius(
             Some((name.clone(), celsius))
         })
         .collect();
-    crate::privileged_sensors::classify_thermal_zones(&zones)
+    crate::privileged_sensors::classify_cpu_thermal_zone(&zones)
 }
 
 /// Converts PDH thermal readings (high-precision tenths-of-Kelvin or whole Kelvin)
@@ -165,8 +163,8 @@ pub(crate) fn extract_power_meter_watts(items: &[(String, f64)]) -> Option<f64> 
 #[cfg(target_os = "windows")]
 mod imp {
     use super::{
-        CpuSensorSnapshot, extract_ordered_core_values, extract_power_meter_watts,
-        extract_thermal_zones_celsius,
+        CpuSensorSnapshot, extract_cpu_thermal_zone_celsius, extract_ordered_core_values,
+        extract_power_meter_watts,
     };
     use std::mem::{size_of, zeroed};
     use std::ptr;
@@ -333,30 +331,20 @@ mod imp {
                 .power_meter
                 .and_then(|c| extract_power_meter_watts(&read_array_counter(c, PDH_FMT_DOUBLE)));
 
-            let (hp_cpu, hp_board) = self
-                .thermal_hp
-                .map(|c| {
-                    extract_thermal_zones_celsius(&read_array_counter(c, PDH_FMT_DOUBLE), true)
+            let hp_cpu = self.thermal_hp.and_then(|c| {
+                extract_cpu_thermal_zone_celsius(&read_array_counter(c, PDH_FMT_DOUBLE), true)
+            });
+            let cpu_temp_c = hp_cpu.or_else(|| {
+                self.thermal_std.and_then(|c| {
+                    extract_cpu_thermal_zone_celsius(&read_array_counter(c, PDH_FMT_DOUBLE), false)
                 })
-                .unwrap_or((None, None));
-            let (std_cpu, std_board) = if hp_cpu.is_none() || hp_board.is_none() {
-                self.thermal_std
-                    .map(|c| {
-                        extract_thermal_zones_celsius(&read_array_counter(c, PDH_FMT_DOUBLE), false)
-                    })
-                    .unwrap_or((None, None))
-            } else {
-                (None, None)
-            };
-            let cpu_temp_c = hp_cpu.or(std_cpu);
-            let board_temp_c = hp_board.or(std_board);
+            });
 
             CpuSensorSnapshot {
                 cpu_util_pct,
                 cpu_clock_mhz,
                 cpu_effective_clock_mhz: None,
                 cpu_temp_c,
-                board_temp_c,
                 cpu_power_w,
                 mem_used_gib,
                 per_core_util_pct,

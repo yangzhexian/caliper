@@ -3,12 +3,11 @@
 //! Supplements standard PDH/NVML/DXGI telemetry without spawning any external processes or
 //! installing unsigned drivers:
 //! 1. **HWiNFO64 Shared Memory v2** (`Global\HWiNFO_SENS_SM2` / `Local\HWiNFO_SENS_SM2`) — reads
-//!    live CPU package / CCD delta / power / clocks, GPU sensors, and Motherboard / Chipset / VRM
-//!    temperatures when HWiNFO64 Shared Memory Support is enabled (requires administrator rights
-//!    for the `Global\` namespace).
+//!    live CPU package / CCD delta / power / clocks and GPU sensors when HWiNFO64 Shared Memory
+//!    Support is enabled (requires administrator rights for the `Global\` namespace).
 //! 2. **In-process COM WMI** (`IWbemLocator`):
-//!    - `root\LibreHardwareMonitor` / `root\OpenHardwareMonitor` `Sensor` table (CPU, GPU,
-//!      Motherboard temps & power when either monitor is running).
+//!    - `root\LibreHardwareMonitor` / `root\OpenHardwareMonitor` `Sensor` table (CPU & GPU temps
+//!      and power when either monitor is running).
 //!    - `root\WMI` `MSAcpi_ThermalZoneTemperature` (Windows ACPI thermal zones unlocked by
 //!      administrator elevation).
 //!
@@ -38,7 +37,6 @@ pub struct PrivilegedSensorSnapshot {
     pub gpu_clock_mhz: Option<f64>,
     pub gpu_util_pct: Option<f64>,
     pub gpu_fan_pct: Option<f64>,
-    pub board_temp_c: Option<f64>,
 }
 
 impl PrivilegedSensorSnapshot {
@@ -54,7 +52,6 @@ impl PrivilegedSensorSnapshot {
             || self.gpu_clock_mhz.is_some()
             || self.gpu_util_pct.is_some()
             || self.gpu_fan_pct.is_some()
-            || self.board_temp_c.is_some()
     }
 
     /// Returns `true` when this snapshot comes from a dedicated hardware sensor provider
@@ -102,9 +99,6 @@ impl PrivilegedSensorSnapshot {
         if self.gpu_fan_pct.is_none() {
             self.gpu_fan_pct = fallback.gpu_fan_pct;
         }
-        if self.board_temp_c.is_none() {
-            self.board_temp_c = fallback.board_temp_c;
-        }
     }
 }
 
@@ -125,10 +119,10 @@ fn valid_pct(v: f64) -> Option<f64> {
     (v.is_finite() && (0.0..=100.0).contains(&v)).then_some(v)
 }
 
-/// Classifies ACPI/PDH thermal zone `(instance_name, celsius)` pairs into `(cpu_temp_c, board_temp_c)`.
-pub(crate) fn classify_thermal_zones(zones: &[(String, f64)]) -> (Option<f64>, Option<f64>) {
+/// Classifies ACPI/PDH thermal zone `(instance_name, celsius)` pairs into `cpu_temp_c`,
+/// excluding board/ambient/chipset thermal zones.
+pub(crate) fn classify_cpu_thermal_zone(zones: &[(String, f64)]) -> Option<f64> {
     let mut cpu_named: Option<f64> = None;
-    let mut board_named: Option<f64> = None;
     let mut generic: Vec<f64> = Vec::new();
 
     for (raw_name, temp_c) in zones {
@@ -136,7 +130,7 @@ pub(crate) fn classify_thermal_zones(zones: &[(String, f64)]) -> (Option<f64>, O
             continue;
         };
         let lower = raw_name.to_ascii_lowercase();
-        let is_board = lower.contains("board")
+        let is_non_cpu_zone = lower.contains("board")
             || lower.contains("motherboard")
             || lower.contains("mainboard")
             || lower.contains("pch")
@@ -157,11 +151,9 @@ pub(crate) fn classify_thermal_zones(zones: &[(String, f64)]) -> (Option<f64>, O
             || lower.contains("proc")
             || lower.contains("peci");
 
-        if is_board && !is_cpu {
-            board_named = Some(board_named.map_or(c, |cur| cur.max(c)));
-        } else if is_cpu {
+        if is_cpu {
             cpu_named = Some(cpu_named.map_or(c, |cur| cur.max(c)));
-        } else {
+        } else if !is_non_cpu_zone {
             generic.push(c);
         }
     }
@@ -169,18 +161,9 @@ pub(crate) fn classify_thermal_zones(zones: &[(String, f64)]) -> (Option<f64>, O
     if cpu_named.is_none() && !generic.is_empty() {
         let hottest = generic.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         cpu_named = valid_temp_c(hottest);
-        if board_named.is_none() && generic.len() >= 2 {
-            let coolest = generic.iter().copied().fold(f64::INFINITY, f64::min);
-            if (hottest - coolest).abs() > 0.25 {
-                board_named = valid_temp_c(coolest);
-            }
-        }
-    } else if board_named.is_none() && !generic.is_empty() {
-        let hottest_generic = generic.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        board_named = valid_temp_c(hottest_generic);
     }
 
-    (cpu_named, board_named)
+    cpu_named
 }
 
 // ── HWiNFO64 Shared Memory v2 binary parser (pure Rust, unit-testable) ───────
@@ -236,24 +219,6 @@ fn sensor_is_gpu(sensor_name: &str) -> bool {
         || s.contains("arc ")
 }
 
-fn sensor_is_board(sensor_name: &str) -> bool {
-    let s = sensor_name.to_ascii_lowercase();
-    s.contains("motherboard")
-        || s.contains("mainboard")
-        || s.contains("nuvoton")
-        || s.contains("ite ")
-        || s.contains("nct6")
-        || s.contains("it8")
-        || s.contains("asus")
-        || s.contains("msi")
-        || s.contains("gigabyte")
-        || s.contains("asrock")
-        || s.contains("chipset")
-        || s.contains("pch")
-        || s.contains("acpi")
-        || s.contains("ec")
-}
-
 /// Parses a raw HWiNFO64 Shared Memory v2 byte buffer into a [`PrivilegedSensorSnapshot`].
 pub(crate) fn parse_hwinfo_shm_bytes(buf: &[u8]) -> Option<PrivilegedSensorSnapshot> {
     if buf.len() < HWINFO_HEADER_MIN_LEN {
@@ -295,7 +260,6 @@ pub(crate) fn parse_hwinfo_shm_bytes(buf: &[u8]) -> Option<PrivilegedSensorSnaps
     };
 
     let mut cpu_temp_prio: Option<(u8, f64)> = None;
-    let mut board_temp_prio: Option<(u8, f64)> = None;
     let mut gpu_temp_prio: Option<(u8, f64)> = None;
     let mut cpu_power_prio: Option<(u8, f64)> = None;
     let mut gpu_power_prio: Option<(u8, f64)> = None;
@@ -330,7 +294,6 @@ pub(crate) fn parse_hwinfo_shm_bytes(buf: &[u8]) -> Option<PrivilegedSensorSnaps
         let lbl = label.to_ascii_lowercase();
         let is_cpu = sensor_is_cpu(sensor_name) || lbl.starts_with("cpu");
         let is_gpu = sensor_is_gpu(sensor_name) || lbl.starts_with("gpu");
-        let is_board = sensor_is_board(sensor_name) && !is_gpu;
 
         match reading_type {
             HWINFO_TYPE_TEMP => {
@@ -372,29 +335,6 @@ pub(crate) fn parse_hwinfo_shm_bytes(buf: &[u8]) -> Option<PrivilegedSensorSnaps
                     };
                     if prio > 0 && gpu_temp_prio.is_none_or(|(p, _)| prio > p) {
                         gpu_temp_prio = Some((prio, temp));
-                    }
-                }
-                if is_board && !lbl.contains("cpu") && !lbl.contains("gpu") {
-                    let prio = if lbl == "motherboard"
-                        || lbl == "mainboard"
-                        || lbl == "system"
-                        || lbl == "systin"
-                    {
-                        4
-                    } else if lbl.contains("motherboard")
-                        || lbl.contains("mainboard")
-                        || lbl.contains("system")
-                    {
-                        3
-                    } else if lbl.contains("chipset") || lbl.contains("pch") {
-                        2
-                    } else if lbl.contains("vrm") || lbl.contains("mos") {
-                        1
-                    } else {
-                        0
-                    };
-                    if prio > 0 && board_temp_prio.is_none_or(|(p, _)| prio > p) {
-                        board_temp_prio = Some((prio, temp));
                     }
                 }
             }
@@ -472,7 +412,6 @@ pub(crate) fn parse_hwinfo_shm_bytes(buf: &[u8]) -> Option<PrivilegedSensorSnaps
     }
 
     snap.cpu_temp_c = cpu_temp_prio.map(|(_, v)| v);
-    snap.board_temp_c = board_temp_prio.map(|(_, v)| v);
     snap.gpu_temp_c = gpu_temp_prio.map(|(_, v)| v);
     snap.cpu_power_w = cpu_power_prio.map(|(_, v)| v);
     snap.gpu_power_w = gpu_power_prio.map(|(_, v)| v);
@@ -508,7 +447,6 @@ pub(crate) fn classify_lhm_wmi_rows(rows: &[LhmWmiRow]) -> Option<PrivilegedSens
     };
 
     let mut cpu_temp_prio: Option<(u8, f64)> = None;
-    let mut board_temp_prio: Option<(u8, f64)> = None;
     let mut gpu_temp_prio: Option<(u8, f64)> = None;
     let mut cpu_power_prio: Option<(u8, f64)> = None;
     let mut gpu_power_prio: Option<(u8, f64)> = None;
@@ -525,7 +463,6 @@ pub(crate) fn classify_lhm_wmi_rows(rows: &[LhmWmiRow]) -> Option<PrivilegedSens
 
         let is_cpu = id.contains("/amdcpu/") || id.contains("/intelcpu/");
         let is_gpu = id.contains("/gpu-");
-        let is_board = id.contains("/lpc/") || id.contains("/mainboard/") || id.contains("/nct");
 
         if stype == "temperature" {
             let Some(temp) = valid_temp_c(row.value) else {
@@ -564,25 +501,6 @@ pub(crate) fn classify_lhm_wmi_rows(rows: &[LhmWmiRow]) -> Option<PrivilegedSens
                 if gpu_temp_prio.is_none_or(|(p, _)| prio > p) {
                     gpu_temp_prio = Some((prio, temp));
                 }
-            } else if is_board && !name.contains("cpu") {
-                let prio = if name == "motherboard" || name == "system" || name == "systin" {
-                    4
-                } else if name.contains("motherboard")
-                    || name.contains("system")
-                    || name.contains("chipset")
-                    || name.contains("pch")
-                {
-                    3
-                } else if name.contains("vrm") || name.contains("mos") {
-                    2
-                } else if name.contains("temperature #1") {
-                    1
-                } else {
-                    0
-                };
-                if prio > 0 && board_temp_prio.is_none_or(|(p, _)| prio > p) {
-                    board_temp_prio = Some((prio, temp));
-                }
             }
         } else if stype == "power" {
             let Some(watts) = valid_power_w(row.value) else {
@@ -613,7 +531,6 @@ pub(crate) fn classify_lhm_wmi_rows(rows: &[LhmWmiRow]) -> Option<PrivilegedSens
     }
 
     snap.cpu_temp_c = cpu_temp_prio.map(|(_, v)| v);
-    snap.board_temp_c = board_temp_prio.map(|(_, v)| v);
     snap.gpu_temp_c = gpu_temp_prio.map(|(_, v)| v);
     snap.cpu_power_w = cpu_power_prio.map(|(_, v)| v);
     snap.gpu_power_w = gpu_power_prio.map(|(_, v)| v);
@@ -628,7 +545,7 @@ pub(crate) fn classify_lhm_wmi_rows(rows: &[LhmWmiRow]) -> Option<PrivilegedSens
 mod imp {
     use super::{
         ACPI_WMI_SOURCE, HWINFO_HEADER_MIN_LEN, LhmWmiRow, PrivilegedSensorSnapshot,
-        classify_lhm_wmi_rows, classify_thermal_zones, parse_hwinfo_shm_bytes, read_u32_le,
+        classify_cpu_thermal_zone, classify_lhm_wmi_rows, parse_hwinfo_shm_bytes, read_u32_le,
     };
     use crate::elevation::is_process_elevated;
     use crate::pawnio_sensors::PawnIoSensorCollector;
@@ -741,9 +658,7 @@ mod imp {
             }
 
             if self.has_hwinfo_shm
-                && (combined.cpu_temp_c.is_none()
-                    || combined.board_temp_c.is_none()
-                    || combined.cpu_power_w.is_none())
+                && (combined.cpu_temp_c.is_none() || combined.cpu_power_w.is_none())
                 && let Some(hw) = read_hwinfo_shm_snapshot()
             {
                 if combined.has_any_reading() {
@@ -754,7 +669,7 @@ mod imp {
             }
 
             if let Some(ref svc) = self.lhm_services
-                && (combined.cpu_temp_c.is_none() || combined.board_temp_c.is_none())
+                && combined.cpu_temp_c.is_none()
                 && let Some(lhm) = query_lhm_wmi(svc)
             {
                 if combined.has_any_reading() {
@@ -765,7 +680,7 @@ mod imp {
             }
 
             if let Some(ref svc) = self.acpi_services
-                && (combined.cpu_temp_c.is_none() || combined.board_temp_c.is_none())
+                && combined.cpu_temp_c.is_none()
                 && let Some(acpi) = query_acpi_wmi(svc)
             {
                 if combined.has_any_reading() {
@@ -946,11 +861,10 @@ mod imp {
             }
         }
 
-        let (cpu_temp_c, board_temp_c) = classify_thermal_zones(&zones);
+        let cpu_temp_c = classify_cpu_thermal_zone(&zones);
         let snap = PrivilegedSensorSnapshot {
             source: Some(ACPI_WMI_SOURCE),
             cpu_temp_c,
-            board_temp_c,
             ..Default::default()
         };
         snap.has_any_reading().then_some(snap)
@@ -1079,7 +993,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_synthetic_hwinfo_shm_for_cpu_gpu_and_motherboard_thermals() {
+    fn parses_synthetic_hwinfo_shm_for_cpu_and_gpu_thermals() {
         let buf = build_synthetic_hwinfo_shm(
             &[
                 "CPU [#0]: AMD Ryzen 9 9950X: Enhanced",
@@ -1122,7 +1036,6 @@ mod tests {
         assert!((snap.cpu_ccd_delta_c.unwrap() - 4.2).abs() < 1e-6);
         assert!((snap.cpu_power_w.unwrap() - 162.4).abs() < 1e-6);
         assert!((snap.cpu_effective_clock_mhz.unwrap() - 5400.0).abs() < 1e-6);
-        assert!((snap.board_temp_c.unwrap() - 39.5).abs() < 1e-6);
         assert!((snap.gpu_temp_c.unwrap() - 66.0).abs() < 1e-6);
         assert!((snap.gpu_power_w.unwrap() - 215.0).abs() < 1e-6);
         assert!((snap.gpu_clock_mhz.unwrap() - 2790.0).abs() < 1e-6);
@@ -1186,21 +1099,22 @@ mod tests {
         assert!((snap.cpu_temp_c.unwrap() - 71.2).abs() < 1e-6);
         assert!((snap.cpu_ccd_delta_c.unwrap() - 2.5).abs() < 1e-6);
         assert!((snap.cpu_power_w.unwrap() - 145.0).abs() < 1e-6);
-        assert!((snap.board_temp_c.unwrap() - 38.0).abs() < 1e-6);
         assert!((snap.gpu_temp_c.unwrap() - 63.0).abs() < 1e-6);
 
-        let (cpu_c, board_c) = classify_thermal_zones(&[
+        let cpu_c = classify_cpu_thermal_zone(&[
             (r"ACPI\ThermalZone\CPUZ_0".into(), 64.5),
             (r"ACPI\ThermalZone\SYSZ_0".into(), 39.0),
         ]);
         assert!((cpu_c.unwrap() - 64.5).abs() < 1e-6);
-        assert!((board_c.unwrap() - 39.0).abs() < 1e-6);
 
-        let (cpu_anon, board_anon) = classify_thermal_zones(&[
+        let cpu_anon = classify_cpu_thermal_zone(&[
             (r"ACPI\ThermalZone\TZ00_0".into(), 58.0),
             (r"ACPI\ThermalZone\TZ01_0".into(), 37.5),
         ]);
         assert!((cpu_anon.unwrap() - 58.0).abs() < 1e-6);
-        assert!((board_anon.unwrap() - 37.5).abs() < 1e-6);
+
+        // Board/system-only zones never pollute CPU temperature.
+        let board_only = classify_cpu_thermal_zone(&[(r"ACPI\ThermalZone\SYSZ_0".into(), 39.0)]);
+        assert!(board_only.is_none());
     }
 }

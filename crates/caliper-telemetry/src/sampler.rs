@@ -78,8 +78,8 @@ pub fn telemetry_source_label_with_privileged(
 
 /// Overlays readings from an elevated or shared-memory sensor snapshot onto `sample`.
 ///
-/// Dedicated sensor providers (HWiNFO Shared Memory, LibreHardwareMonitor) override generic
-/// PDH thermal stubs for CPU/motherboard channels while preserving native NVML/ADL GPU metrics.
+/// Dedicated sensor providers (PawnIO, HWiNFO Shared Memory, LibreHardwareMonitor) override generic
+/// PDH thermal stubs for CPU channels while preserving native NVML/ADL GPU metrics.
 pub(crate) fn merge_privileged_snapshot(
     sample: &mut TelemetrySample,
     priv_snap: &PrivilegedSensorSnapshot,
@@ -110,11 +110,6 @@ pub(crate) fn merge_privileged_snapshot(
         && sample.cpu_clock_mhz.is_none()
     {
         sample.cpu_clock_mhz = Some(clk);
-    }
-    if let Some(t) = priv_snap.board_temp_c
-        && (prefer_cpu || sample.board_temp_c.is_none())
-    {
-        sample.board_temp_c = Some(t);
     }
     if sample.gpu_temp_c.is_none() {
         sample.gpu_temp_c = priv_snap.gpu_temp_c;
@@ -400,6 +395,343 @@ impl LiveTelemetryProvider {
     pub fn gpu_filter(&self) -> Option<&str> {
         self.gpu_filter.as_deref()
     }
+
+    /// Starts a run-scoped continuous 500 ms sampler session that keeps collectors open across
+    /// warm-ups, workload switches, and cooldowns without re-initialization gaps, while keeping
+    /// per-workload `WorkloadTelemetryCapture` windows strictly isolated.
+    ///
+    /// Dropping the returned [`LiveTelemetrySession`] stops and joins the sampler thread cleanly.
+    pub fn start_continuous_session(&self) -> Option<LiveTelemetrySession> {
+        LiveTelemetrySession::start(
+            self.sample_interval,
+            self.preflight_duration,
+            self.gpu_filter.clone(),
+            self.live_sink.clone(),
+        )
+    }
+}
+
+/// Persistent run-scoped 500 ms telemetry session implementing [`TelemetryProvider`].
+///
+/// Streams uninterrupted 500 ms samples to the configured `live_sink` across multi-workload
+/// transitions while isolating each workload's recorded `.tel.jsonl` samples and
+/// `TelemetrySummary` strictly to its `[start_window, stop]` window.
+pub struct LiveTelemetrySession {
+    preflight_duration: Duration,
+    state: Arc<(Mutex<SessionState>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+struct ActiveWindowState {
+    workload_id: String,
+    started_at: Instant,
+    samples: Vec<TelemetrySample>,
+}
+
+struct SessionState {
+    shutdown: bool,
+    active_window: Option<ActiveWindowState>,
+    pending_stop: Option<mpsc::SyncSender<SamplerResult>>,
+}
+
+impl LiveTelemetrySession {
+    fn start(
+        interval: Duration,
+        preflight_duration: Duration,
+        gpu_filter: Option<String>,
+        live_sink: Option<LiveSampleSink>,
+    ) -> Option<Self> {
+        let state = Arc::new((
+            Mutex::new(SessionState {
+                shutdown: false,
+                active_window: None,
+                pending_stop: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
+
+        let handle = thread::Builder::new()
+            .name("caliper-live-session".into())
+            .spawn(move || {
+                run_session_loop(interval, gpu_filter, live_sink, worker_state, ready_tx);
+            })
+            .ok()?;
+
+        match ready_rx.recv() {
+            Ok(true) => Some(Self {
+                preflight_duration,
+                state,
+                handle: Some(handle),
+            }),
+            _ => {
+                let _ = handle.join();
+                None
+            }
+        }
+    }
+}
+
+impl TelemetryProvider for LiveTelemetrySession {
+    fn preflight_check(&self) -> Vec<String> {
+        run_preflight_idle_check(self.preflight_duration)
+    }
+
+    fn start_window(&self, workload_id: &str) -> Option<Box<dyn ActiveTelemetryWindow>> {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.shutdown {
+            return None;
+        }
+        guard.active_window = Some(ActiveWindowState {
+            workload_id: workload_id.to_string(),
+            started_at: Instant::now(),
+            samples: Vec::new(),
+        });
+        cvar.notify_all();
+        Some(Box::new(SessionWindow {
+            state: Arc::clone(&self.state),
+            stopped: false,
+        }))
+    }
+}
+
+impl Drop for LiveTelemetrySession {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct SessionWindow {
+    state: Arc<(Mutex<SessionState>, Condvar)>,
+    stopped: bool,
+}
+
+impl ActiveTelemetryWindow for SessionWindow {
+    fn stop(mut self: Box<Self>) -> WorkloadTelemetryCapture {
+        self.stopped = true;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let (lock, cvar) = &*self.state;
+        {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                let samples = guard
+                    .active_window
+                    .take()
+                    .map(|w| w.samples)
+                    .unwrap_or_default();
+                let summary = summarize_telemetry_samples(&samples, "none");
+                return WorkloadTelemetryCapture {
+                    summary,
+                    samples,
+                    warnings: Vec::new(),
+                };
+            }
+            guard.pending_stop = Some(reply_tx);
+            cvar.notify_all();
+        }
+
+        let res = reply_rx.recv().unwrap_or(SamplerResult {
+            samples: Vec::new(),
+            source: "none".to_string(),
+        });
+        let summary = summarize_telemetry_samples(&res.samples, &res.source);
+        WorkloadTelemetryCapture {
+            summary,
+            samples: res.samples,
+            warnings: Vec::new(),
+        }
+    }
+}
+
+impl Drop for SessionWindow {
+    fn drop(&mut self) {
+        if !self.stopped {
+            let (lock, _) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active_window = None;
+        }
+    }
+}
+
+/// Advances a periodic tick deadline to the next slot strictly in the future without drift.
+pub(crate) fn advance_deadline(
+    mut next_tick: Instant,
+    now: Instant,
+    interval: Duration,
+) -> Instant {
+    if interval.is_zero() {
+        return now;
+    }
+    while next_tick <= now {
+        next_tick += interval;
+    }
+    next_tick
+}
+
+fn collect_unified_sample(
+    cpu: &mut Option<PdhCpuCollector>,
+    gpu: &mut Option<GpuTelemetryCollector>,
+    privileged: &mut Option<PrivilegedSensorCollector>,
+    observed_gpu_backend: &mut Option<&'static str>,
+    observed_priv_source: &mut Option<&'static str>,
+    workload_id: Option<&str>,
+    elapsed_ms: u64,
+    allow_cpu: bool,
+) -> TelemetrySample {
+    let cpu_snap = if allow_cpu {
+        cpu.as_mut().map(PdhCpuCollector::collect_snapshot)
+    } else {
+        None
+    };
+    let gpu_snap = gpu.as_mut().map(GpuTelemetryCollector::collect_snapshot);
+    if let Some(ref g) = gpu_snap {
+        *observed_gpu_backend = Some(g.backend);
+    }
+    let mut sample = merge_sensor_snapshots(cpu_snap, gpu_snap.as_ref(), workload_id, elapsed_ms);
+    if let Some(priv_snap) = privileged
+        .as_mut()
+        .and_then(PrivilegedSensorCollector::collect_snapshot)
+    {
+        if observed_priv_source.is_none() {
+            *observed_priv_source = priv_snap.source;
+        }
+        merge_privileged_snapshot(&mut sample, &priv_snap);
+    }
+    sample
+}
+
+fn run_session_loop(
+    interval: Duration,
+    gpu_filter: Option<String>,
+    live_sink: Option<LiveSampleSink>,
+    state: Arc<(Mutex<SessionState>, Condvar)>,
+    ready_tx: mpsc::SyncSender<bool>,
+) {
+    let mut cpu = PdhCpuCollector::open();
+    let mut gpu = GpuTelemetryCollector::open(gpu_filter.as_deref());
+    let mut privileged = PrivilegedSensorCollector::open();
+
+    if cpu.is_none() && gpu.is_none() && privileged.is_none() {
+        let _ = ready_tx.send(false);
+        return;
+    }
+    let _ = ready_tx.send(true);
+
+    let mut observed_gpu_backend: Option<&'static str> = gpu.as_ref().map(|g| g.backend_name());
+    let mut observed_priv_source: Option<&'static str> = None;
+    let session_start = Instant::now();
+    let mut next_tick = session_start + interval;
+    let (lock, cvar) = &*state;
+
+    loop {
+        let action = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(reply_tx) = guard.pending_stop.take() {
+                    let win = guard.active_window.take();
+                    break SessionAction::StopWindow(win, reply_tx);
+                }
+                if guard.shutdown {
+                    break SessionAction::Shutdown;
+                }
+                let now = Instant::now();
+                if now >= next_tick {
+                    let active_meta = guard
+                        .active_window
+                        .as_ref()
+                        .map(|w| (w.workload_id.clone(), w.started_at));
+                    break SessionAction::Tick(active_meta);
+                }
+                let wait = next_tick.saturating_duration_since(now);
+                let (next_guard, _) = cvar
+                    .wait_timeout(guard, wait)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+            }
+        };
+
+        match action {
+            SessionAction::Shutdown => break,
+            SessionAction::StopWindow(mut win_opt, reply_tx) => {
+                if let Some(ref mut win) = win_opt
+                    && win.samples.is_empty()
+                {
+                    let elapsed = win.started_at.elapsed();
+                    let allow_cpu = elapsed >= Duration::from_millis(50);
+                    if allow_cpu || gpu.is_some() || privileged.is_some() {
+                        let sample = collect_unified_sample(
+                            &mut cpu,
+                            &mut gpu,
+                            &mut privileged,
+                            &mut observed_gpu_backend,
+                            &mut observed_priv_source,
+                            Some(&win.workload_id),
+                            elapsed.as_millis() as u64,
+                            allow_cpu,
+                        );
+                        if let Some(ref sink) = live_sink {
+                            sink(&sample);
+                        }
+                        win.samples.push(sample);
+                    }
+                }
+                let source = telemetry_source_label_with_privileged(
+                    cpu.is_some(),
+                    observed_gpu_backend,
+                    observed_priv_source,
+                );
+                let samples = win_opt.map(|w| w.samples).unwrap_or_default();
+                let _ = reply_tx.send(SamplerResult { samples, source });
+            }
+            SessionAction::Tick(active_meta) => {
+                let now = Instant::now();
+                next_tick = advance_deadline(next_tick, now, interval);
+                let (wid_owned, elapsed_ms) = match &active_meta {
+                    Some((wid, started_at)) => {
+                        (Some(wid.as_str()), started_at.elapsed().as_millis() as u64)
+                    }
+                    None => (None, session_start.elapsed().as_millis() as u64),
+                };
+                let sample = collect_unified_sample(
+                    &mut cpu,
+                    &mut gpu,
+                    &mut privileged,
+                    &mut observed_gpu_backend,
+                    &mut observed_priv_source,
+                    wid_owned,
+                    elapsed_ms,
+                    true,
+                );
+                if let Some(ref sink) = live_sink {
+                    sink(&sample);
+                }
+                if let Some((_, started_at)) = active_meta {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(ref mut win) = guard.active_window
+                        && win.started_at == started_at
+                    {
+                        win.samples.push(sample);
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum SessionAction {
+    Tick(Option<(String, Instant)>),
+    StopWindow(Option<ActiveWindowState>, mpsc::SyncSender<SamplerResult>),
+    Shutdown,
 }
 
 impl TelemetryProvider for LiveTelemetryProvider {
@@ -516,19 +848,26 @@ fn run_sampler_loop(
     let mut observed_gpu_backend: Option<&'static str> = gpu.as_ref().map(|g| g.backend_name());
     let mut observed_priv_source: Option<&'static str> = None;
     let window_start = Instant::now();
+    let mut next_tick = window_start + interval;
     let mut samples = Vec::new();
     let (lock, cvar) = &*stop_signal;
 
     loop {
         let stopped = {
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if *guard {
-                true
-            } else {
-                let (guard, _) = cvar
-                    .wait_timeout(guard, interval)
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if *guard {
+                    break true;
+                }
+                let now = Instant::now();
+                if now >= next_tick {
+                    break false;
+                }
+                let wait = next_tick.saturating_duration_since(now);
+                let (next_guard, _) = cvar
+                    .wait_timeout(guard, wait)
                     .unwrap_or_else(|e| e.into_inner());
-                *guard
+                guard = next_guard;
             }
         };
 
@@ -538,29 +877,18 @@ fn run_sampler_loop(
                 let elapsed = window_start.elapsed();
                 let allow_cpu = elapsed >= Duration::from_millis(50);
                 if allow_cpu || gpu.is_some() || privileged.is_some() {
-                    let cpu_snap = if allow_cpu {
-                        cpu.as_mut().map(PdhCpuCollector::collect_snapshot)
-                    } else {
-                        None
-                    };
-                    let gpu_snap = gpu.as_mut().map(GpuTelemetryCollector::collect_snapshot);
-                    if let Some(ref g) = gpu_snap {
-                        observed_gpu_backend = Some(g.backend);
-                    }
-                    let mut sample = merge_sensor_snapshots(
-                        cpu_snap,
-                        gpu_snap.as_ref(),
+                    let sample = collect_unified_sample(
+                        &mut cpu,
+                        &mut gpu,
+                        &mut privileged,
+                        &mut observed_gpu_backend,
+                        &mut observed_priv_source,
                         Some(&workload_id),
                         elapsed.as_millis() as u64,
+                        allow_cpu,
                     );
-                    if let Some(priv_snap) = privileged
-                        .as_mut()
-                        .and_then(PrivilegedSensorCollector::collect_snapshot)
-                    {
-                        if observed_priv_source.is_none() {
-                            observed_priv_source = priv_snap.source;
-                        }
-                        merge_privileged_snapshot(&mut sample, &priv_snap);
+                    if let Some(ref sink) = live_sink {
+                        sink(&sample);
                     }
                     samples.push(sample);
                 }
@@ -568,23 +896,19 @@ fn run_sampler_loop(
             break;
         }
 
+        let now = Instant::now();
+        next_tick = advance_deadline(next_tick, now, interval);
         let elapsed_ms = window_start.elapsed().as_millis() as u64;
-        let cpu_snap = cpu.as_mut().map(PdhCpuCollector::collect_snapshot);
-        let gpu_snap = gpu.as_mut().map(GpuTelemetryCollector::collect_snapshot);
-        if let Some(ref g) = gpu_snap {
-            observed_gpu_backend = Some(g.backend);
-        }
-        let mut sample =
-            merge_sensor_snapshots(cpu_snap, gpu_snap.as_ref(), Some(&workload_id), elapsed_ms);
-        if let Some(priv_snap) = privileged
-            .as_mut()
-            .and_then(PrivilegedSensorCollector::collect_snapshot)
-        {
-            if observed_priv_source.is_none() {
-                observed_priv_source = priv_snap.source;
-            }
-            merge_privileged_snapshot(&mut sample, &priv_snap);
-        }
+        let sample = collect_unified_sample(
+            &mut cpu,
+            &mut gpu,
+            &mut privileged,
+            &mut observed_gpu_backend,
+            &mut observed_priv_source,
+            Some(&workload_id),
+            elapsed_ms,
+            true,
+        );
         if let Some(ref sink) = live_sink {
             sink(&sample);
         }
@@ -687,7 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn privileged_snapshot_merges_cpu_and_board_thermals_without_clobbering_nvml() {
+    fn privileged_snapshot_merges_cpu_thermals_without_clobbering_nvml() {
         let mut sample = TelemetrySample {
             cpu_temp_c: Some(27.8), // generic ACPI dummy stub
             gpu_temp_c: Some(65.0),
@@ -699,7 +1023,6 @@ mod tests {
             cpu_temp_c: Some(74.2),
             cpu_ccd_delta_c: Some(3.1),
             cpu_power_w: Some(158.0),
-            board_temp_c: Some(41.5),
             gpu_temp_c: Some(67.0), // NVML already set -> must be preserved
             gpu_util_pct: Some(99.0),
             ..Default::default()
@@ -708,9 +1031,22 @@ mod tests {
         assert!((sample.cpu_temp_c.unwrap() - 74.2).abs() < 1e-6);
         assert!((sample.ccd_temp_delta_c.unwrap() - 3.1).abs() < 1e-6);
         assert!((sample.cpu_power_w.unwrap() - 158.0).abs() < 1e-6);
-        assert!((sample.board_temp_c.unwrap() - 41.5).abs() < 1e-6);
+        assert!(sample.board_temp_c.is_none());
         assert!((sample.gpu_temp_c.unwrap() - 65.0).abs() < 1e-6);
         assert!((sample.gpu_util_pct.unwrap() - 99.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn deadline_advances_on_500ms_grid_without_cumulative_drift() {
+        let t0 = Instant::now();
+        let step = Duration::from_millis(DEFAULT_SAMPLE_INTERVAL_MS);
+        assert_eq!(DEFAULT_SAMPLE_INTERVAL_MS, 500);
+        // Normal slightly late wakeup (+18 ms collection jitter) still anchors on t0 + 1000 ms.
+        let next = advance_deadline(t0 + step, t0 + Duration::from_millis(518), step);
+        assert_eq!(next.duration_since(t0), Duration::from_millis(1000));
+        // Stall spanning multiple intervals skips cleanly to the next future 500 ms slot.
+        let skipped = advance_deadline(t0 + step, t0 + Duration::from_millis(1620), step);
+        assert_eq!(skipped.duration_since(t0), Duration::from_millis(2000));
     }
 
     #[test]
@@ -876,5 +1212,49 @@ mod tests {
         let (samples, summary) = probe_live_cpu_telemetry(300, 150);
         assert!(!samples.is_empty());
         assert!(summary.is_some());
+        assert!(samples.iter().all(|s| s.board_temp_c.is_none()));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn continuous_session_streams_across_workload_windows_and_isolates_captures() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let seen = Arc::new(AtomicUsize::new(0));
+        let sink_seen = Arc::clone(&seen);
+        let provider = LiveTelemetryProvider::new()
+            .with_interval(Duration::from_millis(120))
+            .with_preflight_duration(Duration::ZERO)
+            .with_live_sink(Arc::new(move |s: &TelemetrySample| {
+                assert!(s.board_temp_c.is_none());
+                sink_seen.fetch_add(1, Ordering::Relaxed);
+            }));
+        let Some(session) = provider.start_continuous_session() else {
+            return;
+        };
+        // Pre-workload warm-up ticks still stream to live_sink.
+        thread::sleep(Duration::from_millis(180));
+        let w1 = session.start_window("test.session_a.v1").expect("window 1");
+        thread::sleep(Duration::from_millis(260));
+        let cap1 = w1.stop();
+        // Gap between workloads still streams continuously.
+        thread::sleep(Duration::from_millis(180));
+        let w2 = session.start_window("test.session_b.v1").expect("window 2");
+        thread::sleep(Duration::from_millis(260));
+        let cap2 = w2.stop();
+        drop(session);
+
+        assert!(!cap1.samples.is_empty());
+        assert!(!cap2.samples.is_empty());
+        assert!(
+            cap1.samples
+                .iter()
+                .all(|s| s.workload_id.as_deref() == Some("test.session_a.v1"))
+        );
+        assert!(
+            cap2.samples
+                .iter()
+                .all(|s| s.workload_id.as_deref() == Some("test.session_b.v1"))
+        );
+        assert!(seen.load(Ordering::Relaxed) >= cap1.samples.len() + cap2.samples.len());
     }
 }

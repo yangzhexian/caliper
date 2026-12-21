@@ -7,13 +7,11 @@
 //!   temperatures, RAPL package power, and APERF effective clocks.
 //! - `IntelMSR.bin`: Intel Family 6 DTS package/core temperature, RAPL package power, and APERF
 //!   effective clocks.
-//! - `IntelPCHThermal.bin`: Intel chipset (PCH) temperature.
-//! - `LpcIO.bin`: Nuvoton NCT6779D/679xD and ITE IT86xx/87xx Super I/O motherboard temperature.
 //!
-//! Coordinates cross-monitor bus access using standard Windows global mutexes (`Global\Access_PCI`
-//! and `Global\Access_ISABUS.HTP.Method`) with bounded 20 ms timeouts so concurrent monitoring
-//! tools (Argus, HWiNFO, LibreHardwareMonitor) never collide. Every failure degrades gracefully
-//! to `None` and never panics.
+//! Coordinates cross-monitor PCI/SMN bus access using the standard Windows global mutex
+//! (`Global\Access_PCI`) with a bounded 20 ms timeout so concurrent monitoring tools (Argus,
+//! HWiNFO, LibreHardwareMonitor) never collide. Every failure degrades gracefully to `None` and
+//! never panics.
 
 /// Source tag recorded when PawnIO kernel sensors provide live hardware readings.
 pub const PAWNIO_SOURCE: &str = "pawnio";
@@ -153,33 +151,6 @@ pub(crate) fn compute_rapl_watts(
     (watts.is_finite() && (0.5..=2000.0).contains(&watts)).then_some(watts)
 }
 
-/// Decodes Intel PCH thermal register returned by `IntelPCHThermal.bin::ioctl_read_raw`.
-pub(crate) fn decode_intel_pch_temp(raw: u64, route: u64) -> Option<f64> {
-    let temp = match route {
-        1 => (raw & 0x1FF) as f64 * 0.5 - 50.0,
-        2 => {
-            if (raw & (1 << 9)) == 0 {
-                return None;
-            }
-            f64::from((((raw as u16) << 7) as i16) >> 7)
-        }
-        _ => return None,
-    };
-    (5.0..=125.0).contains(&temp).then_some(temp)
-}
-
-/// Decodes a Nuvoton NCT679x half-degree temperature register pair (`int_byte`, `half_byte`).
-pub(crate) fn decode_nuvoton_half_deg(int_byte: u8, half_byte: u8, half_bit: u8) -> Option<f64> {
-    let temp = f64::from(int_byte as i8) + f64::from((half_byte >> half_bit) & 1) * 0.5;
-    (10.0..=95.0).contains(&temp).then_some(temp)
-}
-
-/// Decodes an integer Super I/O motherboard sensor byte (`10.0..=95.0 °C` rejects open pins).
-pub(crate) fn decode_board_temp_i8(raw: u8) -> Option<f64> {
-    let temp = f64::from(raw as i8);
-    (10.0..=95.0).contains(&temp).then_some(temp)
-}
-
 /// Decodes CPUID leaf 1 EAX into `(family, model)`.
 pub(crate) fn decode_cpuid_family_model(eax: u32) -> (u32, u32) {
     let base_fam = (eax >> 8) & 0xF;
@@ -202,9 +173,8 @@ pub(crate) fn decode_cpuid_family_model(eax: u32) -> (u32, u32) {
 mod imp {
     use super::{
         PAWNIO_MIN_VERSION, PAWNIO_SOURCE, PawnIoStatus, amd_ccd_smn_layout, amd_model_tctl_offset,
-        compute_rapl_watts, decode_amd_ccd_temp, decode_amd_tctl_tdie, decode_board_temp_i8,
-        decode_cpuid_family_model, decode_intel_dts_temp, decode_intel_pch_temp,
-        decode_nuvoton_half_deg, decode_rapl_energy_unit,
+        compute_rapl_watts, decode_amd_ccd_temp, decode_amd_tctl_tdie, decode_cpuid_family_model,
+        decode_intel_dts_temp, decode_rapl_energy_unit,
     };
     use crate::elevation::is_process_elevated;
     use crate::privileged_sensors::PrivilegedSensorSnapshot;
@@ -236,14 +206,11 @@ mod imp {
     const IOCTL_PAWNIO_VERSION: u32 = (41394 << 16) | (0x861 << 2);
 
     const MUTEX_PCI: &str = r"Global\Access_PCI";
-    const MUTEX_ISA: &str = r"Global\Access_ISABUS.HTP.Method";
     const BUS_LOCK_TIMEOUT_MS: u32 = 20;
     const STALE_READING_MAX_AGE: Duration = Duration::from_secs(3);
 
     const MOD_AMD_FAM17: &[u8] = include_bytes!("../vendor/pawnio/AMDFamily17.bin");
     const MOD_INTEL_MSR: &[u8] = include_bytes!("../vendor/pawnio/IntelMSR.bin");
-    const MOD_INTEL_PCH: &[u8] = include_bytes!("../vendor/pawnio/IntelPCHThermal.bin");
-    const MOD_LPC_IO: &[u8] = include_bytes!("../vendor/pawnio/LpcIO.bin");
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -336,7 +303,7 @@ mod imp {
         }
     }
 
-    /// RAII cross-monitor Windows Global Mutex guard (`Global\Access_PCI` / `Global\Access_ISABUS.HTP.Method`).
+    /// RAII cross-monitor Windows Global Mutex guard (`Global\Access_PCI`).
     struct GlobalBusLock {
         handle: HANDLE,
     }
@@ -642,11 +609,10 @@ mod imp {
         }
     }
 
-    // ── Intel Core Reader (IntelMSR.bin + IntelPCHThermal.bin) ───────────────
+    // ── Intel Core Reader (IntelMSR.bin) ─────────────────────────────────────
 
     struct IntelCoreReader {
         msr: PawnIoModule,
-        pch: Option<PawnIoModule>,
         tj_max: Option<u32>,
         has_pkg_dts: bool,
         energy_unit: Option<f64>,
@@ -676,11 +642,9 @@ mod imp {
                 let _pin = Core0AffinityGuard::enter();
                 msr.read_msr(0xE8).map(|v| (v, now))
             };
-            let pch = PawnIoModule::load(MOD_INTEL_PCH);
 
             Some(Self {
                 msr,
-                pch,
                 tj_max,
                 has_pkg_dts,
                 energy_unit,
@@ -734,317 +698,13 @@ mod imp {
                 }
                 self.prev_aperf = Some((cur_aperf, now));
             }
-
-            if snap.board_temp_c.is_none()
-                && let Some(ref pch) = self.pch
-                && let Some(out) = pch.execute("ioctl_read_raw", &[], 2)
-            {
-                snap.board_temp_c = decode_intel_pch_temp(out[0], out[1]);
-            }
         }
     }
 
-    // ── Motherboard Super I/O Reader (LpcIO.bin: Nuvoton NCT679x / ITE) ─────
-
-    #[derive(Debug, Clone, Copy)]
-    enum SuperIoKind {
-        Nuvoton,
-        Ite,
-    }
-
-    struct BoardSuperIoReader {
-        module: PawnIoModule,
-        kind: SuperIoKind,
-        slot: u64,
-        base_port: u16,
-        last_temp: Option<(f64, Instant)>,
-    }
-
-    const NUVOTON_TEMP_SLOTS: [(u16, u16, u8, u16); 8] = [
-        (0x0073, 0x0074, 7, 0x0100),
-        (0x0075, 0x0076, 7, 0x0200),
-        (0x0077, 0x0078, 7, 0x0300),
-        (0x0079, 0x007A, 7, 0x0800),
-        (0x007B, 0x007C, 7, 0x0900),
-        (0x007D, 0x007E, 7, 0x0A00),
-        (0x04A0, 0x049E, 6, 0x0B00),
-        (0x04A2, 0x04A1, 7, 0x0C00),
-    ];
-
-    fn is_supported_nuvoton_id(chip_id: u16) -> bool {
-        matches!(
-            chip_id & 0xFFF0,
-            0xC560 | 0xC800 | 0xC910 | 0xD120 | 0xD350 | 0xD420 | 0xD450 | 0xD800
-        )
-    }
-
-    fn is_supported_ite_id(chip_id: u16) -> bool {
-        matches!(
-            chip_id,
-            0x8728
-                | 0x8771
-                | 0x8772
-                | 0x8620
-                | 0x8625
-                | 0x8628
-                | 0x8655
-                | 0x8665
-                | 0x8686
-                | 0x8688
-                | 0x8689
-                | 0x8695
-                | 0x8696
-        )
-    }
-
-    fn valid_hwm_bar(base: u16) -> bool {
-        (0x0100..=0xFFF0).contains(&base) && (base & 7) == 0 && !(0x0CF8..=0x0CFF).contains(&base)
-    }
-
-    impl BoardSuperIoReader {
-        fn open() -> Option<Self> {
-            let module = PawnIoModule::load(MOD_LPC_IO)?;
-            let _isa_lock = GlobalBusLock::acquire(MUTEX_ISA, BUS_LOCK_TIMEOUT_MS)?;
-
-            for slot in [0u64, 1u64] {
-                if module.execute("ioctl_select_slot", &[slot], 0).is_none() {
-                    continue;
-                }
-                let index_port: u64 = if slot == 0 { 0x2E } else { 0x4E };
-
-                // Try Nuvoton NCT6779D / NCT679xD
-                if let Some(base) = Self::probe_nuvoton(&module, index_port) {
-                    return Some(Self {
-                        module,
-                        kind: SuperIoKind::Nuvoton,
-                        slot,
-                        base_port: base,
-                        last_temp: None,
-                    });
-                }
-
-                // Try ITE IT86xx / IT87xx
-                if let Some(base) = Self::probe_ite(&module, slot, index_port) {
-                    return Some(Self {
-                        module,
-                        kind: SuperIoKind::Ite,
-                        slot,
-                        base_port: base,
-                        last_temp: None,
-                    });
-                }
-            }
-            None
-        }
-
-        fn pio_outb(module: &PawnIoModule, port: u64, val: u8) -> Option<()> {
-            module
-                .execute("ioctl_pio_outb", &[port, u64::from(val)], 0)
-                .map(|_| ())
-        }
-
-        fn pio_inb(module: &PawnIoModule, port: u64) -> Option<u8> {
-            module
-                .execute("ioctl_pio_inb", &[port], 1)
-                .map(|v| v[0] as u8)
-        }
-
-        fn sio_inb(module: &PawnIoModule, reg: u8) -> Option<u8> {
-            module
-                .execute("ioctl_superio_inb", &[u64::from(reg)], 1)
-                .map(|v| v[0] as u8)
-        }
-
-        fn sio_inw(module: &PawnIoModule, reg: u8) -> Option<u16> {
-            module
-                .execute("ioctl_superio_inw", &[u64::from(reg)], 1)
-                .map(|v| v[0] as u16)
-        }
-
-        fn sio_outb(module: &PawnIoModule, reg: u8, val: u8) -> Option<()> {
-            module
-                .execute("ioctl_superio_outb", &[u64::from(reg), u64::from(val)], 0)
-                .map(|_| ())
-        }
-
-        fn enter_nuvoton(module: &PawnIoModule, index_port: u64) -> Option<()> {
-            Self::pio_outb(module, index_port, 0x87)?;
-            Self::pio_outb(module, index_port, 0x87)
-        }
-
-        fn exit_nuvoton(module: &PawnIoModule, index_port: u64) {
-            let _ = Self::pio_outb(module, index_port, 0xAA);
-        }
-
-        fn probe_nuvoton(module: &PawnIoModule, index_port: u64) -> Option<u16> {
-            Self::enter_nuvoton(module, index_port)?;
-            let res = (|| {
-                let chip_id = Self::sio_inw(module, 0x20)?;
-                if !is_supported_nuvoton_id(chip_id) {
-                    return None;
-                }
-                module.execute("ioctl_find_bars", &[], 0)?;
-                let saved_ldn = Self::sio_inb(module, 0x07)?;
-                Self::sio_outb(module, 0x07, 0x0B)?;
-                let bar1 = Self::sio_inw(module, 0x60);
-                let bar2 = Self::sio_inw(module, 0x60);
-                let _ = Self::sio_outb(module, 0x07, saved_ldn);
-                let bar = bar1?;
-                if bar2 == Some(bar) && valid_hwm_bar(bar) {
-                    Some(bar)
-                } else {
-                    None
-                }
-            })();
-            Self::exit_nuvoton(module, index_port);
-            res
-        }
-
-        fn probe_ite(module: &PawnIoModule, slot: u64, index_port: u64) -> Option<u16> {
-            let seq: [u8; 4] = if slot == 0 {
-                [0x87, 0x01, 0x55, 0x55]
-            } else {
-                [0x87, 0x01, 0x55, 0xAA]
-            };
-            for byte in seq {
-                Self::pio_outb(module, index_port, byte)?;
-            }
-            let res = (|| {
-                let chip_id = Self::sio_inw(module, 0x20)?;
-                if !is_supported_ite_id(chip_id) {
-                    return None;
-                }
-                module.execute("ioctl_find_bars", &[], 0)?;
-                let saved_ldn = Self::sio_inb(module, 0x07)?;
-                Self::sio_outb(module, 0x07, 0x04)?;
-                let active = Self::sio_inb(module, 0x30).is_some_and(|v| (v & 1) != 0);
-                let bar1 = Self::sio_inw(module, 0x60);
-                let bar2 = Self::sio_inw(module, 0x60);
-                let _ = Self::sio_outb(module, 0x07, saved_ldn);
-                let bar = bar1?;
-                if active && bar2 == Some(bar) && valid_hwm_bar(bar) {
-                    Some(bar)
-                } else {
-                    None
-                }
-            })();
-            let _ = Self::sio_outb(module, 0x02, 0x02);
-            res
-        }
-
-        fn nuvoton_read_banked(&self, reg16: u16) -> Option<u8> {
-            let idx = u64::from(self.base_port + 5);
-            let dat = u64::from(self.base_port + 6);
-            Self::pio_outb(&self.module, idx, 0x4E)?;
-            Self::pio_outb(&self.module, dat, (reg16 >> 8) as u8)?;
-            Self::pio_outb(&self.module, idx, (reg16 & 0xFF) as u8)?;
-            Self::pio_inb(&self.module, dat)
-        }
-
-        fn read_nuvoton_temp(&self) -> Option<f64> {
-            let index_port: u64 = if self.slot == 0 { 0x2E } else { 0x4E };
-            Self::enter_nuvoton(&self.module, index_port)?;
-            let saved_ldn = Self::sio_inb(&self.module, 0x07);
-            let mut saved_opt28: Option<u8> = None;
-            if let Some(ldn) = saved_ldn {
-                let _ = Self::sio_outb(&self.module, 0x07, 0x0B);
-                if let Some(opt) = Self::sio_inb(&self.module, 0x28) {
-                    saved_opt28 = Some(opt);
-                    if (opt & 0x10) != 0 {
-                        let _ = Self::sio_outb(&self.module, 0x28, opt & !0x10);
-                    }
-                }
-                let _ = Self::sio_outb(&self.module, 0x07, ldn);
-            }
-            Self::exit_nuvoton(&self.module, index_port);
-
-            let idx = u64::from(self.base_port + 5);
-            let dat = u64::from(self.base_port + 6);
-            let saved_bank = Self::pio_outb(&self.module, idx, 0x4E)
-                .and_then(|_| Self::pio_inb(&self.module, dat));
-
-            let reading = (|| {
-                let v_hi = self.nuvoton_read_banked(0x804F)?;
-                let v_lo = self.nuvoton_read_banked(0x004F)?;
-                if ((u16::from(v_hi) << 8) | u16::from(v_lo)) != 0x5CA3 {
-                    return None;
-                }
-                // Look for SYSTIN (source == 1) in standard NCT679x half-degree mux slots.
-                for &(int_reg, half_reg, half_bit, sel_reg) in &NUVOTON_TEMP_SLOTS {
-                    if let Some(src) = self.nuvoton_read_banked(sel_reg)
-                        && (src & 0x1F) == 1
-                        && let (Some(i_b), Some(h_b)) = (
-                            self.nuvoton_read_banked(int_reg),
-                            self.nuvoton_read_banked(half_reg),
-                        )
-                        && let Some(t) = decode_nuvoton_half_deg(i_b, h_b, half_bit)
-                    {
-                        return Some(t);
-                    }
-                }
-                // Fallback to Bank 4 integer SYSTIN register (0x490), then legacy Bank 0 (0x27).
-                self.nuvoton_read_banked(0x0490)
-                    .and_then(decode_board_temp_i8)
-                    .or_else(|| {
-                        self.nuvoton_read_banked(0x0027)
-                            .and_then(decode_board_temp_i8)
-                    })
-            })();
-
-            if let Some(bank) = saved_bank {
-                let _ = Self::pio_outb(&self.module, idx, 0x4E);
-                let _ = Self::pio_outb(&self.module, dat, bank);
-            }
-            if let Some(opt) = saved_opt28
-                && (opt & 0x10) != 0
-                && Self::enter_nuvoton(&self.module, index_port).is_some()
-            {
-                let _ = Self::sio_outb(&self.module, 0x07, 0x0B);
-                let _ = Self::sio_outb(&self.module, 0x28, opt);
-                if let Some(ldn) = saved_ldn {
-                    let _ = Self::sio_outb(&self.module, 0x07, ldn);
-                }
-                Self::exit_nuvoton(&self.module, index_port);
-            }
-            reading
-        }
-
-        fn read_ite_temp(&self) -> Option<f64> {
-            let idx = u64::from(self.base_port + 5);
-            let dat = u64::from(self.base_port + 6);
-            Self::pio_outb(&self.module, idx, 0x58)?;
-            if Self::pio_inb(&self.module, dat)? != 0x90 {
-                return None;
-            }
-            // TMPIN1 (Motherboard/System thermistor) at EC offset 0x29.
-            Self::pio_outb(&self.module, idx, 0x29)?;
-            Self::pio_inb(&self.module, dat).and_then(decode_board_temp_i8)
-        }
-
-        fn collect(&mut self, snap: &mut PrivilegedSensorSnapshot) {
-            let now = Instant::now();
-            if let Some(_isa_lock) = GlobalBusLock::acquire(MUTEX_ISA, BUS_LOCK_TIMEOUT_MS) {
-                let reading = match self.kind {
-                    SuperIoKind::Nuvoton => self.read_nuvoton_temp(),
-                    SuperIoKind::Ite => self.read_ite_temp(),
-                };
-                if let Some(temp) = reading {
-                    self.last_temp = Some((temp, now));
-                }
-            }
-            if let Some((t, at)) = self.last_temp
-                && now.duration_since(at) <= STALE_READING_MAX_AGE
-            {
-                snap.board_temp_c = Some(t);
-            }
-        }
-    }
-
-    /// Unified in-process PawnIO sensor collector (CPU + Motherboard).
+    /// Unified in-process PawnIO CPU sensor collector (AMD Zen SMN/MSR & Intel Core MSR).
     pub struct PawnIoSensorCollector {
         amd: Option<AmdZenReader>,
         intel: Option<IntelCoreReader>,
-        board: Option<BoardSuperIoReader>,
     }
 
     impl PawnIoSensorCollector {
@@ -1059,11 +719,10 @@ mod imp {
             } else {
                 None
             };
-            let board = BoardSuperIoReader::open();
-            if amd.is_none() && intel.is_none() && board.is_none() {
+            if amd.is_none() && intel.is_none() {
                 return None;
             }
-            Some(Self { amd, intel, board })
+            Some(Self { amd, intel })
         }
 
         pub fn collect_snapshot(&mut self) -> Option<PrivilegedSensorSnapshot> {
@@ -1071,9 +730,6 @@ mod imp {
                 source: Some(PAWNIO_SOURCE),
                 ..Default::default()
             };
-            if let Some(ref mut board) = self.board {
-                board.collect(&mut snap);
-            }
             if let Some(ref mut amd) = self.amd {
                 amd.collect(&mut snap);
             } else if let Some(ref mut intel) = self.intel {
@@ -1139,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_intel_dts_rapl_pch_and_superio_registers() {
+    fn decodes_intel_dts_and_rapl_registers() {
         // TjMax = 100 C, readout = 27 -> 73 C
         let status = (1u64 << 31) | (27u64 << 16);
         assert!((decode_intel_dts_temp(status, 100).unwrap() - 73.0).abs() < 1e-6);
@@ -1153,17 +809,6 @@ mod tests {
         let wrapped =
             compute_rapl_watts(u32::MAX - 999, 3_276_800 - 1000, unit, 0.5).expect("wrap");
         assert!((wrapped - 100.0).abs() < 1e-3);
-
-        // Intel PCH route 1 (0.5 C steps - 50 C): 190 * 0.5 - 50 = 45 C
-        assert!((decode_intel_pch_temp(190, 1).unwrap() - 45.0).abs() < 1e-6);
-        // Intel PCH route 2 (bit 9 valid, 9-bit signed): 52 C
-        assert!((decode_intel_pch_temp((1 << 9) | 52, 2).unwrap() - 52.0).abs() < 1e-6);
-
-        // Nuvoton half-degree & ITE i8 motherboard temp
-        assert!((decode_nuvoton_half_deg(38, 0x80, 7).unwrap() - 38.5).abs() < 1e-6);
-        assert_eq!(decode_nuvoton_half_deg(127, 0, 7), None); // open-circuit reject
-        assert!((decode_board_temp_i8(36).unwrap() - 36.0).abs() < 1e-6);
-        assert_eq!(decode_board_temp_i8(0), None);
     }
 
     #[test]

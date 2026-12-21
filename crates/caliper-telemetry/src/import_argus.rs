@@ -68,7 +68,6 @@ enum ChannelRole {
     GpuMemDedicatedBytes,
     GpuFanPercent,
     GpuUtilPercent,
-    BoardTemp,
 }
 
 #[derive(Debug, Clone)]
@@ -356,10 +355,6 @@ fn classify_channel(meta: &ArgusChannelMeta, primary_gpu_id: Option<&str>) -> Op
         return Some(ChannelRole::CpuEffectiveClock);
     }
 
-    if is_board_temp_channel(meta, &key, &unit) {
-        return Some(ChannelRole::BoardTemp);
-    }
-
     if meta.group.eq_ignore_ascii_case("gpu") {
         let dev_matches = match (primary_gpu_id, meta.device_id.as_deref()) {
             (Some(want), Some(actual)) => want == actual,
@@ -395,34 +390,6 @@ fn classify_channel(meta: &ArgusChannelMeta, primary_gpu_id: Option<&str>) -> Op
     }
 
     None
-}
-
-/// Motherboard / system temperature channels (`group = motherboard|board|system|chipset` or a
-/// key naming the board, chipset or PCH) reported in Celsius.
-fn is_board_temp_channel(meta: &ArgusChannelMeta, key: &str, unit: &str) -> bool {
-    if unit != "celsius" && !key.contains("temp") {
-        return false;
-    }
-    if key.contains("cpu") || key.contains("gpu") || key.contains("ccd") {
-        return false;
-    }
-    let group = meta.group.to_ascii_lowercase();
-    let group_match = matches!(
-        group.as_str(),
-        "motherboard" | "mainboard" | "board" | "mobo" | "system" | "chipset"
-    );
-    let key_match = [
-        "motherboard",
-        "mainboard",
-        "mobo",
-        "board",
-        "systemp",
-        "chipset",
-        "pch",
-    ]
-    .iter()
-    .any(|needle| key.contains(needle));
-    group_match || key_match
 }
 
 fn is_channel_active(id: u32, active_mask: &[u8]) -> bool {
@@ -542,9 +509,6 @@ fn apply_channel_value(
         ChannelRole::GpuUtilPercent if (0.0..=100.0).contains(&val) => {
             sample.gpu_util_pct = Some(val);
         }
-        ChannelRole::BoardTemp if (5.0..=125.0).contains(&val) => {
-            sample.board_temp_c = Some(sample.board_temp_c.map_or(val, |cur| cur.max(val)));
-        }
         _ => {}
     }
 }
@@ -645,12 +609,12 @@ mod tests {
         assert!((s.gpu_clock_mhz.unwrap() - 2820.0).abs() < 1e-3);
         assert!((s.gpu_mem_used_mib.unwrap() - 4096.0).abs() < 1e-3);
         assert!(s.gpu_fan_pct.is_none());
-        assert!((s.board_temp_c.unwrap() - 38.5).abs() < 1e-3);
+        assert!(s.board_temp_c.is_none());
         assert!((s.gpu_util_pct.unwrap() - 97.0).abs() < 1e-3);
     }
 
     #[test]
-    fn classifies_board_temperature_channels_without_stealing_cpu_or_gpu() {
+    fn ignores_board_temperature_channels_without_affecting_cpu_or_gpu() {
         let meta = |key: &str, group: &str, unit: &str| ArgusChannelMeta {
             key: key.into(),
             unit: unit.into(),
@@ -659,14 +623,9 @@ mod tests {
             device_id: None,
         };
         let classify = |m: &ArgusChannelMeta| classify_channel(m, None);
-        assert_eq!(
-            classify(&meta("systemTemp", "system", "celsius")),
-            Some(ChannelRole::BoardTemp)
-        );
-        assert_eq!(
-            classify(&meta("chipsetTemp", "sensors", "celsius")),
-            Some(ChannelRole::BoardTemp)
-        );
+        assert_eq!(classify(&meta("systemTemp", "system", "celsius")), None);
+        assert_eq!(classify(&meta("chipsetTemp", "sensors", "celsius")), None);
+        assert_eq!(classify(&meta("boardTemp", "motherboard", "celsius")), None);
         assert_eq!(
             classify(&meta("cpuTemp", "cpu", "celsius")),
             Some(ChannelRole::CpuTemp)

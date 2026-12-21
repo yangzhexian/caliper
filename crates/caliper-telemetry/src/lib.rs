@@ -42,9 +42,9 @@ pub use privileged_sensors::{
 };
 pub use sampler::{
     CpuTelemetryProvider, DEFAULT_PREFLIGHT_DURATION_MS, DEFAULT_SAMPLE_INTERVAL_MS,
-    LiveSampleSink, LiveTelemetryProbe, LiveTelemetryProvider, PDH_ADL_TELEMETRY_SOURCE,
-    PDH_GPU_TELEMETRY_SOURCE, PDH_NVML_TELEMETRY_SOURCE, PDH_TELEMETRY_SOURCE,
-    probe_live_cpu_telemetry, probe_live_telemetry, sample_idle_cpu_util_pct,
+    LiveSampleSink, LiveTelemetryProbe, LiveTelemetryProvider, LiveTelemetrySession,
+    PDH_ADL_TELEMETRY_SOURCE, PDH_GPU_TELEMETRY_SOURCE, PDH_NVML_TELEMETRY_SOURCE,
+    PDH_TELEMETRY_SOURCE, probe_live_cpu_telemetry, probe_live_telemetry, sample_idle_cpu_util_pct,
     telemetry_source_label, telemetry_source_label_with_privileged,
 };
 
