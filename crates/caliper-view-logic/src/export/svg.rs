@@ -4,7 +4,7 @@ use super::{
 };
 use crate::chart_helpers::{
     ScatterXAxis, build_capability_radar, direction_hint, format_axis_tick, list_curve_workloads,
-    list_scatter_workloads, padded_linear_domain, summarize_radar_leaders,
+    list_scatter_workloads, monotone_cubic_segments, padded_linear_domain, summarize_radar_leaders,
 };
 use crate::i18n::{
     Lang, format_points, format_points_number, localize_display_value, subsystem_name, tr, trf,
@@ -822,8 +822,12 @@ fn render_line_chart_svg(
         pal.border
     );
 
-    // Y axis ticks & gridlines
-    let (y_lo, y_hi) = padded_linear_domain(model.y_min, model.y_max, 0.08, true);
+    // Y axis ticks & gridlines (clamp utilization % cleanly to 0..100).
+    let (y_lo, y_hi) = if model.unit_symbol == "%" {
+        (0.0, 100.0)
+    } else {
+        padded_linear_domain(model.y_min, model.y_max, 0.08, true)
+    };
     let y_span = (y_hi - y_lo).max(1e-6);
     for step in 0..=4 {
         let frac = step as f64 / 4.0;
@@ -905,7 +909,9 @@ fn render_line_chart_svg(
         );
     }
 
-    // Series polylines & markers
+    // Series smooth curves (monotone cubic for telemetry/soak) & markers
+    let smooth_curve = model.workload_id.starts_with("telemetry.")
+        || model.workload_id.starts_with("cpu.thermal_soak.");
     for series in &model.series {
         let color = hex_color(series.color_hex);
         let mut coords: Vec<(f64, f64)> = Vec::with_capacity(series.points.len());
@@ -922,11 +928,25 @@ fn render_line_chart_svg(
 
         if coords.len() >= 2 {
             let mut d = String::new();
-            for (i, (px, py)) in coords.iter().enumerate() {
-                if i == 0 {
-                    let _ = write!(d, "M {px:.1} {py:.1}");
-                } else {
-                    let _ = write!(d, " L {px:.1} {py:.1}");
+            if smooth_curve && coords.len() >= 3 {
+                let pts_f32: Vec<(f32, f32)> =
+                    coords.iter().map(|&(x, y)| (x as f32, y as f32)).collect();
+                let segs = monotone_cubic_segments(&pts_f32);
+                let _ = write!(d, "M {:.1} {:.1}", pts_f32[0].0, pts_f32[0].1);
+                for seg in segs {
+                    let _ = write!(
+                        d,
+                        " C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}",
+                        seg.c1.0, seg.c1.1, seg.c2.0, seg.c2.1, seg.p1.0, seg.p1.1
+                    );
+                }
+            } else {
+                for (i, (px, py)) in coords.iter().enumerate() {
+                    if i == 0 {
+                        let _ = write!(d, "M {px:.1} {py:.1}");
+                    } else {
+                        let _ = write!(d, " L {px:.1} {py:.1}");
+                    }
                 }
             }
             let _ = writeln!(

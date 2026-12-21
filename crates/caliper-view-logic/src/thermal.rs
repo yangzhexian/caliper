@@ -1,4 +1,4 @@
-//! Hardware temperature comparison (WP-504): CPU / GPU / motherboard peak and average
+//! Hardware temperature comparison (WP-504/WP-505): CPU / GPU peak and average
 //! temperatures per batch with deltas against the baseline, for cooler, paste, and fan-curve A/B.
 //!
 //! Sources, in priority order: the batch's `.tel.jsonl` stream, then the per-workload
@@ -74,7 +74,7 @@ impl ThermalComponentRow {
     }
 }
 
-/// CPU, GPU, and motherboard temperature comparison across the selected batches.
+/// CPU and GPU temperature comparison across the selected batches.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThermalComparisonModel {
     pub baseline_batch_id: String,
@@ -100,9 +100,6 @@ pub fn missing_sensor_hint(component: SensorComponent) -> &'static str {
         }
         SensorComponent::Gpu => {
             "No GPU temperature was reported by this adapter. Enable HWiNFO Shared Memory or link Argus/HWiNFO logs."
-        }
-        SensorComponent::Board => {
-            "No motherboard temperature sensor was readable. Run as administrator with PawnIO, HWiNFO Shared Memory, or link Argus/HWiNFO logs."
         }
     }
 }
@@ -141,7 +138,6 @@ fn temp_metric(component: SensorComponent) -> TelemetryTimelineMetric {
     match component {
         SensorComponent::Cpu => TelemetryTimelineMetric::CpuTempC,
         SensorComponent::Gpu => TelemetryTimelineMetric::GpuTempC,
-        SensorComponent::Board => TelemetryTimelineMetric::BoardTempC,
     }
 }
 
@@ -152,7 +148,6 @@ fn summary_temps(
     match component {
         SensorComponent::Cpu => (summary.avg_cpu_temp_c, summary.peak_cpu_temp_c),
         SensorComponent::Gpu => (summary.avg_gpu_temp_c, summary.peak_gpu_temp_c),
-        SensorComponent::Board => (summary.avg_board_temp_c, summary.peak_board_temp_c),
     }
 }
 
@@ -301,7 +296,7 @@ mod tests {
     use crate::{sample_telemetry_streams, sample_tuning_batches};
 
     #[test]
-    fn sample_streams_cover_cpu_gpu_and_board_with_cooler_targets() {
+    fn sample_streams_cover_cpu_and_gpu_with_cooler_targets() {
         let batches = sample_tuning_batches();
         let streams = sample_telemetry_streams();
         let refs: Vec<(&BenchmarkBatch, &[TelemetrySample])> = batches
@@ -309,7 +304,7 @@ mod tests {
             .map(|b| (b, streams.get(&b.id).map(Vec::as_slice).unwrap_or(&[])))
             .collect();
         let model = build_thermal_comparison(&refs, "sample-01");
-        assert_eq!(model.rows.len(), 3);
+        assert_eq!(model.rows.len(), 2);
         assert!(!model.is_empty());
         for component in SensorComponent::ALL {
             let row = model.row(component).expect("row");
@@ -330,9 +325,17 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_summaries_and_reports_missing_board_sensor_gracefully() {
-        let batches = sample_tuning_batches();
-        // No streams at all: CPU/GPU come from persisted summaries, board is missing.
+    fn falls_back_to_summaries_and_reports_missing_sensor_gracefully() {
+        let mut batches = sample_tuning_batches();
+        // Clear GPU temp summaries to exercise graceful missing-sensor handling.
+        for b in &mut batches {
+            for r in &mut b.results {
+                if let Some(tel) = r.telemetry.as_mut() {
+                    tel.avg_gpu_temp_c = None;
+                    tel.peak_gpu_temp_c = None;
+                }
+            }
+        }
         let refs: Vec<(&BenchmarkBatch, &[TelemetrySample])> =
             batches.iter().map(|b| (b, &[][..])).collect();
         let model = build_thermal_comparison(&refs, "sample-02");
@@ -343,24 +346,19 @@ mod tests {
         assert!(cpu.cells[0].delta_peak_c.unwrap() > 0.0);
         assert_eq!(cpu.cells[0].delta_tone(), TooltipTone::Negative);
 
-        let board = model.row(SensorComponent::Board).unwrap();
-        assert!(!board.available);
-        assert!(
-            board
-                .cells
-                .iter()
-                .all(|c| c.source == ThermalSource::Missing)
-        );
-        assert!(board.cells.iter().all(|c| c.delta_peak_c.is_none()));
-        assert!(board.scale_max_c > board.scale_min_c);
-        assert!(!missing_sensor_hint(SensorComponent::Board).is_empty());
+        let gpu = model.row(SensorComponent::Gpu).unwrap();
+        assert!(!gpu.available);
+        assert!(gpu.cells.iter().all(|c| c.source == ThermalSource::Missing));
+        assert!(gpu.cells.iter().all(|c| c.delta_peak_c.is_none()));
+        assert!(gpu.scale_max_c > gpu.scale_min_c);
+        assert!(!missing_sensor_hint(SensorComponent::Gpu).is_empty());
     }
 
     #[test]
     fn unknown_baseline_and_empty_input_never_panic() {
         let model = build_thermal_comparison(&[], "nope");
         assert!(model.is_empty());
-        assert_eq!(model.rows.len(), 3);
+        assert_eq!(model.rows.len(), 2);
 
         let batches = sample_tuning_batches();
         let refs: Vec<(&BenchmarkBatch, &[TelemetrySample])> =

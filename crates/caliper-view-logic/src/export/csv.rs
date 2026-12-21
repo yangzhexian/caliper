@@ -9,7 +9,7 @@ use caliper_core::{Significance, Subsystem};
 
 const UTF8_BOM: &[u8; 3] = b"\xEF\xBB\xBF";
 
-const CSV_HEADERS_EN: [&str; 28] = [
+const CSV_HEADERS_EN: [&str; 26] = [
     "batch_id",
     "batch_label",
     "is_baseline",
@@ -36,11 +36,9 @@ const CSV_HEADERS_EN: [&str; 28] = [
     "cpu_avg_temp_c",
     "gpu_peak_temp_c",
     "gpu_avg_temp_c",
-    "board_peak_temp_c",
-    "board_avg_temp_c",
 ];
 
-const CSV_HEADERS_ZH: [&str; 28] = [
+const CSV_HEADERS_ZH: [&str; 26] = [
     "批次 ID",
     "批次名称",
     "是否基准",
@@ -67,8 +65,6 @@ const CSV_HEADERS_ZH: [&str; 28] = [
     "CPU 平均温度（°C）",
     "GPU 峰值温度（°C）",
     "GPU 平均温度（°C）",
-    "主板峰值温度（°C）",
-    "主板平均温度（°C）",
 ];
 
 pub(crate) fn render_csv(input: &ReportInput<'_>, options: &ReportOptions) -> Vec<u8> {
@@ -103,7 +99,6 @@ pub(crate) fn render_csv(input: &ReportInput<'_>, options: &ReportOptions) -> Ve
                 .and_then(|r| r.telemetry.as_ref());
             let cpu_cell = batch_thermal_cell(SensorComponent::Cpu, &bar.batch_id);
             let gpu_cell = batch_thermal_cell(SensorComponent::Gpu, &bar.batch_id);
-            let board_cell = batch_thermal_cell(SensorComponent::Board, &bar.batch_id);
 
             let scenario = batch_opt
                 .map(|b| batch_display_scenario_localized(b, lang))
@@ -178,18 +173,8 @@ pub(crate) fn render_csv(input: &ReportInput<'_>, options: &ReportOptions) -> Ve
                     .and_then(|t| t.avg_gpu_temp_c)
                     .or_else(|| gpu_cell.and_then(|c| c.avg_c)),
             );
-            let board_peak = fmt_temp(
-                wl_tel
-                    .and_then(|t| t.peak_board_temp_c)
-                    .or_else(|| board_cell.and_then(|c| c.peak_c)),
-            );
-            let board_avg = fmt_temp(
-                wl_tel
-                    .and_then(|t| t.avg_board_temp_c)
-                    .or_else(|| board_cell.and_then(|c| c.avg_c)),
-            );
 
-            let fields: [&str; 28] = [
+            let fields: [&str; 26] = [
                 &bar.batch_id,
                 &bar.batch_label,
                 is_base_str,
@@ -216,8 +201,6 @@ pub(crate) fn render_csv(input: &ReportInput<'_>, options: &ReportOptions) -> Ve
                 &cpu_avg,
                 &gpu_peak,
                 &gpu_avg,
-                &board_peak,
-                &board_avg,
             ];
             write_csv_row(&mut text, &fields);
         }

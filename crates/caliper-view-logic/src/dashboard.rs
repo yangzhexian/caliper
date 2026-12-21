@@ -1,11 +1,11 @@
-//! Real-time run dashboard view model (WP-504): bounded live sensor buffer, current/peak tiles,
-//! four-dimension live charts, and strategy-aware progress text.
+//! Real-time run dashboard view model (WP-504/WP-505): 500 ms live sensor buffer, display-only
+//! smoothing, stabilized Y-axis domains, current/peak tiles, and four-dimension live charts.
 
 use crate::MultiBatchLineChartModel;
 use crate::i18n::{Lang, tr, trf, workload_name};
 use crate::telemetry_timeline::{
     LineModelMeta, RawSeries, SensorComponent, TelemetryDimension, TelemetryTimelineMetric,
-    assemble_time_model, format_clock_secs,
+    assemble_time_model, format_clock_secs, smooth_display_values,
 };
 use caliper_core::{
     MAX_RUN_ROUNDS, MAX_STRESS_MINUTES, MIN_RUN_ROUNDS, MIN_STRESS_MINUTES, RunProfile,
@@ -13,8 +13,18 @@ use caliper_core::{
 };
 use std::collections::BTreeMap;
 
+/// Unified live telemetry sampling and dashboard refresh interval (0.5 s / 500 ms).
+pub const DEFAULT_LIVE_INTERVAL_MS: u64 = 500;
+
 /// Maximum number of retained live points before the buffer halves its resolution.
 pub const LIVE_BUFFER_CAPACITY: usize = 2048;
+
+/// Base EMA smoothing weight applied to live display readouts at 500 ms cadence.
+const DISPLAY_EMA_ALPHA: f64 = 0.45;
+/// Accelerated EMA weight when a genuine load step exceeds 25% of the dimension's span.
+const DISPLAY_EMA_STEP_ALPHA: f64 = 0.65;
+/// Consecutive missing 500 ms ticks tolerated before clearing a live readout (`2` ticks = 1.0 s).
+const MAX_DISPLAY_HOLD_MISSES: u8 = 2;
 
 /// One retained live sample with its run-relative timestamp.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,14 +33,112 @@ pub struct LivePoint {
     pub sample: TelemetrySample,
 }
 
+/// Computes a calm, quantized Y-axis domain `(lo, hi)` for a live dashboard dimension so 0.5 s
+/// refreshes never trigger jarring auto-scale renumbering. When `previous` is provided, bounds
+/// expand monotonically (ratchet) for the duration of a run and reset on [`LiveTelemetryBuffer::clear`].
+pub fn stabilized_dimension_domain(
+    dimension: TelemetryDimension,
+    raw_min: f64,
+    raw_max: f64,
+    previous: Option<(f64, f64)>,
+) -> (f64, f64) {
+    if dimension == TelemetryDimension::Utilization {
+        return (0.0, 100.0);
+    }
+    let (r_min, r_max) = if raw_min.is_finite() && raw_max.is_finite() {
+        (raw_min.min(raw_max), raw_min.max(raw_max))
+    } else {
+        return match dimension {
+            TelemetryDimension::Temperature => (20.0, 100.0),
+            TelemetryDimension::Power => (0.0, 200.0),
+            TelemetryDimension::Clock => (1000.0, 6000.0),
+            TelemetryDimension::Utilization => (0.0, 100.0),
+        };
+    };
+
+    let (mut lo, mut hi) = match dimension {
+        TelemetryDimension::Temperature => {
+            let step = 10.0;
+            let min_span = 40.0;
+            let mut lo = (((r_min - 6.0) / step).floor() * step).max(0.0);
+            let mut hi = ((r_max + 6.0) / step).ceil() * step;
+            if hi - lo < min_span {
+                let mid = ((r_min + r_max) * 0.5 / step).round() * step;
+                lo = (mid - min_span * 0.5).max(0.0);
+                hi = lo + min_span;
+                if hi < r_max + 4.0 {
+                    hi = ((r_max + 6.0) / step).ceil() * step;
+                    lo = (hi - min_span).max(0.0);
+                }
+            }
+            (lo, hi)
+        }
+        TelemetryDimension::Power => {
+            let step = if r_max <= 80.0 { 25.0 } else { 50.0 };
+            let min_hi = if r_max <= 40.0 { 50.0 } else { 100.0 };
+            let hi = (((r_max * 1.15).max(min_hi)) / step).ceil() * step;
+            (0.0, hi)
+        }
+        TelemetryDimension::Clock => {
+            let step = 500.0;
+            let min_span = 2000.0;
+            let mut lo = (((r_min - 300.0) / step).floor() * step).max(0.0);
+            let mut hi = ((r_max + 300.0) / step).ceil() * step;
+            if hi - lo < min_span {
+                let mid = ((r_min + r_max) * 0.5 / step).round() * step;
+                lo = (mid - min_span * 0.5).max(0.0);
+                hi = lo + min_span;
+                if hi < r_max + 200.0 {
+                    hi = ((r_max + 300.0) / step).ceil() * step;
+                    lo = (hi - min_span).max(0.0);
+                }
+            }
+            (lo, hi)
+        }
+        TelemetryDimension::Utilization => (0.0, 100.0),
+    };
+
+    if let Some((prev_lo, prev_hi)) = previous
+        && prev_lo.is_finite()
+        && prev_hi.is_finite()
+        && prev_hi > prev_lo
+    {
+        lo = lo.min(prev_lo);
+        hi = hi.max(prev_hi);
+    }
+    (lo, hi)
+}
+
+fn dimension_key(dim: TelemetryDimension) -> u8 {
+    match dim {
+        TelemetryDimension::Temperature => 0,
+        TelemetryDimension::Power => 1,
+        TelemetryDimension::Clock => 2,
+        TelemetryDimension::Utilization => 3,
+    }
+}
+
+fn step_jump_threshold(dim: TelemetryDimension) -> f64 {
+    match dim {
+        TelemetryDimension::Temperature => 12.0,
+        TelemetryDimension::Power => 40.0,
+        TelemetryDimension::Clock => 750.0,
+        TelemetryDimension::Utilization => 25.0,
+    }
+}
+
 /// Bounded live sensor history. Keeps full-run coverage at any duration by halving its
-/// resolution whenever it fills up, while tracking exact peaks for every channel.
+/// resolution whenever it fills up, while tracking exact raw peaks and display-only smoothing
+/// state for every channel.
 #[derive(Debug, Clone, Default)]
 pub struct LiveTelemetryBuffer {
     points: Vec<LivePoint>,
     stride: u32,
     skipped: u32,
     peaks: BTreeMap<&'static str, f64>,
+    display_ema: BTreeMap<&'static str, f64>,
+    miss_streak: BTreeMap<&'static str, u8>,
+    dim_domains: BTreeMap<u8, (f64, f64)>,
     latest: Option<TelemetrySample>,
     total_seen: u64,
 }
@@ -69,13 +177,30 @@ impl LiveTelemetryBuffer {
         self.latest.as_ref()
     }
 
-    /// Exact peak observed for `metric` over the whole run.
+    /// Exact peak observed for `metric` over the whole run (never altered by visual smoothing).
     pub fn peak(&self, metric: TelemetryTimelineMetric) -> Option<f64> {
         self.peaks.get(metric.id()).copied()
     }
 
+    /// Smoothed live display reading for `metric` (EMA with short-dropout hold for calm UI).
+    pub fn display_value(&self, metric: TelemetryTimelineMetric) -> Option<f64> {
+        self.display_ema.get(metric.id()).copied()
+    }
+
+    /// Sticky stabilized Y-axis domain `(lo, hi)` for `dimension`.
+    pub fn stabilized_domain(&self, dimension: TelemetryDimension) -> (f64, f64) {
+        if dimension == TelemetryDimension::Utilization {
+            return (0.0, 100.0);
+        }
+        self.dim_domains
+            .get(&dimension_key(dimension))
+            .copied()
+            .unwrap_or_else(|| stabilized_dimension_domain(dimension, f64::NAN, f64::NAN, None))
+    }
+
     /// Appends a sample captured `t_ms` after run start. Per-core vectors are dropped to keep the
-    /// buffer small.
+    /// buffer small. Raw values and exact peaks are preserved untouched; visual EMA and stabilized
+    /// axis ranges are updated alongside.
     pub fn push(&mut self, t_ms: u64, mut sample: TelemetrySample) {
         if self.stride == 0 {
             self.stride = 1;
@@ -84,11 +209,47 @@ impl LiveTelemetryBuffer {
         sample.per_core_clock_mhz = Vec::new();
         self.total_seen += 1;
         for metric in TelemetryTimelineMetric::ALL {
+            let key = metric.id();
             if let Some(v) = metric.extract(&sample) {
-                let entry = self.peaks.entry(metric.id()).or_insert(v);
+                let entry = self.peaks.entry(key).or_insert(v);
                 if v > *entry {
                     *entry = v;
                 }
+                let next_ema = match self.display_ema.get(key).copied() {
+                    Some(prev) => {
+                        let alpha = if (v - prev).abs() >= step_jump_threshold(metric.dimension()) {
+                            DISPLAY_EMA_STEP_ALPHA
+                        } else {
+                            DISPLAY_EMA_ALPHA
+                        };
+                        prev + alpha * (v - prev)
+                    }
+                    None => v,
+                };
+                self.display_ema.insert(key, next_ema);
+                self.miss_streak.insert(key, 0);
+            } else {
+                let misses = self.miss_streak.entry(key).or_insert(0);
+                *misses = misses.saturating_add(1);
+                if *misses > MAX_DISPLAY_HOLD_MISSES {
+                    self.display_ema.remove(key);
+                }
+            }
+        }
+        for dim in TelemetryDimension::ALL {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for &metric in dim.metrics() {
+                if let Some(v) = metric.extract(&sample) {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+            if lo.is_finite() && hi.is_finite() {
+                let dk = dimension_key(dim);
+                let prev = self.dim_domains.get(&dk).copied();
+                let next = stabilized_dimension_domain(dim, lo, hi, prev);
+                self.dim_domains.insert(dk, next);
             }
         }
         self.latest = Some(sample.clone());
@@ -109,7 +270,7 @@ impl LiveTelemetryBuffer {
         }
     }
 
-    /// `(seconds since run start, value)` points for `metric`.
+    /// Raw `(seconds since run start, value)` points for `metric`.
     pub fn series(&self, metric: TelemetryTimelineMetric) -> Vec<(f64, f64)> {
         self.points
             .iter()
@@ -121,7 +282,7 @@ impl LiveTelemetryBuffer {
             .collect()
     }
 
-    /// Downsampled value history (at most `max_points` samples) for lightweight KPI sparklines.
+    /// Downsampled raw value history (at most `max_points` samples).
     pub fn sparkline_values(&self, metric: TelemetryTimelineMetric, max_points: usize) -> Vec<f64> {
         let raw: Vec<f64> = self
             .points
@@ -138,38 +299,65 @@ impl LiveTelemetryBuffer {
             .collect()
     }
 
+    /// Smooth, display-only value history for KPI sparklines (zero-overshoot binomial filter).
+    pub fn smoothed_sparkline_values(
+        &self,
+        metric: TelemetryTimelineMetric,
+        max_points: usize,
+    ) -> Vec<f64> {
+        let raw = self.sparkline_values(metric, max_points);
+        smooth_display_values(&raw, 2)
+    }
+
     /// `true` when any retained or latest sample has a reading for `metric`.
     pub fn has_metric(&self, metric: TelemetryTimelineMetric) -> bool {
         self.peaks.contains_key(metric.id())
     }
 }
 
-/// Current and peak value of one live channel.
+/// Current (display-smoothed), raw current, exact peak, and normalized level fill for one live channel.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LiveReading {
     pub metric: TelemetryTimelineMetric,
+    /// EMA-smoothed current value for calm 0.5 s dashboard readout.
     pub current: Option<f64>,
+    /// Unmodified latest raw reading from the sensor backend.
+    pub raw_current: Option<f64>,
+    /// Exact unmodified peak observed over the run.
     pub peak: Option<f64>,
+    /// Normalized bar fill fraction `0.0..=1.0` on the dimension's stabilized domain.
+    pub fill_ratio: f32,
 }
 
 impl LiveReading {
     pub fn available(&self) -> bool {
-        self.current.is_some() || self.peak.is_some()
+        self.current.is_some() || self.raw_current.is_some() || self.peak.is_some()
     }
 }
 
-/// Current/peak readings for every channel of `dimension` (CPU, GPU, motherboard order).
+/// Current/peak readings for every channel of `dimension` (CPU, GPU order).
 pub fn live_readings(
     buffer: &LiveTelemetryBuffer,
     dimension: TelemetryDimension,
 ) -> Vec<LiveReading> {
+    let (dom_lo, dom_hi) = buffer.stabilized_domain(dimension);
+    let span = (dom_hi - dom_lo).max(1e-6);
     dimension
         .metrics()
         .iter()
-        .map(|&metric| LiveReading {
-            metric,
-            current: buffer.latest().and_then(|s| metric.extract(s)),
-            peak: buffer.peak(metric),
+        .map(|&metric| {
+            let raw_current = buffer.latest().and_then(|s| metric.extract(s));
+            let current = buffer.display_value(metric).or(raw_current);
+            let fill_ratio = current
+                .map(|v| (((v - dom_lo) / span).clamp(0.0, 1.0)) as f32)
+                .unwrap_or(0.0);
+            LiveReading {
+                metric,
+                current,
+                raw_current,
+                peak: buffer.peak(metric),
+                fill_ratio,
+            }
         })
         .collect()
 }
@@ -188,7 +376,8 @@ pub fn format_live_value(metric: TelemetryTimelineMetric, value: Option<f64>) ->
     }
 }
 
-/// Live line chart for `dimension` with one series per hardware component.
+/// Smooth live line chart for `dimension` with one series per hardware component,
+/// stabilized Y-axis bounds, short-gap bridging, and exact raw peak annotations.
 pub fn build_live_dimension_chart(
     lang: Lang,
     buffer: &LiveTelemetryBuffer,
@@ -204,6 +393,7 @@ pub fn build_live_dimension_chart(
                 label: tr(lang, component.label()).to_string(),
                 color_hex: component.color_hex(),
                 points: buffer.series(metric),
+                raw_peak: buffer.peak(metric),
             }
         })
         .collect();
@@ -213,7 +403,12 @@ pub fn build_live_dimension_chart(
         }
         _ => ScoreDirection::LowerIsBetter,
     };
-    assemble_time_model(
+    let known_ticks_secs: Vec<f64> = buffer
+        .points()
+        .iter()
+        .map(|p| p.t_ms as f64 / 1000.0)
+        .collect();
+    let mut model = assemble_time_model(
         raw,
         LineModelMeta {
             workload_id: format!("live.{}", dimension.label().to_ascii_lowercase()),
@@ -221,8 +416,15 @@ pub fn build_live_dimension_chart(
             subsystem: Subsystem::System,
             unit_symbol: dimension.unit_symbol().to_string(),
             direction,
+            smooth_passes: 2,
+            max_gap_bridge: 2,
+            known_ticks_secs,
         },
-    )
+    )?;
+    let (y_min, y_max) = buffer.stabilized_domain(dimension);
+    model.y_min = y_min;
+    model.y_max = y_max;
+    Some(model)
 }
 
 /// Progress, status, and timing text for the run dashboard.
@@ -379,11 +581,11 @@ pub fn parse_stress_minutes_input(raw: &str) -> Option<u64> {
         .filter(|v| (MIN_STRESS_MINUTES..=MAX_STRESS_MINUTES).contains(v))
 }
 
-/// Builds a synthetic live buffer from a recorded stream (used for previews and smoke tests).
+/// Builds a synthetic 500 ms live buffer from a recorded stream (used for previews and smoke tests).
 pub fn live_buffer_from_stream(samples: &[TelemetrySample]) -> LiveTelemetryBuffer {
     let mut buf = LiveTelemetryBuffer::new();
     for (idx, s) in samples.iter().enumerate() {
-        buf.push(idx as u64 * 1000, s.clone());
+        buf.push(idx as u64 * DEFAULT_LIVE_INTERVAL_MS, s.clone());
     }
     buf
 }
@@ -433,8 +635,8 @@ mod tests {
         assert_eq!(buf.points()[0].t_ms, 0);
         let last = buf.points().last().unwrap().t_ms;
         assert!(last > (LIVE_BUFFER_CAPACITY as u64 * 3 - 10) * 500);
-        assert!(!buf.has_metric(TelemetryTimelineMetric::BoardTempC));
-        assert!(!component_seen(&buf, SensorComponent::Board));
+        assert!(!buf.has_metric(TelemetryTimelineMetric::GpuTempC));
+        assert!(!component_seen(&buf, SensorComponent::Gpu));
         assert!(component_seen(&buf, SensorComponent::Cpu));
         buf.clear();
         assert!(buf.is_empty());
@@ -444,18 +646,21 @@ mod tests {
     fn readings_and_live_chart_degrade_gracefully_for_missing_sensors() {
         let mut buf = LiveTelemetryBuffer::new();
         buf.push(0, sample(65.0, Some(40.0)));
-        buf.push(1000, sample(72.0, Some(95.0)));
+        buf.push(500, sample(72.0, Some(95.0)));
         let temps = live_readings(&buf, TelemetryDimension::Temperature);
-        assert_eq!(temps.len(), 3);
-        assert_eq!(temps[0].current, Some(72.0));
+        assert_eq!(temps.len(), 2);
+        assert_eq!(temps[0].raw_current, Some(72.0));
+        // Smoothed display value sits smoothly between 65.0 and 72.0 without modifying raw peak.
+        let cur = temps[0].current.expect("smoothed current");
+        assert!(cur > 65.0 && cur < 72.0);
         assert_eq!(temps[0].peak, Some(72.0));
+        assert!((0.0..=1.0).contains(&temps[0].fill_ratio));
         assert!(!temps[1].available(), "no GPU temp sensor");
-        assert!(!temps[2].available(), "no board sensor");
         assert_eq!(
-            format_live_value(temps[0].metric, temps[0].current),
+            format_live_value(temps[0].metric, temps[0].raw_current),
             "72 °C"
         );
-        assert_eq!(format_live_value(temps[2].metric, temps[2].current), "—");
+        assert_eq!(format_live_value(temps[1].metric, temps[1].current), "—");
         assert_eq!(
             format_live_value(TelemetryTimelineMetric::CpuClockMhz, Some(4850.0)),
             "4.85 GHz"
@@ -473,10 +678,13 @@ mod tests {
             .expect("util chart");
         assert_eq!(chart.series.len(), 2);
         assert_eq!(chart.unit_symbol, "%");
+        assert_eq!((chart.y_min, chart.y_max), (0.0, 100.0));
         let chart = build_live_dimension_chart(Lang::En, &buf, TelemetryDimension::Temperature)
             .expect("temp chart");
         assert_eq!(chart.series.len(), 1, "only CPU temp is present");
         assert_eq!(chart.series[0].batch_label, "CPU");
+        assert_eq!(chart.series[0].extra_metrics["peak"], 72.0);
+        assert!(chart.y_max - chart.y_min >= 40.0);
         assert!(
             build_live_dimension_chart(
                 Lang::En,
@@ -485,6 +693,52 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn live_smoothing_stabilizes_y_domains_bridges_single_miss_and_preserves_raw_peaks() {
+        let mut buf = LiveTelemetryBuffer::new();
+        // 500 ms sequence with a single-tick dropout at t = 1000 ms and a peak at t = 1500 ms.
+        buf.push(0, sample(62.0, Some(80.0)));
+        buf.push(500, sample(68.0, Some(90.0)));
+        buf.push(
+            1000,
+            TelemetrySample {
+                cpu_temp_c: None, // transient single-tick sensor dropout
+                cpu_power_w: Some(155.0),
+                cpu_effective_clock_mhz: Some(4900.0),
+                cpu_util_pct: Some(98.0),
+                gpu_util_pct: Some(92.0),
+                ..Default::default()
+            },
+        );
+        buf.push(1500, sample(84.5, Some(95.0)));
+        buf.push(2000, sample(71.0, Some(94.0)));
+
+        // Raw peak is never reduced by smoothing.
+        assert_eq!(buf.peak(TelemetryTimelineMetric::CpuTempC), Some(84.5));
+        // Raw points remain untouched in the buffer.
+        assert_eq!(
+            buf.series(TelemetryTimelineMetric::CpuTempC),
+            vec![(0.0, 62.0), (0.5, 68.0), (1.5, 84.5), (2.0, 71.0)]
+        );
+        // Live chart bridges the single 500 ms dropout at 1.0 s while reporting exact raw peak 84.5.
+        let chart = build_live_dimension_chart(Lang::En, &buf, TelemetryDimension::Temperature)
+            .expect("temp chart");
+        assert_eq!(chart.series[0].points.len(), 5, "1-tick gap bridged");
+        assert!((chart.series[0].extra_metrics["peak"] - 84.5).abs() < 1e-9);
+        // Domain stays sticky and never shrinks when temperature drops back to 71 C.
+        let dom_before = buf.stabilized_domain(TelemetryDimension::Temperature);
+        buf.push(2500, sample(60.0, Some(88.0)));
+        let dom_after = buf.stabilized_domain(TelemetryDimension::Temperature);
+        assert!(dom_after.0 <= dom_before.0 && dom_after.1 >= dom_before.1);
+        assert_eq!(
+            buf.stabilized_domain(TelemetryDimension::Utilization),
+            (0.0, 100.0)
+        );
+        // Sparkline smoothing preserves bounds without overshoot.
+        let sp = buf.smoothed_sparkline_values(TelemetryTimelineMetric::CpuTempC, 16);
+        assert!(sp.iter().all(|&v| (60.0..=84.5).contains(&v)));
     }
 
     #[test]
@@ -625,7 +879,7 @@ mod tests {
         assert_eq!(buf.peak(TelemetryTimelineMetric::GpuUtilPct), Some(90.0));
         assert_eq!(
             buf.series(TelemetryTimelineMetric::CpuTempC),
-            vec![(0.0, 60.0), (1.0, 80.0)]
+            vec![(0.0, 60.0), (0.5, 80.0)]
         );
         assert_eq!(
             buf.sparkline_values(TelemetryTimelineMetric::CpuTempC, 16),

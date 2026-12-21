@@ -763,7 +763,7 @@ mod tests {
     }
 
     #[test]
-    fn markdown_and_html_include_cpu_gpu_and_board_thermal_monitoring_from_streams() {
+    fn markdown_and_html_include_cpu_and_gpu_thermal_monitoring_without_board_temp() {
         let batches = sample_tuning_batches();
         let report = compare_batches(&batches, &batches[0].id).expect("report");
         let streams = sample_telemetry_streams();
@@ -785,7 +785,7 @@ mod tests {
         assert!(md_zh.contains("## 硬件温度监控对比"));
         assert!(md_zh.contains("| CPU |"));
         assert!(md_zh.contains("| GPU |"));
-        assert!(md_zh.contains("| 主板 |"));
+        assert!(!md_zh.contains("| 主板 |"));
         assert!(md_zh.contains("遥测时序流"));
 
         let html_en = export_html(
@@ -798,7 +798,9 @@ mod tests {
         )
         .expect("html en");
         assert!(html_en.contains("<h2>Hardware Temperature Monitoring</h2>"));
-        assert!(html_en.contains("<strong>Motherboard</strong>"));
+        assert!(html_en.contains("<strong>CPU</strong>"));
+        assert!(html_en.contains("<strong>GPU</strong>"));
+        assert!(!html_en.contains("<strong>Motherboard</strong>"));
         assert!(html_en.contains("Telemetry Stream"));
         assert!(html_en.contains("Hardware Temperature Comparison"));
     }
@@ -859,9 +861,10 @@ mod tests {
         assert_eq!(&bytes_zh[0..3], b"\xEF\xBB\xBF", "UTF-8 BOM required");
         let text_zh = std::str::from_utf8(&bytes_zh[3..]).expect("valid utf-8");
         let first_line = text_zh.lines().next().expect("header line");
-        assert_eq!(first_line.split(',').count(), 28);
+        assert_eq!(first_line.split(',').count(), 26);
         assert!(first_line.starts_with("批次 ID,批次名称,是否基准"));
-        assert!(first_line.ends_with("主板平均温度（°C）"));
+        assert!(first_line.ends_with("GPU 平均温度（°C）"));
+        assert!(!first_line.contains("主板"));
         assert!(text_zh.contains("\"BIOS \"\"1402\"\", EXPO 6000\nPTM7950\""));
         assert!(text_zh.contains("\r\n"));
 
@@ -877,15 +880,16 @@ mod tests {
         assert_ne!(&bytes_en[0..3], b"\xEF\xBB\xBF");
         let text_en = std::str::from_utf8(&bytes_en).expect("valid utf-8");
         let en_header = text_en.lines().next().expect("en header");
-        assert_eq!(en_header.split(',').count(), 28);
+        assert_eq!(en_header.split(',').count(), 26);
         assert!(en_header.starts_with("batch_id,batch_label,is_baseline,scenario"));
-        assert!(en_header.ends_with("board_avg_temp_c"));
+        assert!(en_header.ends_with("gpu_avg_temp_c"));
+        assert!(!en_header.contains("board_"));
         // Verify trailing hardware temperature columns are populated from stream/summary data.
         let sample_row = text_en.lines().nth(1).expect("first data row");
         let last_col = sample_row.rsplit(',').next().unwrap_or("");
         assert!(
             last_col.parse::<f64>().is_ok(),
-            "expected numeric board_avg_temp_c in CSV row, got '{last_col}'"
+            "expected numeric gpu_avg_temp_c in CSV row, got '{last_col}'"
         );
     }
 
@@ -935,8 +939,19 @@ mod tests {
         assert!(
             stems
                 .iter()
+                .any(|s| s.starts_with("line_telemetry_gpu_temp"))
+        );
+        assert!(
+            !stems
+                .iter()
                 .any(|s| s.starts_with("line_telemetry_board_temp"))
         );
+        // Smooth cubic Bezier path segments should be used for telemetry timelines.
+        let cpu_temp_svg = dark_charts
+            .iter()
+            .find(|c| c.file_stem == "line_telemetry_cpu_temp_c")
+            .expect("cpu temp timeline svg");
+        assert!(cpu_temp_svg.svg.contains(" C "));
         assert!(
             stems
                 .iter()
@@ -1178,7 +1193,8 @@ mod tests {
         assert!(paths.contains(&"summary.csv"));
         assert!(paths.contains(&"charts/grouped_bar.svg"));
         assert!(paths.contains(&"charts/thermal_comparison.svg"));
-        assert!(paths.contains(&"charts/line_telemetry_board_temp_c.svg"));
+        assert!(paths.contains(&"charts/line_telemetry_cpu_temp_c.svg"));
+        assert!(!paths.contains(&"charts/line_telemetry_board_temp_c.svg"));
 
         let md_file = bundle
             .files

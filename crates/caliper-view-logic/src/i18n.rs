@@ -180,7 +180,6 @@ const WORKLOAD_NAMES: &[(&str, &str)] = &[
     ("telemetry.cpu_util_pct", "CPU Utilization"),
     ("telemetry.gpu_clock_mhz", "GPU Clock"),
     ("telemetry.gpu_util_pct", "GPU Utilization"),
-    ("telemetry.board_temp_c", "Motherboard Temperature"),
 ];
 
 fn workload_family(workload_id: &str) -> &str {
@@ -294,7 +293,6 @@ static ZH_ENTRIES: &[(&str, &str)] = &[
     ("CPU Utilization", "CPU 占用率"),
     ("GPU Clock", "GPU 频率"),
     ("GPU Utilization", "GPU 占用率"),
-    ("Motherboard Temperature", "主板温度"),
     // ── Capability radar axes ────────────────────────────────────────────────
     ("CPU Single-Core", "CPU 单核"),
     ("CPU Multi-Core", "CPU 多核"),
@@ -852,11 +850,9 @@ static ZH_ENTRIES: &[(&str, &str)] = &[
     ("GPU Temp", "GPU 温度"),
     ("GPU Power", "GPU 功耗"),
     ("GPU Usage", "GPU 占用率"),
-    ("Board Temp", "主板温度"),
     ("CPU Utilization Timeline", "CPU 占用率时序"),
     ("GPU Core Clock Timeline", "GPU 核心频率时序"),
     ("GPU Utilization Timeline", "GPU 占用率时序"),
-    ("Motherboard Temperature Timeline", "主板温度时序"),
     (
         "No CPU temperature sensor was readable. Run as administrator with PawnIO, enable HWiNFO Shared Memory, or link Argus/HWiNFO logs.",
         "未读取到 CPU 温度传感器，可以管理员身份运行并启用 PawnIO、开启 HWiNFO 共享内存，或关联 Argus/HWiNFO 日志。",
@@ -864,10 +860,6 @@ static ZH_ENTRIES: &[(&str, &str)] = &[
     (
         "No GPU temperature was reported by this adapter. Enable HWiNFO Shared Memory or link Argus/HWiNFO logs.",
         "该显卡未上报温度，可开启 HWiNFO 共享内存或关联 Argus/HWiNFO 日志补全。",
-    ),
-    (
-        "No motherboard temperature sensor was readable. Run as administrator with PawnIO, HWiNFO Shared Memory, or link Argus/HWiNFO logs.",
-        "未读取到主板温度传感器，可以管理员身份运行并配合 PawnIO / HWiNFO 共享内存，或关联 Argus/HWiNFO 日志。",
     ),
     ("Based on {0}", "基于{0}模板"),
     ("My presets", "我的预设"),
@@ -976,12 +968,12 @@ static ZH_ENTRIES: &[(&str, &str)] = &[
         "当前已具备管理员权限，已启用 ACPI、HWiNFO 共享内存与 LibreHardwareMonitor 硬件温度采集。",
     ),
     (
-        "Running as standard user. Elevate to unlock ACPI and shared-memory CPU/motherboard temperature sensors.",
-        "当前以标准用户运行，提权后可解锁 ACPI 与共享内存中的 CPU/主板温度传感器。",
+        "Running as standard user. Elevate to unlock ACPI and shared-memory CPU temperature sensors.",
+        "当前以标准用户运行，提权后可解锁 ACPI 与共享内存中的 CPU 温度传感器。",
     ),
     (
-        "Elevate to read ACPI and shared-memory CPU/motherboard temperature sensors.",
-        "以管理员身份运行可读取 ACPI 及共享内存中的 CPU/主板温度传感器。",
+        "Elevate to read ACPI and shared-memory CPU temperature sensors.",
+        "以管理员身份运行可读取 ACPI 及共享内存中的 CPU 温度传感器。",
     ),
     (
         "Administrator launch enabled. Restart as administrator to apply now.",
@@ -1023,16 +1015,16 @@ static ZH_ENTRIES: &[(&str, &str)] = &[
     ("Driver stopped", "驱动未运行"),
     ("Not installed", "未安装"),
     (
-        "Direct CPU temperature, package power, CCD delta, and motherboard thermal sensors are active.",
-        "已启用 CPU 温度、封装功耗、双 CCD 温差与主板温度硬件直采。",
+        "Direct CPU temperature, package power, and CCD delta sensors are active.",
+        "已启用 CPU 温度、封装功耗与双 CCD 温差硬件直采。",
     ),
     (
-        "PawnIO driver is installed. Elevate as administrator to read live CPU and motherboard temperatures.",
-        "已检测到 PawnIO 驱动，提升为管理员权限后即可实时读取 CPU 与主板温度。",
+        "PawnIO driver is installed. Elevate as administrator to read live CPU temperatures.",
+        "已检测到 PawnIO 驱动，提升为管理员权限后即可实时读取 CPU 温度。",
     ),
     (
-        "Install the official signed PawnIO driver (same as Argus) to read CPU and motherboard temperatures directly.",
-        "安装官方签名 PawnIO 驱动（与 Argus 一致）后，即可直采 CPU 与主板温度。",
+        "Install the official signed PawnIO driver (same as Argus) to read CPU temperatures directly.",
+        "安装官方签名 PawnIO 驱动（与 Argus 一致）后，即可直采 CPU 温度。",
     ),
     (
         "PawnIO service is registered but not running. Repair or reinstall PawnIO to enable direct sensors.",

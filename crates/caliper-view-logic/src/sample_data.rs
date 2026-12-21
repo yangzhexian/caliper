@@ -377,7 +377,7 @@ pub fn sample_tuning_batches() -> Vec<BenchmarkBatch> {
 }
 
 /// Companion `.tel.jsonl`-equivalent telemetry time-series streams for `sample_tuning_batches()`:
-/// a 20 minute stress-style profile (one sample every 20 s) covering CPU / GPU / motherboard
+/// a 20 minute stress-style profile (one sample every 20 s) covering CPU / GPU
 /// temperature, power, clock, and utilization so every four-dimension view has data.
 pub fn sample_telemetry_streams() -> BTreeMap<String, Vec<TelemetrySample>> {
     struct Profile {
@@ -390,7 +390,6 @@ pub fn sample_telemetry_streams() -> BTreeMap<String, Vec<TelemetrySample>> {
         gpu_temp_end: f64,
         gpu_power: f64,
         gpu_clock: f64,
-        board_temp_end: f64,
     }
 
     let profiles = [
@@ -404,7 +403,6 @@ pub fn sample_telemetry_streams() -> BTreeMap<String, Vec<TelemetrySample>> {
             gpu_temp_end: 74.2,
             gpu_power: 242.0,
             gpu_clock: 2640.0,
-            board_temp_end: 49.0,
         },
         Profile {
             id: "sample-02",
@@ -416,7 +414,6 @@ pub fn sample_telemetry_streams() -> BTreeMap<String, Vec<TelemetrySample>> {
             gpu_temp_end: 69.8,
             gpu_power: 234.0,
             gpu_clock: 2685.0,
-            board_temp_end: 46.0,
         },
         Profile {
             id: "sample-03",
@@ -428,7 +425,6 @@ pub fn sample_telemetry_streams() -> BTreeMap<String, Vec<TelemetrySample>> {
             gpu_temp_end: 65.4,
             gpu_power: 212.0,
             gpu_clock: 2730.0,
-            board_temp_end: 43.5,
         },
     ];
 
@@ -446,7 +442,6 @@ pub fn sample_telemetry_streams() -> BTreeMap<String, Vec<TelemetrySample>> {
             let cpu_power = p.cpu_power * (0.86 + 0.14 * ramp);
             let gpu_temp = 44.0 + (p.gpu_temp_end - 44.0) * ramp;
             let gpu_power = p.gpu_power * (0.82 + 0.18 * ramp);
-            let board_temp = 33.0 + (p.board_temp_end - 33.0) * ramp;
             let secs = step * STEP_SECS;
             let workload = if step % 20 < 12 {
                 "cpu.fp64_gemm_mt.v1"
@@ -471,7 +466,7 @@ pub fn sample_telemetry_streams() -> BTreeMap<String, Vec<TelemetrySample>> {
                 gpu_fan_pct: Some(52.0 + 18.0 * ramp),
                 per_core_util_pct: vec![],
                 per_core_clock_mhz: vec![],
-                board_temp_c: Some(board_temp),
+                board_temp_c: None,
                 gpu_util_pct: Some(94.0 + 4.0 * ramp),
             });
         }

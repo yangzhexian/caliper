@@ -17,10 +17,11 @@ pub use batches::{
     summarize_batch_telemetry_badge,
 };
 pub use dashboard::{
-    DashboardProgress, DashboardState, LIVE_BUFFER_CAPACITY, LivePoint, LiveReading,
-    LiveTelemetryBuffer, build_live_dimension_chart, component_seen, compute_dashboard_progress,
-    describe_run_profile, describe_run_strategy, format_live_value, live_buffer_from_stream,
-    live_readings, parse_rounds_input, parse_stress_minutes_input,
+    DEFAULT_LIVE_INTERVAL_MS, DashboardProgress, DashboardState, LIVE_BUFFER_CAPACITY, LivePoint,
+    LiveReading, LiveTelemetryBuffer, build_live_dimension_chart, component_seen,
+    compute_dashboard_progress, describe_run_profile, describe_run_strategy, format_live_value,
+    live_buffer_from_stream, live_readings, parse_rounds_input, parse_stress_minutes_input,
+    stabilized_dimension_domain,
 };
 pub use thermal::{
     THERMAL_NOISE_C, ThermalCell, ThermalComparisonModel, ThermalComponentRow, ThermalSource,
@@ -72,10 +73,11 @@ pub use runtime::{
 pub use sample_data::{sample_comparison_report, sample_telemetry_streams, sample_tuning_batches};
 pub use telemetry_timeline::{
     MAX_TIMELINE_POINTS, SensorComponent, TelemetryDimension, TelemetryTimelineMetric,
-    TimedTelemetrySample, build_telemetry_timeline_chart, build_telemetry_timeline_chart_preparsed,
-    extract_relative_points, extract_relative_points_preparsed, format_clock_secs,
-    format_timeline_label, list_available_telemetry_metrics, metric_available,
-    metric_available_preparsed, preparse_telemetry_stream, sample_unix_ms, timeline_bucket_secs,
+    TimedTelemetrySample, bridge_short_gaps, build_telemetry_timeline_chart,
+    build_telemetry_timeline_chart_preparsed, extract_relative_points,
+    extract_relative_points_preparsed, format_clock_secs, format_timeline_label,
+    list_available_telemetry_metrics, metric_available, metric_available_preparsed,
+    preparse_telemetry_stream, sample_unix_ms, smooth_display_values, timeline_bucket_secs,
 };
 
 use caliper_core::{

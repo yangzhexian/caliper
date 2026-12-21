@@ -19,18 +19,16 @@ const BUCKET_STEPS_SECS: [f64; 13] = [
 pub enum SensorComponent {
     Cpu,
     Gpu,
-    Board,
 }
 
 impl SensorComponent {
-    pub const ALL: [Self; 3] = [Self::Cpu, Self::Gpu, Self::Board];
+    pub const ALL: [Self; 2] = [Self::Cpu, Self::Gpu];
 
     /// English source label (translate with `tr`).
     pub fn label(self) -> &'static str {
         match self {
             Self::Cpu => "CPU",
             Self::Gpu => "GPU",
-            Self::Board => "Motherboard",
         }
     }
 
@@ -39,7 +37,6 @@ impl SensorComponent {
         match self {
             Self::Cpu => BATCH_PALETTE_HEX[0],
             Self::Gpu => BATCH_PALETTE_HEX[1],
-            Self::Board => BATCH_PALETTE_HEX[2],
         }
     }
 }
@@ -81,18 +78,18 @@ impl TelemetryDimension {
         }
     }
 
-    /// Channels of this dimension in display order (CPU, GPU, motherboard).
+    /// Channels of this dimension in display order (CPU, GPU).
     pub fn metrics(self) -> &'static [TelemetryTimelineMetric] {
         use TelemetryTimelineMetric as M;
         match self {
-            Self::Temperature => &[M::CpuTempC, M::GpuTempC, M::BoardTempC],
+            Self::Temperature => &[M::CpuTempC, M::GpuTempC],
             Self::Power => &[M::CpuPowerW, M::GpuPowerW],
             Self::Clock => &[M::CpuClockMhz, M::GpuClockMhz],
             Self::Utilization => &[M::CpuUtilPct, M::GpuUtilPct],
         }
     }
 
-    /// Channel of this dimension for `component`, if one exists (no motherboard power/clock).
+    /// Channel of this dimension for `component`, if one exists.
     pub fn metric_for(self, component: SensorComponent) -> Option<TelemetryTimelineMetric> {
         self.metrics()
             .iter()
@@ -113,11 +110,10 @@ pub enum TelemetryTimelineMetric {
     CpuUtilPct,
     GpuClockMhz,
     GpuUtilPct,
-    BoardTempC,
 }
 
 impl TelemetryTimelineMetric {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::CpuTempC,
         Self::CpuClockMhz,
         Self::CpuPowerW,
@@ -126,7 +122,6 @@ impl TelemetryTimelineMetric {
         Self::CpuUtilPct,
         Self::GpuClockMhz,
         Self::GpuUtilPct,
-        Self::BoardTempC,
     ];
 
     /// Channels rendered into exported reports (kept stable for report consumers).
@@ -148,7 +143,6 @@ impl TelemetryTimelineMetric {
             Self::CpuUtilPct => "telemetry.cpu_util_pct",
             Self::GpuClockMhz => "telemetry.gpu_clock_mhz",
             Self::GpuUtilPct => "telemetry.gpu_util_pct",
-            Self::BoardTempC => "telemetry.board_temp_c",
         }
     }
 
@@ -162,7 +156,6 @@ impl TelemetryTimelineMetric {
             Self::CpuUtilPct => "CPU Usage",
             Self::GpuClockMhz => "GPU Clock",
             Self::GpuUtilPct => "GPU Usage",
-            Self::BoardTempC => "Board Temp",
         }
     }
 
@@ -176,7 +169,6 @@ impl TelemetryTimelineMetric {
             Self::CpuUtilPct => "CPU Utilization Timeline",
             Self::GpuClockMhz => "GPU Core Clock Timeline",
             Self::GpuUtilPct => "GPU Utilization Timeline",
-            Self::BoardTempC => "Motherboard Temperature Timeline",
         }
     }
 
@@ -192,13 +184,12 @@ impl TelemetryTimelineMetric {
             Self::GpuTempC | Self::GpuPowerW | Self::GpuClockMhz | Self::GpuUtilPct => {
                 SensorComponent::Gpu
             }
-            Self::BoardTempC => SensorComponent::Board,
         }
     }
 
     pub fn dimension(self) -> TelemetryDimension {
         match self {
-            Self::CpuTempC | Self::GpuTempC | Self::BoardTempC => TelemetryDimension::Temperature,
+            Self::CpuTempC | Self::GpuTempC => TelemetryDimension::Temperature,
             Self::CpuPowerW | Self::GpuPowerW => TelemetryDimension::Power,
             Self::CpuClockMhz | Self::GpuClockMhz => TelemetryDimension::Clock,
             Self::CpuUtilPct | Self::GpuUtilPct => TelemetryDimension::Utilization,
@@ -209,7 +200,6 @@ impl TelemetryTimelineMetric {
         match self.component() {
             SensorComponent::Cpu => Subsystem::Cpu,
             SensorComponent::Gpu => Subsystem::Gpu,
-            SensorComponent::Board => Subsystem::System,
         }
     }
 
@@ -234,7 +224,6 @@ impl TelemetryTimelineMetric {
             Self::CpuUtilPct => sample.cpu_util_pct,
             Self::GpuClockMhz => sample.gpu_clock_mhz,
             Self::GpuUtilPct => sample.gpu_util_pct,
-            Self::BoardTempC => sample.board_temp_c,
         }?;
         raw.is_finite().then_some(raw)
     }
@@ -382,12 +371,71 @@ pub fn format_clock_secs(total: u64) -> String {
     }
 }
 
+/// Linearly bridges short missing runs (`1..=max_gap` consecutive `None` entries flanked by
+/// finite readings) strictly for visual continuity. Longer dropouts remain broken (`None`).
+pub fn bridge_short_gaps(values: &[Option<f64>], max_gap: usize) -> Vec<Option<f64>> {
+    let mut out = values.to_vec();
+    if max_gap == 0 || out.len() < 3 {
+        return out;
+    }
+    let mut i = 0;
+    while i < out.len() {
+        if out[i].is_some() {
+            i += 1;
+            continue;
+        }
+        let gap_start = i;
+        while i < out.len() && out[i].is_none() {
+            i += 1;
+        }
+        let gap_end = i;
+        let gap_len = gap_end - gap_start;
+        if gap_len <= max_gap
+            && gap_start > 0
+            && gap_end < out.len()
+            && let (Some(left), Some(right)) = (out[gap_start - 1], out[gap_end])
+            && left.is_finite()
+            && right.is_finite()
+        {
+            let span = (gap_len + 1) as f64;
+            for step in 1..=gap_len {
+                let t = step as f64 / span;
+                out[gap_start + step - 1] = Some(left + (right - left) * t);
+            }
+        }
+    }
+    out
+}
+
+/// Applies zero-phase, zero-overshoot centered binomial smoothing (`[0.25, 0.50, 0.25]`) strictly
+/// for visual display. Every output point stays bounded within the raw data's `[min, max]`, so
+/// smoothing never invents artificial peaks or negative undershoot.
+pub fn smooth_display_values(values: &[f64], passes: usize) -> Vec<f64> {
+    if values.len() < 3 || passes == 0 {
+        return values.to_vec();
+    }
+    let mut cur = values.to_vec();
+    let mut next = vec![0.0_f64; cur.len()];
+    let n = cur.len();
+    for _ in 0..passes {
+        next[0] = 0.75 * cur[0] + 0.25 * cur[1];
+        for i in 1..(n - 1) {
+            next[i] = 0.25 * cur[i - 1] + 0.50 * cur[i] + 0.25 * cur[i + 1];
+        }
+        next[n - 1] = 0.25 * cur[n - 2] + 0.75 * cur[n - 1];
+        std::mem::swap(&mut cur, &mut next);
+    }
+    cur
+}
+
 /// One raw series before bucketing.
 pub(crate) struct RawSeries {
     pub id: String,
     pub label: String,
     pub color_hex: u32,
     pub points: Vec<(f64, f64)>,
+    /// Optional authoritative raw peak (e.g. from `LiveTelemetryBuffer::peak`) overriding bucket peak.
+    pub raw_peak: Option<f64>,
 }
 
 pub(crate) struct LineModelMeta {
@@ -396,9 +444,19 @@ pub(crate) struct LineModelMeta {
     pub subsystem: Subsystem,
     pub unit_symbol: String,
     pub direction: ScoreDirection,
+    /// Visual-only smoothing passes applied after exact `avg`/`peak` summary extraction.
+    pub smooth_passes: usize,
+    /// Maximum consecutive missing time buckets bridged linearly for visual continuity.
+    pub max_gap_bridge: usize,
+    /// Optional known sample timestamps (seconds) so live single-channel dropouts still appear
+    /// on the shared bucket grid and can be smoothly bridged without fabricating ticks on sparse logs.
+    pub known_ticks_secs: Vec<f64>,
 }
 
 /// Buckets raw series onto a shared adaptive time axis and assembles a line chart model.
+///
+/// Exact `avg` and `peak` metrics are always computed from unsmoothed raw values before any
+/// display-only gap bridging or binomial curve smoothing is applied.
 pub(crate) fn assemble_time_model(
     raw: Vec<RawSeries>,
     meta: LineModelMeta,
@@ -414,29 +472,79 @@ pub(crate) fn assemble_time_model(
     let bucket = timeline_bucket_secs(span);
 
     let mut x_ticks: BTreeMap<i64, String> = BTreeMap::new();
-    let mut series = Vec::with_capacity(raw.len());
+    let mut bucketed_series: Vec<(RawSeries, BTreeMap<i64, f64>)> = Vec::with_capacity(raw.len());
     for r in raw {
         let mut buckets: BTreeMap<i64, (f64, usize)> = BTreeMap::new();
-        for (t, v) in r.points {
+        for &(t, v) in &r.points {
             let key = (t / bucket).round() as i64;
             let entry = buckets.entry(key).or_insert((0.0, 0));
             entry.0 += v;
             entry.1 += 1;
         }
-        let points: Vec<SeriesPoint> = buckets
-            .into_iter()
-            .map(|(key, (sum, count))| {
+        let mut averaged = BTreeMap::new();
+        for (key, (sum, count)) in buckets {
+            let sec = key as f64 * bucket;
+            x_ticks
+                .entry(key)
+                .or_insert_with(|| format_timeline_label(sec));
+            averaged.insert(key, sum / count as f64);
+        }
+        bucketed_series.push((r, averaged));
+    }
+
+    if !meta.known_ticks_secs.is_empty() && !x_ticks.is_empty() {
+        let min_key = *x_ticks.keys().next().unwrap_or(&0);
+        let max_key = *x_ticks.keys().next_back().unwrap_or(&0);
+        for &t in &meta.known_ticks_secs {
+            let key = (t / bucket).round() as i64;
+            if key >= min_key && key <= max_key {
                 let sec = key as f64 * bucket;
-                let label = format_timeline_label(sec);
-                x_ticks.entry(key).or_insert_with(|| label.clone());
-                SeriesPoint {
-                    x_label: label,
-                    x_value: sec,
-                    y_value: sum / count as f64,
-                }
+                x_ticks
+                    .entry(key)
+                    .or_insert_with(|| format_timeline_label(sec));
+            }
+        }
+    }
+
+    let ordered_keys: Vec<(i64, String)> = x_ticks.into_iter().collect();
+    let x_labels: Vec<String> = ordered_keys.iter().map(|(_, lbl)| lbl.clone()).collect();
+    let mut series = Vec::with_capacity(bucketed_series.len());
+
+    for (r, averaged) in bucketed_series {
+        // Compute truthful raw `avg` and `peak` before any visual smoothing.
+        let mut extra_metrics = summarize_raw_points(&r.points);
+        if let Some(exact_peak) = r.raw_peak.filter(|v| v.is_finite()) {
+            extra_metrics.insert("peak".into(), exact_peak);
+        }
+
+        let dense_raw: Vec<Option<f64>> = ordered_keys
+            .iter()
+            .map(|(k, _)| averaged.get(k).copied())
+            .collect();
+        let dense_bridged = if meta.max_gap_bridge > 0 {
+            bridge_short_gaps(&dense_raw, meta.max_gap_bridge)
+        } else {
+            dense_raw
+        };
+        let dense_display = if meta.smooth_passes > 0 {
+            smooth_optional_runs(&dense_bridged, meta.smooth_passes)
+        } else {
+            dense_bridged
+        };
+
+        let points: Vec<SeriesPoint> = ordered_keys
+            .iter()
+            .zip(dense_display)
+            .filter_map(|((key, label), y_opt)| {
+                let y_value = y_opt?;
+                Some(SeriesPoint {
+                    x_label: label.clone(),
+                    x_value: *key as f64 * bucket,
+                    y_value,
+                })
             })
             .collect();
-        let extra_metrics = summarize_timeline_metrics(&points);
+
         series.push(LineChartSeries {
             batch_id: r.id,
             batch_label: r.label,
@@ -446,7 +554,6 @@ pub(crate) fn assemble_time_model(
         });
     }
 
-    let x_labels: Vec<String> = x_ticks.into_values().collect();
     let (x_min, x_max, y_min, y_max) = compute_series_bounds(&series);
     Some(MultiBatchLineChartModel {
         workload_id: meta.workload_id,
@@ -461,6 +568,30 @@ pub(crate) fn assemble_time_model(
         y_max,
         series,
     })
+}
+
+fn smooth_optional_runs(values: &[Option<f64>], passes: usize) -> Vec<Option<f64>> {
+    let mut out = values.to_vec();
+    let mut i = 0;
+    while i < out.len() {
+        if out[i].is_none() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < out.len() && out[i].is_some() {
+            i += 1;
+        }
+        let end = i;
+        if end - start >= 3 {
+            let run: Vec<f64> = out[start..end].iter().flatten().copied().collect();
+            let smoothed = smooth_display_values(&run, passes);
+            for (offset, val) in smoothed.into_iter().enumerate() {
+                out[start + offset] = Some(val);
+            }
+        }
+    }
+    out
 }
 
 /// Projects `.tel.jsonl` time-series telemetry streams across multiple batches into a standard
@@ -481,6 +612,7 @@ pub fn build_telemetry_timeline_chart(
             label: batch.label.clone(),
             color_hex: BATCH_PALETTE_HEX[idx % BATCH_PALETTE_HEX.len()],
             points: extract_relative_points(samples, workload_id, metric),
+            raw_peak: None,
         })
         .collect();
     let title = match workload_id {
@@ -495,6 +627,9 @@ pub fn build_telemetry_timeline_chart(
             subsystem: metric.subsystem(),
             unit_symbol: metric.unit_symbol().to_string(),
             direction: metric.direction(),
+            smooth_passes: 1,
+            max_gap_bridge: 2,
+            known_ticks_secs: Vec::new(),
         },
     )
 }
@@ -514,6 +649,7 @@ pub fn build_telemetry_timeline_chart_preparsed(
             label: batch.label.clone(),
             color_hex: BATCH_PALETTE_HEX[idx % BATCH_PALETTE_HEX.len()],
             points: extract_relative_points_preparsed(samples, workload_id, metric),
+            raw_peak: None,
         })
         .collect();
     let title = match workload_id {
@@ -528,6 +664,9 @@ pub fn build_telemetry_timeline_chart_preparsed(
             subsystem: metric.subsystem(),
             unit_symbol: metric.unit_symbol().to_string(),
             direction: metric.direction(),
+            smooth_passes: 1,
+            max_gap_bridge: 2,
+            known_ticks_secs: Vec::new(),
         },
     )
 }
@@ -576,15 +715,15 @@ fn matches_workload(sample: &TelemetrySample, workload_id: Option<&str>) -> bool
     }
 }
 
-fn summarize_timeline_metrics(points: &[SeriesPoint]) -> BTreeMap<String, f64> {
+fn summarize_raw_points(points: &[(f64, f64)]) -> BTreeMap<String, f64> {
     let mut extra = BTreeMap::new();
     if points.is_empty() {
         return extra;
     }
-    let avg = points.iter().map(|p| p.y_value).sum::<f64>() / points.len() as f64;
+    let avg = points.iter().map(|(_, y)| *y).sum::<f64>() / points.len() as f64;
     let peak = points
         .iter()
-        .map(|p| p.y_value)
+        .map(|(_, y)| *y)
         .fold(f64::NEG_INFINITY, f64::max);
     extra.insert("avg".into(), avg);
     extra.insert("peak".into(), peak);
@@ -711,13 +850,17 @@ mod tests {
     }
 
     #[test]
-    fn dimensions_map_components_and_missing_board_sensor_yields_none() {
+    fn dimensions_map_cpu_and_gpu_components_and_smooth_preserves_raw_peak() {
         use TelemetryDimension as D;
+        assert_eq!(SensorComponent::ALL.len(), 2);
         assert_eq!(
-            D::Temperature.metric_for(SensorComponent::Board),
-            Some(TelemetryTimelineMetric::BoardTempC)
+            D::Temperature.metric_for(SensorComponent::Cpu),
+            Some(TelemetryTimelineMetric::CpuTempC)
         );
-        assert_eq!(D::Power.metric_for(SensorComponent::Board), None);
+        assert_eq!(
+            D::Temperature.metric_for(SensorComponent::Gpu),
+            Some(TelemetryTimelineMetric::GpuTempC)
+        );
         assert_eq!(
             D::Utilization.metric_for(SensorComponent::Gpu),
             Some(TelemetryTimelineMetric::GpuUtilPct)
@@ -731,32 +874,47 @@ mod tests {
         let total: usize = D::ALL.iter().map(|d| d.metrics().len()).sum();
         assert_eq!(total, TelemetryTimelineMetric::ALL.len());
 
-        let b = batch("x");
-        let samples = vec![TelemetrySample {
-            cpu_util_pct: Some(99.0),
-            gpu_util_pct: Some(97.0),
-            ..Default::default()
-        }];
-        let refs = vec![(&b, samples.as_slice())];
-        assert!(
-            build_telemetry_timeline_chart(&refs, None, TelemetryTimelineMetric::BoardTempC)
-                .is_none()
+        // Short-gap bridging fills 1..=2 missing ticks linearly but preserves long gaps.
+        let bridged = bridge_short_gaps(
+            &[Some(50.0), None, Some(60.0), None, None, None, Some(90.0)],
+            2,
         );
-        assert!(!metric_available(
-            &refs,
-            None,
-            TelemetryTimelineMetric::BoardTempC
-        ));
+        assert!((bridged[1].unwrap() - 55.0).abs() < 1e-9);
+        assert!(bridged[3].is_none() && bridged[4].is_none() && bridged[5].is_none());
+
+        // Binomial smoothing dampens sawtooth without overshoot and timeline peak remains raw.
+        let saw = [60.0, 80.0, 60.0, 80.0, 60.0];
+        let sm = smooth_display_values(&saw, 2);
+        assert!(sm.iter().all(|&v| (60.0..=80.0).contains(&v)));
+        let raw_swing: f64 = saw.windows(2).map(|w| (w[1] - w[0]).abs()).sum();
+        let sm_swing: f64 = sm.windows(2).map(|w| (w[1] - w[0]).abs()).sum();
+        assert!(sm_swing < raw_swing * 0.5);
+
+        let b = batch("x");
+        let samples: Vec<TelemetrySample> = [60.0, 62.0, 91.5, 63.0, 64.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, temp)| TelemetrySample {
+                elapsed_ms: i as u64 * 500,
+                cpu_temp_c: Some(temp),
+                cpu_util_pct: Some(99.0),
+                gpu_util_pct: Some(97.0),
+                ..Default::default()
+            })
+            .collect();
+        let refs = vec![(&b, samples.as_slice())];
+        let chart = build_telemetry_timeline_chart(&refs, None, TelemetryTimelineMetric::CpuTempC)
+            .expect("cpu temp chart");
+        // True raw peak (91.5) must be preserved in extra_metrics even though display curve is smoothed.
+        assert!((chart.series[0].extra_metrics["peak"] - 91.5).abs() < 1e-9);
+        assert!(chart.series[0].points[2].y_value < 91.5);
         assert_eq!(
             list_available_telemetry_metrics(&refs, None),
             vec![
+                TelemetryTimelineMetric::CpuTempC,
                 TelemetryTimelineMetric::CpuUtilPct,
                 TelemetryTimelineMetric::GpuUtilPct
             ]
-        );
-        assert_eq!(
-            TelemetryTimelineMetric::BoardTempC.subsystem(),
-            Subsystem::System
         );
         assert_eq!(
             TelemetryTimelineMetric::GpuUtilPct.direction(),
