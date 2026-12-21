@@ -101,10 +101,10 @@
 | `peak_gpu_mem_used_mib` | `Option<f64>` | GPU 峰值显存占用（MiB） |
 | `avg_gpu_fan_pct` | `Option<f64>` | GPU 平均风扇转速占比（%） |
 | `avg_gpu_util_pct` | `Option<f64>` | GPU 平均引擎占用率（%，WP-504 新增，由原生 NVML/ADL/DXGI 或 Argus/HWiNFO 填充） |
-| `avg_board_temp_c` / `peak_board_temp_c` | `Option<f64>` | 主板/系统平均与峰值温度（°C，由管理员模式下 PawnIO Super I/O（Nuvoton / ITE）或 Intel PCH、HWiNFO 共享内存、LibreHardwareMonitor、ACPI 热区，或 Argus/HWiNFO 日志导入填充；不可读时为 `None`） |
+| `avg_board_temp_c` / `peak_board_temp_c` | `Option<f64>` | **已弃用（WP-505）**：仅保留 Schema v1 历史批次 JSON 反序列化兼容；新批次不再采集、聚合或序列化主板温度（恒为 `None` 且省略输出） |
 | `ccd_temp_delta_c` | `Option<f64>` | 双 CCD 温差均值（`\|CCD1 - CCD2\|`，°C，由 PawnIO AMD SMU、HWiNFO 共享内存、LibreHardwareMonitor 或 WP-303 外部传感器日志聚合填充） |
 | `sample_count` | `Option<u32>` | 参与聚合的遥测采样点数量 |
-| `source` | `Option<String>` | 遥测数据源标识：原生实时组合值包括 `"windows_pdh_nvml"`、`"windows_pdh_adl"`、`"windows_pdh_gpu"`、`"windows_pdh_cpu"`、`"nvml"` / `"adl"` / `"windows_gpu"`；进程内提权/内核驱动与共享内存采集后缀包括 `"+pawnio"`（官方签名 PawnIO 驱动直采 AMD SMU / Intel MSR & PCH / Nuvoton & ITE Super I/O）、`"+hwinfo_shm"`（HWiNFO64 Shared Memory v2）、`"+lhm_wmi"`（LibreHardwareMonitor / OpenHardwareMonitor COM WMI）、`"+acpi_wmi"`（Windows ACPI 热区 COM WMI）；外部日志导入值包括 `"argus_hist"`、`"hwinfo_csv"`；按时间窗合并后以 `+` 拼接去重（如 `"windows_pdh_nvml+pawnio"`、`"windows_pdh_nvml+hwinfo_shm"`、`"windows_pdh_nvml+argus_hist"`） |
+| `source` | `Option<String>` | 遥测数据源标识：原生实时组合值包括 `"windows_pdh_nvml"`、`"windows_pdh_adl"`、`"windows_pdh_gpu"`、`"windows_pdh_cpu"`、`"nvml"` / `"adl"` / `"windows_gpu"`；进程内提权/内核驱动与共享内存采集后缀包括 `"+pawnio"`（官方签名 PawnIO 驱动直采 AMD SMU / Intel MSR CPU 温度、封装功耗与有效频率）、`"+hwinfo_shm"`（HWiNFO64 Shared Memory v2）、`"+lhm_wmi"`（LibreHardwareMonitor / OpenHardwareMonitor COM WMI）、`"+acpi_wmi"`（Windows ACPI 热区 COM WMI）；外部日志导入值包括 `"argus_hist"`、`"hwinfo_csv"`；按时间窗合并后以 `+` 拼接去重（如 `"windows_pdh_nvml+pawnio"`、`"windows_pdh_nvml+hwinfo_shm"`、`"windows_pdh_nvml+argus_hist"`） |
 
 ### 2.5 `TelemetrySample`（`<batch_id>.tel.jsonl` 时序流单行格式）
 
@@ -123,7 +123,7 @@
 | `cpu_power_w` | `Option<f64>` | CPU 功耗（W，缺失时省略） |
 | `mem_used_gib` | `Option<f64>` | 实时已用物理内存（GiB） |
 | `gpu_temp_c` / `gpu_power_w` / `gpu_clock_mhz` / `gpu_mem_used_mib` / `gpu_fan_pct` / `gpu_util_pct` | `Option<f64>` | GPU 实时传感字段（缺失时省略；`gpu_util_pct` 为 WP-504 新增） |
-| `board_temp_c` | `Option<f64>` | 主板/系统温度（°C，由管理员模式下 PawnIO / HWiNFO / LHM / ACPI 实时采集或外部 Argus/HWiNFO 日志导入填充；缺失时省略） |
+| `board_temp_c` | `Option<f64>` | **已弃用（WP-505）**：仅保留 Schema v1 历史 `.tel.jsonl` 反序列化兼容；新采集与导入流不再填充或输出该字段 |
 | `per_core_util_pct` | `Vec<f64>` | 按 `(processor_group, logical_index)` 排序的逐逻辑核利用率（空时省略） |
 | `per_core_clock_mhz` | `Vec<f64>` | 按 `(processor_group, logical_index)` 排序的逐逻辑核频率 MHz（空时省略） |
 
