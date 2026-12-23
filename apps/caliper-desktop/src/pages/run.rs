@@ -205,63 +205,14 @@ fn render_stress_setup_card(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> i
         .child(targets);
 
     if app.stress_target.includes_cpu() {
-        let mut tiers = div().h_flex().flex_wrap().gap_2p5().w_full();
-        for (idx, tier) in StressIntensity::ALL.into_iter().enumerate() {
-            let selected = app.stress_intensity == tier;
-            let radio = div()
-                .flex_none()
-                .size(px(14.0))
-                .rounded_full()
-                .border_1()
-                .border_color(if selected { primary } else { border })
-                .h_flex()
-                .items_center()
-                .justify_center()
-                .when(selected, |d| {
-                    d.child(div().size(px(6.0)).rounded_full().bg(primary))
-                });
-
-            let mut tile = div()
-                .id(("stress-intensity-card", idx))
-                .v_flex()
-                .flex_1()
-                .min_w(px(280.0))
-                .gap_1()
-                .px_3p5()
-                .py_2p5()
-                .rounded_md()
-                .border_1()
-                .child(
-                    div().h_flex().items_center().gap_2().child(radio).child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(fg)
-                            .child(t(lang, tier.label())),
-                    ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(stress_intensity_description(lang, tier)),
-                );
-
-            if !disabled {
-                tile = tile
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_stress_intensity(tier, cx);
-                    }));
+        let mut tiers = div().v_flex().gap_2p5().w_full();
+        for (row_idx, chunk) in StressIntensity::ALL.chunks(2).enumerate() {
+            let mut row = div().h_flex().gap_2p5().w_full();
+            for (col_idx, &tier) in chunk.iter().enumerate() {
+                let idx = row_idx * 2 + col_idx;
+                row = row.child(render_stress_intensity_tile(app, idx, tier, disabled, cx));
             }
-            let styled = if selected {
-                tile.bg(primary.opacity(0.08))
-                    .border_color(primary.opacity(0.55))
-            } else {
-                tile.border_color(border.opacity(0.65))
-                    .hover(move |s| s.bg(hover_bg))
-            };
-            tiers = tiers.child(styled);
+            tiers = tiers.child(row);
         }
         body = body
             .child(divider(cx))
@@ -296,6 +247,78 @@ fn render_stress_setup_card(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> i
         );
     }
     body
+}
+
+fn render_stress_intensity_tile(
+    app: &CaliperApp,
+    idx: usize,
+    tier: StressIntensity,
+    disabled: bool,
+    cx: &mut Context<CaliperApp>,
+) -> impl IntoElement {
+    let lang = app.lang;
+    let theme = cx.theme();
+    let (fg, muted, border, primary, hover_bg) = (
+        theme.foreground,
+        theme.muted_foreground,
+        theme.border,
+        theme.primary,
+        theme.muted.opacity(0.45),
+    );
+    let selected = app.stress_intensity == tier;
+    let radio = div()
+        .flex_none()
+        .size(px(14.0))
+        .rounded_full()
+        .border_1()
+        .border_color(if selected { primary } else { border })
+        .h_flex()
+        .items_center()
+        .justify_center()
+        .when(selected, |d| {
+            d.child(div().size(px(6.0)).rounded_full().bg(primary))
+        });
+
+    let mut tile = div()
+        .id(("stress-intensity-card", idx))
+        .v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .px_3p5()
+        .py_2p5()
+        .rounded_md()
+        .border_1()
+        .child(
+            div().h_flex().items_center().gap_2().child(radio).child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(fg)
+                    .child(t(lang, tier.label())),
+            ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child(stress_intensity_description(lang, tier)),
+        );
+
+    if !disabled {
+        tile = tile
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_stress_intensity(tier, cx);
+            }));
+    }
+    if selected {
+        tile.bg(primary.opacity(0.08))
+            .border_color(primary.opacity(0.55))
+    } else {
+        tile.border_color(border.opacity(0.65))
+            .hover(move |s| s.bg(hover_bg))
+    }
 }
 
 fn render_presets_card(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {

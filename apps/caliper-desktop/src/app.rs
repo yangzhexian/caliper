@@ -55,7 +55,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const MIN_COMPARE_BATCHES: usize = 2;
 pub const MAX_COMPARE_BATCHES: usize = 6;
@@ -375,6 +375,9 @@ pub struct CaliperApp {
     pub live_buffer: LiveTelemetryBuffer,
     pub stop_requested: bool,
     run_started_at: Option<Instant>,
+    /// Burn clock origin for dedicated stress runs (anchored when `StressStatus` first reports
+    /// active burn elapsed time, so setup/preflight overhead never causes progress/time to jump).
+    stress_burn_started_at: Option<Instant>,
     run_cancel: Option<Arc<AtomicBool>>,
     pub last_completed_batch: Option<BenchmarkBatch>,
     pub run_notices: Vec<Notice>,
@@ -646,6 +649,7 @@ impl CaliperApp {
             live_buffer: LiveTelemetryBuffer::new(),
             stop_requested: false,
             run_started_at: None,
+            stress_burn_started_at: None,
             run_cancel: None,
             last_completed_batch: None,
             run_notices: Vec::new(),
@@ -2993,6 +2997,7 @@ impl CaliperApp {
         self.live_stream_view.update(cx, |v, cx| v.clear(cx));
         self.last_completed_batch = None;
         self.run_started_at = Some(Instant::now());
+        self.stress_burn_started_at = None;
         self.run_cancel = Some(Arc::clone(&cancel));
         self.run_notices.clear();
         if self.active_drawer == Some(RightDrawer::PresetEditor) {
@@ -3092,8 +3097,20 @@ impl CaliperApp {
     }
 
     fn refresh_run_elapsed(&mut self) {
-        if let Some(start) = self.run_started_at {
-            self.run_elapsed_ms = start.elapsed().as_millis() as u64;
+        let cap_ms = self
+            .active_stress_target
+            .and_then(|_| self.run_strategy.stress_duration_secs())
+            .map(|secs| secs.saturating_mul(1000));
+        let candidate = if self.active_stress_target.is_some() {
+            self.stress_burn_started_at
+                .map(|start| start.elapsed().as_millis() as u64)
+        } else {
+            self.run_started_at
+                .map(|start| start.elapsed().as_millis() as u64)
+        };
+        if let Some(raw_ms) = candidate {
+            let bounded = cap_ms.map_or(raw_ms, |cap| raw_ms.min(cap));
+            self.run_elapsed_ms = advance_monotonic_elapsed(self.run_elapsed_ms, bounded);
         }
     }
 
@@ -3162,19 +3179,28 @@ impl CaliperApp {
                 self.run_step = step;
                 self.run_total = total;
                 self.run_pass = pass;
-                self.run_elapsed_ms = elapsed_ms;
+                self.run_elapsed_ms = advance_monotonic_elapsed(self.run_elapsed_ms, elapsed_ms);
             }
             RunEvent::LiveSample(sample) => {
                 let t_ms = self
                     .run_started_at
                     .map(|s| s.elapsed().as_millis() as u64)
                     .unwrap_or(0);
-                self.run_elapsed_ms = t_ms;
+                self.refresh_run_elapsed();
                 self.live_buffer.push(t_ms, *sample);
                 self.live_buffer_rev = self.live_buffer_rev.wrapping_add(1).max(1);
             }
             RunEvent::StressStatus(status) => {
-                self.run_elapsed_ms = status.elapsed_ms;
+                if self.stress_burn_started_at.is_none() {
+                    self.stress_burn_started_at =
+                        Instant::now().checked_sub(Duration::from_millis(status.elapsed_ms));
+                }
+                let bounded = if status.duration_ms > 0 {
+                    status.elapsed_ms.min(status.duration_ms)
+                } else {
+                    status.elapsed_ms
+                };
+                self.run_elapsed_ms = advance_monotonic_elapsed(self.run_elapsed_ms, bounded);
                 self.stress_status = Some(*status);
             }
             RunEvent::Completed {
@@ -3207,6 +3233,21 @@ impl CaliperApp {
         self.run_cancel = None;
         self.run_current_workload = None;
         self.refresh_run_elapsed();
+        if let Some(actual_ms) = output
+            .batch
+            .results
+            .iter()
+            .map(|r| r.duration_ms)
+            .max()
+            .filter(|&ms| ms > 0)
+            && output
+                .batch
+                .run_profile
+                .as_ref()
+                .is_some_and(|p| p.is_dedicated_stress())
+        {
+            self.run_elapsed_ms = advance_monotonic_elapsed(self.run_elapsed_ms, actual_ms);
+        }
 
         let is_dedicated_stress = output
             .batch
@@ -3882,6 +3923,12 @@ pub fn apply_theme_preference(pref: ThemePreference, window: &mut Window, cx: &m
     Theme::change(mode, Some(window), cx);
 }
 
+/// Ensures displayed run elapsed time and progress never move backward when updates arrive
+/// from both the 500 ms UI ticker and background worker callbacks.
+fn advance_monotonic_elapsed(current_ms: u64, candidate_ms: u64) -> u64 {
+    current_ms.max(candidate_ms)
+}
+
 #[cfg(test)]
 mod tests {
     // Explicit imports: a glob of `super::*` would pull GPUI's `test` macro over `#[test]`.
@@ -4159,5 +4206,17 @@ mod tests {
         let n = Notice::success("Deleted “{0}”.", vec!["Stock".into()]);
         assert_eq!(n.render(Lang::En), "Deleted “Stock”.");
         assert_eq!(n.render(Lang::Zh), "已删除“Stock”。");
+    }
+
+    #[test]
+    fn monotonic_elapsed_never_jumps_backward_across_interleaved_sources() {
+        let mut elapsed = 0_u64;
+        // Simulate interleaved StressStatus (burn-origin) and ticker/sample updates.
+        for candidate in [500, 1000, 950, 1500, 1420, 2000, 1980, 300_000] {
+            let next = super::advance_monotonic_elapsed(elapsed, candidate);
+            assert!(next >= elapsed, "elapsed jumped back: {elapsed} -> {next}");
+            elapsed = next;
+        }
+        assert_eq!(elapsed, 300_000);
     }
 }
