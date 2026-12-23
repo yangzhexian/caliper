@@ -217,6 +217,24 @@ pub struct TelemetrySummary {
     /// Average GPU engine utilization percentage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_gpu_util_pct: Option<f64>,
+    /// Final-1/3 steady-state average CPU temperature (°C, WP-507).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steady_cpu_temp_c: Option<f64>,
+    /// Final-1/3 steady-state average CPU package power (W, WP-507).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steady_cpu_power_w: Option<f64>,
+    /// Final-1/3 steady-state average CPU effective clock (MHz, WP-507).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steady_effective_clock_mhz: Option<f64>,
+    /// Final-1/3 steady-state average GPU temperature (°C, WP-507).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steady_gpu_temp_c: Option<f64>,
+    /// Final-1/3 steady-state average GPU board power (W, WP-507).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steady_gpu_power_w: Option<f64>,
+    /// Final-1/3 steady-state average GPU core clock (MHz, WP-507).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steady_gpu_clock_mhz: Option<f64>,
 }
 
 /// Single time-series telemetry sample serialized as one line in `<batch_id>.tel.jsonl`.
@@ -330,6 +348,44 @@ impl WorkloadResult {
         } else {
             None
         }
+    }
+
+    /// Returns the final-1/3 steady-state average temperature (°C) for this workload's subsystem.
+    pub fn steady_temp_c(&self) -> Option<f64> {
+        let tel = self.telemetry.as_ref()?;
+        let temp = match self.subsystem {
+            Subsystem::Gpu => tel.steady_gpu_temp_c,
+            _ => tel.steady_cpu_temp_c,
+        }?;
+        temp.is_finite().then_some(temp)
+    }
+
+    /// Returns the final-1/3 steady-state average power (W) for this workload's subsystem.
+    pub fn steady_power_w(&self) -> Option<f64> {
+        let tel = self.telemetry.as_ref()?;
+        let watts = match self.subsystem {
+            Subsystem::Gpu => tel.steady_gpu_power_w,
+            _ => tel.steady_cpu_power_w,
+        }?;
+        (watts.is_finite() && watts > 0.0).then_some(watts)
+    }
+
+    /// Returns the final-1/3 steady-state effective clock (CPU) or core clock (GPU) in MHz.
+    pub fn steady_effective_clock_mhz(&self) -> Option<f64> {
+        let tel = self.telemetry.as_ref()?;
+        let mhz = match self.subsystem {
+            Subsystem::Gpu => tel.steady_gpu_clock_mhz,
+            _ => tel.steady_effective_clock_mhz,
+        }?;
+        (mhz.is_finite() && mhz > 0.0).then_some(mhz)
+    }
+
+    /// Returns sustained throughput decay percentage (`thermal_throttle_index_pct`) when recorded.
+    pub fn thermal_throttle_index_pct(&self) -> Option<f64> {
+        self.extra_metrics
+            .get("thermal_throttle_index_pct")
+            .copied()
+            .filter(|v| v.is_finite())
     }
 }
 

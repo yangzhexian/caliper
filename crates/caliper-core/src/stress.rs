@@ -15,12 +15,73 @@ pub const STRESS_MINUTE_PRESETS: [u64; 3] = [5, 10, 20];
 /// Width of one throughput sampling window persisted as a time-series point (seconds).
 pub const STRESS_WINDOW_SECS: u64 = 5;
 
-/// Sustained all-core FP64 DGEMM burn with bit-exact golden-hash self-check.
+/// Legacy WP-506 all-core FP64 DGEMM burn (kept read-only for historical batch compatibility).
 pub const STRESS_CPU_WORKLOAD_ID: &str = "stress.cpu_burn.v1";
+/// WP-507 standard steady all-core CPU stress (AVX2+FMA cap for cooler/paste A/B comparison).
+pub const STRESS_CPU_STANDARD_WORKLOAD_ID: &str = "stress.cpu_burn_std.v2";
+/// WP-507 maximum all-core CPU stress (widest available SIMD FMA for PPT/stability validation).
+pub const STRESS_CPU_MAX_WORKLOAD_ID: &str = "stress.cpu_burn_max.v2";
 /// Sustained GPU FP32 FMA compute burn with bit-exact golden readback self-check.
 pub const STRESS_GPU_WORKLOAD_ID: &str = "stress.gpu_burn.v1";
 /// Progress identifier used while CPU and GPU burn simultaneously (never persisted as a result).
 pub const STRESS_DUAL_PROGRESS_ID: &str = "stress.cpu_gpu_burn.v1";
+
+/// CPU sustained stress intensity tier (WP-507).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StressIntensity {
+    /// Everyday heavy all-core load (AVX2+FMA cap), suited for thermal/cooler/paste comparisons.
+    #[default]
+    Standard,
+    /// Widest available SIMD width (AVX-512 FMA where supported) for maximum PPT and stability burn.
+    Maximum,
+}
+
+impl StressIntensity {
+    pub const ALL: [Self; 2] = [Self::Standard, Self::Maximum];
+
+    /// Stable machine identifier (`standard` / `maximum`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Maximum => "maximum",
+        }
+    }
+
+    /// Parses `standard`/`std` and `max`/`maximum`/`extreme` (case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "standard" | "std" | "normal" | "steady" => Some(Self::Standard),
+            "max" | "maximum" | "extreme" | "full" => Some(Self::Maximum),
+            _ => None,
+        }
+    }
+
+    /// English display label (translated by the view layer).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard steady",
+            Self::Maximum => "Maximum burn",
+        }
+    }
+
+    /// Versioned workload ID for this CPU stress intensity tier.
+    pub fn cpu_workload_id(self) -> &'static str {
+        match self {
+            Self::Standard => STRESS_CPU_STANDARD_WORKLOAD_ID,
+            Self::Maximum => STRESS_CPU_MAX_WORKLOAD_ID,
+        }
+    }
+}
+
+/// Returns the intensity tier encoded by a CPU stress `workload_id`, if any.
+pub fn stress_intensity_for_workload(workload_id: &str) -> Option<StressIntensity> {
+    match workload_id {
+        STRESS_CPU_STANDARD_WORKLOAD_ID => Some(StressIntensity::Standard),
+        STRESS_CPU_MAX_WORKLOAD_ID => Some(StressIntensity::Maximum),
+        _ => None,
+    }
+}
 
 /// Which hardware a dedicated stress test keeps under continuous load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -71,10 +132,15 @@ impl StressTarget {
         matches!(self, Self::Gpu | Self::CpuGpu)
     }
 
-    /// Workload ID reported in live progress for this target.
+    /// Workload ID reported in live progress for this target (defaults to Standard CPU tier).
     pub fn progress_workload_id(self) -> &'static str {
+        self.progress_workload_id_with_intensity(StressIntensity::Standard)
+    }
+
+    /// Workload ID reported in live progress for this target and CPU intensity tier.
+    pub fn progress_workload_id_with_intensity(self, intensity: StressIntensity) -> &'static str {
         match self {
-            Self::Cpu => STRESS_CPU_WORKLOAD_ID,
+            Self::Cpu => intensity.cpu_workload_id(),
             Self::Gpu => STRESS_GPU_WORKLOAD_ID,
             Self::CpuGpu => STRESS_DUAL_PROGRESS_ID,
         }
@@ -92,14 +158,30 @@ pub struct StressReference {
     pub reference_value: f64,
 }
 
-const STRESS_REFERENCES: [StressReference; 2] = [
+const STRESS_REFERENCES: [StressReference; 4] = [
     StressReference {
         workload_id: STRESS_CPU_WORKLOAD_ID,
         subsystem: Subsystem::Cpu,
         unit: MetricUnit::Gflops,
         direction: ScoreDirection::HigherIsBetter,
-        // 8C/16T AVX2+FMA per-thread L2/L3-resident DGEMM, heat-soaked (~400 GFLOP/s).
+        // Legacy WP-506 CPU burn reference retained unchanged for historical batch compatibility.
         reference_value: 400.0,
+    },
+    StressReference {
+        workload_id: STRESS_CPU_STANDARD_WORKLOAD_ID,
+        subsystem: Subsystem::Cpu,
+        unit: MetricUnit::Gflops,
+        direction: ScoreDirection::HigherIsBetter,
+        // 8C/16T AVX2+FMA sustained heat-soaked DGEMM (~450 GFLOP/s).
+        reference_value: 450.0,
+    },
+    StressReference {
+        workload_id: STRESS_CPU_MAX_WORKLOAD_ID,
+        subsystem: Subsystem::Cpu,
+        unit: MetricUnit::Gflops,
+        direction: ScoreDirection::HigherIsBetter,
+        // 8C/16T widest-ISA sustained heat-soaked DGEMM (~500 GFLOP/s; 16C AVX-512 flagship ~4-5x).
+        reference_value: 500.0,
     },
     StressReference {
         workload_id: STRESS_GPU_WORKLOAD_ID,
@@ -148,13 +230,60 @@ mod tests {
     }
 
     #[test]
+    fn stress_intensity_round_trips_and_maps_distinct_versioned_workloads() {
+        for tier in StressIntensity::ALL {
+            assert_eq!(StressIntensity::parse(tier.as_str()), Some(tier));
+            let json = serde_json::to_string(&tier).unwrap();
+            assert_eq!(json, format!("\"{}\"", tier.as_str()));
+            assert_eq!(
+                serde_json::from_str::<StressIntensity>(&json).unwrap(),
+                tier
+            );
+            assert_eq!(
+                stress_intensity_for_workload(tier.cpu_workload_id()),
+                Some(tier)
+            );
+            assert!(is_stress_workload(tier.cpu_workload_id()));
+            assert!(stress_reference(tier.cpu_workload_id()).is_some());
+        }
+        assert_eq!(
+            StressIntensity::parse("MAX"),
+            Some(StressIntensity::Maximum)
+        );
+        assert_eq!(
+            StressIntensity::parse("std"),
+            Some(StressIntensity::Standard)
+        );
+        assert_eq!(StressIntensity::parse("turbo"), None);
+        assert_ne!(STRESS_CPU_STANDARD_WORKLOAD_ID, STRESS_CPU_MAX_WORKLOAD_ID);
+        assert_ne!(STRESS_CPU_STANDARD_WORKLOAD_ID, STRESS_CPU_WORKLOAD_ID);
+        assert_ne!(STRESS_CPU_MAX_WORKLOAD_ID, STRESS_CPU_WORKLOAD_ID);
+        assert_eq!(stress_intensity_for_workload(STRESS_CPU_WORKLOAD_ID), None);
+        assert_eq!(
+            StressTarget::Cpu.progress_workload_id_with_intensity(StressIntensity::Maximum),
+            STRESS_CPU_MAX_WORKLOAD_ID
+        );
+        assert_eq!(
+            StressTarget::Cpu.progress_workload_id_with_intensity(StressIntensity::Standard),
+            STRESS_CPU_STANDARD_WORKLOAD_ID
+        );
+    }
+
+    #[test]
     fn stress_references_are_registered_outside_benchmark_baselines() {
-        let cpu = stress_reference(STRESS_CPU_WORKLOAD_ID).expect("cpu ref");
-        assert_eq!(cpu.subsystem, Subsystem::Cpu);
+        let legacy_cpu = stress_reference(STRESS_CPU_WORKLOAD_ID).expect("legacy v1 cpu ref");
+        assert_eq!(legacy_cpu.subsystem, Subsystem::Cpu);
+        assert_eq!(legacy_cpu.reference_value, 400.0);
+        let std_cpu = stress_reference(STRESS_CPU_STANDARD_WORKLOAD_ID).expect("std v2 cpu ref");
+        assert_eq!(std_cpu.subsystem, Subsystem::Cpu);
+        let max_cpu = stress_reference(STRESS_CPU_MAX_WORKLOAD_ID).expect("max v2 cpu ref");
+        assert_eq!(max_cpu.subsystem, Subsystem::Cpu);
         let gpu = stress_reference(STRESS_GPU_WORKLOAD_ID).expect("gpu ref");
         assert_eq!(gpu.subsystem, Subsystem::Gpu);
         assert!(stress_reference("cpu.scalar_boost.v1").is_none());
         assert!(crate::lookup_baseline(STRESS_CPU_WORKLOAD_ID).is_none());
+        assert!(crate::lookup_baseline(STRESS_CPU_STANDARD_WORKLOAD_ID).is_none());
+        assert!(crate::lookup_baseline(STRESS_CPU_MAX_WORKLOAD_ID).is_none());
         assert!(is_stress_workload(STRESS_GPU_WORKLOAD_ID));
         assert!(!is_stress_workload("gpu.fp32_compute.v1"));
         assert_eq!(DEFAULT_STRESS_MINUTES, 10);

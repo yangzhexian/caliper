@@ -113,6 +113,9 @@ pub struct RunProfile {
     /// benchmark runs and for legacy WP-504 preset stress loops.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stress_target: Option<crate::stress::StressTarget>,
+    /// CPU stress intensity tier (WP-507). `None` for benchmark runs, GPU-only stress, and legacy v1 stress runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stress_intensity: Option<crate::stress::StressIntensity>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -196,10 +199,12 @@ mod tests {
             elapsed_secs: 612,
             stopped_early: false,
             stress_target: None,
+            stress_intensity: None,
         };
         let json = serde_json::to_string(&profile).unwrap();
         assert!(!json.contains("stopped_early"));
         assert!(!json.contains("stress_target"));
+        assert!(!json.contains("stress_intensity"));
         let back: RunProfile = serde_json::from_str(&json).unwrap();
         assert_eq!(back, profile);
         assert!(back.is_stress());
@@ -207,10 +212,12 @@ mod tests {
 
         let dedicated = RunProfile {
             stress_target: Some(crate::stress::StressTarget::CpuGpu),
+            stress_intensity: Some(crate::stress::StressIntensity::Maximum),
             ..profile.clone()
         };
         let json = serde_json::to_string(&dedicated).unwrap();
         assert!(json.contains("\"stress_target\":\"cpu_gpu\""));
+        assert!(json.contains("\"stress_intensity\":\"maximum\""));
         let back: RunProfile = serde_json::from_str(&json).unwrap();
         assert!(back.is_dedicated_stress());
         assert_eq!(back, dedicated);
@@ -220,5 +227,6 @@ mod tests {
         assert!(!sparse.stopped_early);
         assert!(sparse.target_duration_secs.is_none());
         assert!(sparse.stress_target.is_none());
+        assert!(sparse.stress_intensity.is_none());
     }
 }

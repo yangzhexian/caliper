@@ -38,6 +38,30 @@ pub struct BatchDelta {
     pub ccd_temp_delta_c: Option<f64>,
     #[serde(default)]
     pub clock_stretching_suspect: bool,
+    /// Final-1/3 steady-state average temperature (°C, WP-507).
+    #[serde(default)]
+    pub steady_temp_c: Option<f64>,
+    /// `steady_temp_c - baseline_steady_temp_c` (°C, negative = cooler).
+    #[serde(default)]
+    pub steady_temp_delta_c: Option<f64>,
+    /// Final-1/3 steady-state average power (W, WP-507).
+    #[serde(default)]
+    pub steady_power_w: Option<f64>,
+    /// `steady_power_w - baseline_steady_power_w` (W).
+    #[serde(default)]
+    pub steady_power_delta_w: Option<f64>,
+    /// Final-1/3 steady-state effective clock (CPU) or core clock (GPU) in MHz (WP-507).
+    #[serde(default)]
+    pub steady_effective_clock_mhz: Option<f64>,
+    /// `steady_effective_clock_mhz - baseline_steady_effective_clock_mhz` (MHz).
+    #[serde(default)]
+    pub steady_effective_clock_delta_mhz: Option<f64>,
+    /// Sustained throughput decay percentage (`thermal_throttle_index_pct`, WP-507).
+    #[serde(default)]
+    pub thermal_throttle_index_pct: Option<f64>,
+    /// `thermal_throttle_index_pct - baseline_tti_pct` (percentage points, negative = less throttling).
+    #[serde(default)]
+    pub thermal_throttle_index_delta_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -173,6 +197,10 @@ pub fn compare_batches(batches: &[BenchmarkBatch], baseline_id: &str) -> Option<
         let base_score = effective_score(base_res);
         let base_ppw = perf_per_watt_for_score(base_res, base_score);
         let base_peak_temp = base_res.peak_temp_c();
+        let base_steady_temp = base_res.steady_temp_c();
+        let base_steady_power = base_res.steady_power_w();
+        let base_steady_clock = base_res.steady_effective_clock_mhz();
+        let base_tti = base_res.thermal_throttle_index_pct();
 
         let mut entries = Vec::new();
         for (idx, batch) in batches.iter().enumerate() {
@@ -225,6 +253,21 @@ pub fn compare_batches(batches: &[BenchmarkBatch], baseline_id: &str) -> Option<
                 let peak_temp_delta_c =
                     compute_temp_delta(idx == base_idx, base_peak_temp, peak_temp_c);
                 let ccd_temp_delta_c = res.telemetry.as_ref().and_then(|t| t.ccd_temp_delta_c);
+                let steady_temp_c = res.steady_temp_c();
+                let steady_temp_delta_c =
+                    compute_signed_diff(idx == base_idx, base_steady_temp, steady_temp_c);
+                let steady_power_w = res.steady_power_w();
+                let steady_power_delta_w =
+                    compute_signed_diff(idx == base_idx, base_steady_power, steady_power_w);
+                let steady_effective_clock_mhz = res.steady_effective_clock_mhz();
+                let steady_effective_clock_delta_mhz = compute_signed_diff(
+                    idx == base_idx,
+                    base_steady_clock,
+                    steady_effective_clock_mhz,
+                );
+                let thermal_throttle_index_pct = res.thermal_throttle_index_pct();
+                let thermal_throttle_index_delta_pct =
+                    compute_signed_diff(idx == base_idx, base_tti, thermal_throttle_index_pct);
                 entries.push(BatchDelta {
                     batch_id: batch.id.clone(),
                     batch_label: batch.label.clone(),
@@ -241,6 +284,14 @@ pub fn compare_batches(batches: &[BenchmarkBatch], baseline_id: &str) -> Option<
                     peak_temp_delta_c,
                     ccd_temp_delta_c,
                     clock_stretching_suspect,
+                    steady_temp_c,
+                    steady_temp_delta_c,
+                    steady_power_w,
+                    steady_power_delta_w,
+                    steady_effective_clock_mhz,
+                    steady_effective_clock_delta_mhz,
+                    thermal_throttle_index_pct,
+                    thermal_throttle_index_delta_pct,
                 });
             }
         }
@@ -338,11 +389,19 @@ fn compute_temp_delta(
     base_temp_c: Option<f64>,
     target_temp_c: Option<f64>,
 ) -> Option<f64> {
-    let target = target_temp_c?;
+    compute_signed_diff(is_baseline, base_temp_c, target_temp_c)
+}
+
+fn compute_signed_diff(
+    is_baseline: bool,
+    base_val: Option<f64>,
+    target_val: Option<f64>,
+) -> Option<f64> {
+    let target = target_val?;
     if is_baseline {
         return Some(0.0);
     }
-    let base = base_temp_c?;
+    let base = base_val?;
     (base.is_finite() && target.is_finite()).then_some(target - base)
 }
 
@@ -886,5 +945,91 @@ mod tests {
         assert!((base_comp.unwrap() - new_comp.unwrap()).abs() < 1e-9);
         assert!(base_delta.unwrap().abs() < 1e-12);
         assert!(new_delta.unwrap().abs() < 1e-12);
+    }
+
+    #[test]
+    fn compares_steady_state_temp_power_clock_and_tti_under_95c_thermal_limit() {
+        use crate::model::TelemetrySummary;
+        use crate::stress::STRESS_CPU_MAX_WORKLOAD_ID;
+
+        let mk_stress = |id: &str,
+                         label: &str,
+                         gflops: f64,
+                         steady_t: f64,
+                         steady_w: f64,
+                         steady_clk: f64,
+                         tti: f64| {
+            let mut extra = BTreeMap::new();
+            extra.insert("thermal_throttle_index_pct".into(), tti);
+            BenchmarkBatch {
+                schema_version: SCHEMA_VERSION,
+                id: id.into(),
+                label: label.into(),
+                tags: vec![],
+                notes: String::new(),
+                scenario_id: ScenarioId::Custom,
+                created_at_utc: "2026-12-23T08:00:00Z".into(),
+                app_version: "0.1.0".into(),
+                hardware: HardwareFingerprint::default(),
+                results: vec![WorkloadResult {
+                    workload_id: STRESS_CPU_MAX_WORKLOAD_ID.into(),
+                    display_name: "CPU Stress Test (Maximum)".into(),
+                    subsystem: Subsystem::Cpu,
+                    unit: MetricUnit::Gflops,
+                    direction: ScoreDirection::HigherIsBetter,
+                    samples: vec![gflops, gflops, gflops],
+                    summary: compute_sample_stats(&[gflops, gflops, gflops]),
+                    normalized_score: gflops * 2.0,
+                    duration_ms: 600_000,
+                    verification: VerificationStatus::Passed {
+                        checksum: "1000 checks, 0 errors".into(),
+                    },
+                    started_at_utc: None,
+                    ended_at_utc: None,
+                    telemetry: Some(TelemetrySummary {
+                        avg_cpu_temp_c: Some(93.0),
+                        peak_cpu_temp_c: Some(95.0),
+                        avg_cpu_power_w: Some(steady_w),
+                        steady_cpu_temp_c: Some(steady_t),
+                        steady_cpu_power_w: Some(steady_w),
+                        steady_effective_clock_mhz: Some(steady_clk),
+                        ccd_temp_delta_c: Some(4.2),
+                        ..Default::default()
+                    }),
+                    series_points: vec![],
+                    attributes: BTreeMap::new(),
+                    extra_metrics: extra,
+                }],
+                composite_score: Some(gflops * 2.0),
+                warnings: vec![],
+                baseline_version: Some(BASELINE_VERSION.into()),
+                preset_id: None,
+                preset_name: None,
+                run_profile: None,
+            }
+        };
+
+        // Both batches hit 95 C peak, but upgraded cooler sustains +22 W and +185 MHz with lower TTI.
+        let stock = mk_stress("s1", "Air Cooler", 2400.0, 94.8, 178.0, 4820.0, 4.5);
+        let aio = mk_stress("s2", "360 AIO + CO-15", 2650.0, 93.2, 200.0, 5005.0, 1.2);
+        let report = compare_batches(&[stock, aio], "s1").expect("report");
+        assert_eq!(report.rows.len(), 1);
+        let base_e = &report.rows[0].entries[0];
+        let aio_e = &report.rows[0].entries[1];
+
+        assert_eq!(base_e.steady_temp_c, Some(94.8));
+        assert_eq!(base_e.steady_temp_delta_c, Some(0.0));
+        assert_eq!(base_e.steady_power_delta_w, Some(0.0));
+        assert_eq!(base_e.steady_effective_clock_delta_mhz, Some(0.0));
+        assert_eq!(base_e.thermal_throttle_index_delta_pct, Some(0.0));
+
+        assert_eq!(aio_e.steady_temp_c, Some(93.2));
+        assert!((aio_e.steady_temp_delta_c.unwrap() - (-1.6)).abs() < 1e-9);
+        assert_eq!(aio_e.steady_power_w, Some(200.0));
+        assert!((aio_e.steady_power_delta_w.unwrap() - 22.0).abs() < 1e-9);
+        assert_eq!(aio_e.steady_effective_clock_mhz, Some(5005.0));
+        assert!((aio_e.steady_effective_clock_delta_mhz.unwrap() - 185.0).abs() < 1e-9);
+        assert_eq!(aio_e.thermal_throttle_index_pct, Some(1.2));
+        assert!((aio_e.thermal_throttle_index_delta_pct.unwrap() - (-3.3)).abs() < 1e-9);
     }
 }

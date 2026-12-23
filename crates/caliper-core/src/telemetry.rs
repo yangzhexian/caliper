@@ -63,6 +63,28 @@ pub fn detect_clock_stretching(
     (ratio, detected)
 }
 
+/// Returns the final-1/3 time-window slice of `samples` representing thermal steady state (WP-507).
+///
+/// Requires at least 3 samples. When `elapsed_ms` spans a non-zero duration, selects the trailing
+/// suffix covering the final third of elapsed time (`elapsed_ms >= min + 2/3 * span`, at least 1
+/// sample); otherwise falls back to the trailing `max(len / 3, 1)` samples.
+pub fn steady_state_window_samples(samples: &[TelemetrySample]) -> &[TelemetrySample] {
+    if samples.len() < 3 {
+        return &[];
+    }
+    let first_ms = samples[0].elapsed_ms;
+    let last_ms = samples[samples.len() - 1].elapsed_ms;
+    if last_ms > first_ms {
+        let span = last_ms - first_ms;
+        let cutoff = first_ms + (span * 2) / 3;
+        if let Some(start_idx) = samples.iter().position(|s| s.elapsed_ms >= cutoff) {
+            return &samples[start_idx..];
+        }
+    }
+    let tail_len = (samples.len() / 3).max(1);
+    &samples[samples.len() - tail_len..]
+}
+
 /// Aggregates a slice of time-series `TelemetrySample` points into a `TelemetrySummary`.
 pub fn summarize_telemetry_samples(
     samples: &[TelemetrySample],
@@ -90,6 +112,15 @@ pub fn summarize_telemetry_samples(
     let avg_mem_used_gib = mean_opt(samples.iter().filter_map(|s| s.mem_used_gib));
     let ccd_temp_delta_c = mean_opt(samples.iter().filter_map(|s| s.ccd_temp_delta_c));
     let avg_gpu_util_pct = mean_opt(samples.iter().filter_map(|s| s.gpu_util_pct));
+
+    let steady = steady_state_window_samples(samples);
+    let steady_cpu_temp_c = mean_opt(steady.iter().filter_map(|s| s.cpu_temp_c));
+    let steady_cpu_power_w = mean_opt(steady.iter().filter_map(|s| s.cpu_power_w));
+    let steady_effective_clock_mhz =
+        mean_opt(steady.iter().filter_map(|s| s.cpu_effective_clock_mhz));
+    let steady_gpu_temp_c = mean_opt(steady.iter().filter_map(|s| s.gpu_temp_c));
+    let steady_gpu_power_w = mean_opt(steady.iter().filter_map(|s| s.gpu_power_w));
+    let steady_gpu_clock_mhz = mean_opt(steady.iter().filter_map(|s| s.gpu_clock_mhz));
 
     let (clock_stretch_ratio, clock_stretching_detected) =
         match (avg_cpu_clock_mhz, avg_effective_clock_mhz) {
@@ -132,6 +163,12 @@ pub fn summarize_telemetry_samples(
         avg_board_temp_c: None,
         peak_board_temp_c: None,
         avg_gpu_util_pct,
+        steady_cpu_temp_c,
+        steady_cpu_power_w,
+        steady_effective_clock_mhz,
+        steady_gpu_temp_c,
+        steady_gpu_power_w,
+        steady_gpu_clock_mhz,
     })
 }
 
@@ -284,5 +321,53 @@ mod tests {
         assert!(summary.avg_board_temp_c.is_none());
         assert!(summary.peak_board_temp_c.is_none());
         assert!((summary.avg_gpu_util_pct.unwrap() - 12.0).abs() < 1e-9);
+        // Only 2 samples -> steady-state fields remain None.
+        assert!(summary.steady_cpu_temp_c.is_none());
+        assert!(summary.steady_cpu_power_w.is_none());
+        assert!(summary.steady_effective_clock_mhz.is_none());
+    }
+
+    #[test]
+    fn computes_final_third_steady_state_telemetry_window() {
+        // 6 samples from 0..=2500 ms: final 1/3 starts at elapsed_ms >= 1666 -> indices 4 & 5 (2000, 2500 ms).
+        let samples: Vec<TelemetrySample> = (0..6)
+            .map(|i| TelemetrySample {
+                elapsed_ms: i * 500,
+                cpu_temp_c: Some(60.0 + i as f64 * 7.0), // 60, 67, 74, 81, 88, 95 -> tail avg = 91.5
+                cpu_power_w: Some(150.0 + i as f64 * 10.0), // 150..200 -> tail avg = 195.0
+                cpu_effective_clock_mhz: Some(5200.0 - i as f64 * 60.0), // 5200..4900 -> tail avg = 4930.0
+                gpu_temp_c: Some(50.0 + i as f64 * 4.0),                 // tail avg = 68.0
+                gpu_power_w: Some(180.0 + i as f64 * 8.0),               // tail avg = 216.0
+                gpu_clock_mhz: Some(2500.0 + i as f64 * 20.0),           // tail avg = 2590.0
+                ..Default::default()
+            })
+            .collect();
+
+        let tail = steady_state_window_samples(&samples);
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0].elapsed_ms, 2000);
+        assert_eq!(tail[1].elapsed_ms, 2500);
+
+        let summary = summarize_telemetry_samples(&samples, "windows_pdh_nvml+pawnio").unwrap();
+        assert!((summary.steady_cpu_temp_c.unwrap() - 91.5).abs() < 1e-9);
+        assert!((summary.steady_cpu_power_w.unwrap() - 195.0).abs() < 1e-9);
+        assert!((summary.steady_effective_clock_mhz.unwrap() - 4930.0).abs() < 1e-9);
+        assert!((summary.steady_gpu_temp_c.unwrap() - 68.0).abs() < 1e-9);
+        assert!((summary.steady_gpu_power_w.unwrap() - 216.0).abs() < 1e-9);
+        assert!((summary.steady_gpu_clock_mhz.unwrap() - 2590.0).abs() < 1e-9);
+        assert!((summary.peak_cpu_temp_c.unwrap() - 95.0).abs() < 1e-9);
+
+        // Flat elapsed_ms falls back to last floor(len / 3) samples.
+        let flat: Vec<TelemetrySample> = (0..6)
+            .map(|i| TelemetrySample {
+                elapsed_ms: 0,
+                cpu_temp_c: Some(70.0 + i as f64),
+                ..Default::default()
+            })
+            .collect();
+        let flat_tail = steady_state_window_samples(&flat);
+        assert_eq!(flat_tail.len(), 2);
+        assert_eq!(flat_tail[0].cpu_temp_c, Some(74.0));
+        assert_eq!(flat_tail[1].cpu_temp_c, Some(75.0));
     }
 }
