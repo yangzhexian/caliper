@@ -244,6 +244,13 @@ pub fn lookup_baseline(workload_id: &str) -> Option<&'static WorkloadBaseline> {
 /// Falls back to `result.normalized_score` if `result.workload_id` is not registered.
 pub fn recompute_normalized_score(result: &WorkloadResult) -> f64 {
     let Some(baseline) = lookup_baseline(&result.workload_id) else {
+        if let Some(stress) = crate::stress::stress_reference(&result.workload_id) {
+            return normalized_score(
+                result.summary.primary(),
+                stress.reference_value,
+                stress.direction,
+            );
+        }
         return result.normalized_score;
     };
     normalized_score(

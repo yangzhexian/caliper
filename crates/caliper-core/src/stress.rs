@@ -1,0 +1,163 @@
+//! Dedicated sustained stress-test model (WP-506): CPU-only, GPU-only, or combined burn-in that
+//! keeps the selected hardware at continuous full load for thermal and stability validation.
+//!
+//! Stress kernels are deliberately **not** part of [`crate::WORKLOAD_BASELINES`]: they are not
+//! selectable inside presets and never influence scenario composite scores. Their own reference
+//! values below only give sustained throughput a familiar `1000 pts` scale in comparisons.
+
+use crate::model::{MetricUnit, ScoreDirection, Subsystem};
+use serde::{Deserialize, Serialize};
+
+/// Default stress duration in minutes.
+pub const DEFAULT_STRESS_MINUTES: u64 = 10;
+/// Quick duration shortcuts (minutes) offered by the desktop app.
+pub const STRESS_MINUTE_PRESETS: [u64; 3] = [5, 10, 20];
+/// Width of one throughput sampling window persisted as a time-series point (seconds).
+pub const STRESS_WINDOW_SECS: u64 = 5;
+
+/// Sustained all-core FP64 DGEMM burn with bit-exact golden-hash self-check.
+pub const STRESS_CPU_WORKLOAD_ID: &str = "stress.cpu_burn.v1";
+/// Sustained GPU FP32 FMA compute burn with bit-exact golden readback self-check.
+pub const STRESS_GPU_WORKLOAD_ID: &str = "stress.gpu_burn.v1";
+/// Progress identifier used while CPU and GPU burn simultaneously (never persisted as a result).
+pub const STRESS_DUAL_PROGRESS_ID: &str = "stress.cpu_gpu_burn.v1";
+
+/// Which hardware a dedicated stress test keeps under continuous load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StressTarget {
+    #[default]
+    Cpu,
+    Gpu,
+    CpuGpu,
+}
+
+impl StressTarget {
+    pub const ALL: [Self; 3] = [Self::Cpu, Self::Gpu, Self::CpuGpu];
+
+    /// Stable machine identifier (`cpu` / `gpu` / `cpu_gpu`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+            Self::CpuGpu => "cpu_gpu",
+        }
+    }
+
+    /// Parses `cpu`, `gpu`, `cpu_gpu` / `both` / `all` / `dual` (case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cpu" => Some(Self::Cpu),
+            "gpu" => Some(Self::Gpu),
+            "cpu_gpu" | "cpu+gpu" | "both" | "all" | "dual" => Some(Self::CpuGpu),
+            _ => None,
+        }
+    }
+
+    /// English display label (translated by the view layer).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU",
+            Self::Gpu => "GPU",
+            Self::CpuGpu => "CPU + GPU",
+        }
+    }
+
+    pub fn includes_cpu(self) -> bool {
+        matches!(self, Self::Cpu | Self::CpuGpu)
+    }
+
+    pub fn includes_gpu(self) -> bool {
+        matches!(self, Self::Gpu | Self::CpuGpu)
+    }
+
+    /// Workload ID reported in live progress for this target.
+    pub fn progress_workload_id(self) -> &'static str {
+        match self {
+            Self::Cpu => STRESS_CPU_WORKLOAD_ID,
+            Self::Gpu => STRESS_GPU_WORKLOAD_ID,
+            Self::CpuGpu => STRESS_DUAL_PROGRESS_ID,
+        }
+    }
+}
+
+/// Fixed scoring reference for a sustained stress kernel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StressReference {
+    pub workload_id: &'static str,
+    pub subsystem: Subsystem,
+    pub unit: MetricUnit,
+    pub direction: ScoreDirection,
+    /// Sustained throughput equal to `1000 pts` on the reference machine.
+    pub reference_value: f64,
+}
+
+const STRESS_REFERENCES: [StressReference; 2] = [
+    StressReference {
+        workload_id: STRESS_CPU_WORKLOAD_ID,
+        subsystem: Subsystem::Cpu,
+        unit: MetricUnit::Gflops,
+        direction: ScoreDirection::HigherIsBetter,
+        // 8C/16T AVX2+FMA per-thread L2/L3-resident DGEMM, heat-soaked (~400 GFLOP/s).
+        reference_value: 400.0,
+    },
+    StressReference {
+        workload_id: STRESS_GPU_WORKLOAD_ID,
+        subsystem: Subsystem::Gpu,
+        unit: MetricUnit::Gflops,
+        direction: ScoreDirection::HigherIsBetter,
+        // Mainstream 200W dGPU sustained WGSL FP32 FMA burn (~20 TFLOP/s heat-soaked).
+        reference_value: 20_000.0,
+    },
+];
+
+/// Reference definition for a stress workload ID, or `None` for regular workloads.
+pub fn stress_reference(workload_id: &str) -> Option<&'static StressReference> {
+    STRESS_REFERENCES
+        .iter()
+        .find(|r| r.workload_id == workload_id)
+}
+
+/// `true` when `workload_id` belongs to a dedicated stress kernel.
+pub fn is_stress_workload(workload_id: &str) -> bool {
+    workload_id.starts_with("stress.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stress_target_round_trips_and_parses_aliases() {
+        for t in StressTarget::ALL {
+            assert_eq!(StressTarget::parse(t.as_str()), Some(t));
+            let json = serde_json::to_string(&t).unwrap();
+            assert_eq!(json, format!("\"{}\"", t.as_str()));
+            assert_eq!(serde_json::from_str::<StressTarget>(&json).unwrap(), t);
+        }
+        assert_eq!(StressTarget::parse(" Both "), Some(StressTarget::CpuGpu));
+        assert_eq!(StressTarget::parse("CPU+GPU"), Some(StressTarget::CpuGpu));
+        assert_eq!(StressTarget::parse("ram"), None);
+        assert!(StressTarget::Cpu.includes_cpu() && !StressTarget::Cpu.includes_gpu());
+        assert!(!StressTarget::Gpu.includes_cpu() && StressTarget::Gpu.includes_gpu());
+        assert!(StressTarget::CpuGpu.includes_cpu() && StressTarget::CpuGpu.includes_gpu());
+        assert_eq!(
+            StressTarget::CpuGpu.progress_workload_id(),
+            STRESS_DUAL_PROGRESS_ID
+        );
+    }
+
+    #[test]
+    fn stress_references_are_registered_outside_benchmark_baselines() {
+        let cpu = stress_reference(STRESS_CPU_WORKLOAD_ID).expect("cpu ref");
+        assert_eq!(cpu.subsystem, Subsystem::Cpu);
+        let gpu = stress_reference(STRESS_GPU_WORKLOAD_ID).expect("gpu ref");
+        assert_eq!(gpu.subsystem, Subsystem::Gpu);
+        assert!(stress_reference("cpu.scalar_boost.v1").is_none());
+        assert!(crate::lookup_baseline(STRESS_CPU_WORKLOAD_ID).is_none());
+        assert!(is_stress_workload(STRESS_GPU_WORKLOAD_ID));
+        assert!(!is_stress_workload("gpu.fp32_compute.v1"));
+        assert_eq!(DEFAULT_STRESS_MINUTES, 10);
+        assert!(STRESS_MINUTE_PRESETS.contains(&DEFAULT_STRESS_MINUTES));
+    }
+}

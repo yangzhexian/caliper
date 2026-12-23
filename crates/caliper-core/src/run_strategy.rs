@@ -109,6 +109,10 @@ pub struct RunProfile {
     /// `true` when the user stopped the run before it finished.
     #[serde(skip_serializing_if = "is_false")]
     pub stopped_early: bool,
+    /// Hardware kept under load by a dedicated sustained stress test (WP-506). `None` for
+    /// benchmark runs and for legacy WP-504 preset stress loops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stress_target: Option<crate::stress::StressTarget>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -118,6 +122,11 @@ fn is_false(v: &bool) -> bool {
 impl RunProfile {
     pub fn is_stress(&self) -> bool {
         self.mode == "stress"
+    }
+
+    /// `true` for a dedicated CPU / GPU sustained stress test (WP-506).
+    pub fn is_dedicated_stress(&self) -> bool {
+        self.is_stress() && self.stress_target.is_some()
     }
 }
 
@@ -186,16 +195,30 @@ mod tests {
             target_duration_secs: Some(600),
             elapsed_secs: 612,
             stopped_early: false,
+            stress_target: None,
         };
         let json = serde_json::to_string(&profile).unwrap();
         assert!(!json.contains("stopped_early"));
+        assert!(!json.contains("stress_target"));
         let back: RunProfile = serde_json::from_str(&json).unwrap();
         assert_eq!(back, profile);
         assert!(back.is_stress());
+        assert!(!back.is_dedicated_stress());
+
+        let dedicated = RunProfile {
+            stress_target: Some(crate::stress::StressTarget::CpuGpu),
+            ..profile.clone()
+        };
+        let json = serde_json::to_string(&dedicated).unwrap();
+        assert!(json.contains("\"stress_target\":\"cpu_gpu\""));
+        let back: RunProfile = serde_json::from_str(&json).unwrap();
+        assert!(back.is_dedicated_stress());
+        assert_eq!(back, dedicated);
 
         let sparse: RunProfile = serde_json::from_str(r#"{"mode":"standard"}"#).unwrap();
         assert_eq!(sparse.passes, 0);
         assert!(!sparse.stopped_early);
         assert!(sparse.target_duration_secs.is_none());
+        assert!(sparse.stress_target.is_none());
     }
 }
