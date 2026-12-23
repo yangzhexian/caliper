@@ -169,12 +169,78 @@ pub(crate) fn decode_cpuid_family_model(eax: u32) -> (u32, u32) {
     (family, model)
 }
 
+/// Maximum number of logical cores polled for multi-core `APERF` effective clock averaging.
+pub(crate) const MAX_APERF_SAMPLE_CORES: usize = 8;
+
+/// Selects up to `max_cores` evenly distributed logical processor indices from `process_mask`
+/// for `APERF` effective-clock sampling (WP-507).
+///
+/// Avoids Core 0 whenever other cores are available (Core 0 disproportionately serves OS IRQs,
+/// DWM compositing, and UI threads) and prefers distinct even-indexed physical cores across
+/// CCDs when at least 4 even non-zero cores exist.
+pub(crate) fn select_aperf_sample_cores(process_mask: usize, max_cores: usize) -> Vec<u32> {
+    if process_mask == 0 || max_cores == 0 {
+        return Vec::new();
+    }
+    let all: Vec<u32> = (0..usize::BITS)
+        .filter(|&bit| (process_mask & (1usize << bit)) != 0)
+        .collect();
+    if all.len() <= 1 {
+        return all;
+    }
+
+    let non_zero: Vec<u32> = all.into_iter().filter(|&c| c != 0).collect();
+    let even_non_zero: Vec<u32> = non_zero.iter().copied().filter(|&c| c % 2 == 0).collect();
+    let pool = if even_non_zero.len() >= 4 {
+        even_non_zero
+    } else {
+        non_zero
+    };
+
+    if pool.len() <= max_cores {
+        return pool;
+    }
+    if max_cores == 1 {
+        return vec![pool[pool.len() / 2]];
+    }
+    (0..max_cores)
+        .map(|i| {
+            let idx = (i * (pool.len() - 1)) / (max_cores - 1);
+            pool[idx]
+        })
+        .collect()
+}
+
+/// Computes a single core's effective clock (MHz) from monotonic `APERF` ticks over `dt_secs`.
+pub(crate) fn compute_core_effective_clock_mhz(prev: u64, cur: u64, dt_secs: f64) -> Option<f64> {
+    if !(0.05..=65.0).contains(&dt_secs) || cur <= prev {
+        return None;
+    }
+    let eff_mhz = (cur - prev) as f64 / dt_secs / 1e6;
+    (eff_mhz.is_finite() && (100.0..=12_000.0).contains(&eff_mhz)).then_some(eff_mhz)
+}
+
+/// Aggregates valid per-core effective clock readings into a package-wide average (MHz).
+pub(crate) fn aggregate_effective_clock_mhz(readings: &[f64]) -> Option<f64> {
+    let mut sum = 0.0_f64;
+    let mut count = 0_usize;
+    for &mhz in readings {
+        if mhz.is_finite() && (100.0..=12_000.0).contains(&mhz) {
+            sum += mhz;
+            count += 1;
+        }
+    }
+    (count > 0).then(|| sum / count as f64)
+}
+
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 mod imp {
     use super::{
-        PAWNIO_MIN_VERSION, PAWNIO_SOURCE, PawnIoStatus, amd_ccd_smn_layout, amd_model_tctl_offset,
-        compute_rapl_watts, decode_amd_ccd_temp, decode_amd_tctl_tdie, decode_cpuid_family_model,
-        decode_intel_dts_temp, decode_rapl_energy_unit,
+        MAX_APERF_SAMPLE_CORES, PAWNIO_MIN_VERSION, PAWNIO_SOURCE, PawnIoStatus,
+        aggregate_effective_clock_mhz, amd_ccd_smn_layout, amd_model_tctl_offset,
+        compute_core_effective_clock_mhz, compute_rapl_watts, decode_amd_ccd_temp,
+        decode_amd_tctl_tdie, decode_cpuid_family_model, decode_intel_dts_temp,
+        decode_rapl_energy_unit, select_aperf_sample_cores,
     };
     use crate::elevation::is_process_elevated;
     use crate::privileged_sensors::PrivilegedSensorSnapshot;
@@ -196,8 +262,8 @@ mod imp {
         SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateMutexW, GetCurrentThread, MUTEX_MODIFY_STATE, OpenMutexW, ReleaseMutex,
-        SetThreadAffinityMask, WaitForSingleObject,
+        CreateMutexW, GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask,
+        MUTEX_MODIFY_STATE, OpenMutexW, ReleaseMutex, SetThreadAffinityMask, WaitForSingleObject,
     };
 
     const PAWNIO_DEVICE_PATH: &str = r"\\?\GLOBALROOT\Device\PawnIO";
@@ -338,26 +404,105 @@ mod imp {
         }
     }
 
-    /// Temporarily pins the current thread to logical processor 0 so sequential per-core
-    /// `APERF` counter reads always come from the same core, restoring the prior mask on drop.
-    struct Core0AffinityGuard {
-        prev_mask: usize,
+    /// Restores the calling thread's original affinity mask on drop after multi-core MSR reads.
+    struct ThreadAffinityRestore {
+        orig_mask: Option<usize>,
     }
 
-    impl Core0AffinityGuard {
-        fn enter() -> Self {
-            let prev_mask = unsafe { SetThreadAffinityMask(GetCurrentThread(), 1) };
-            Self { prev_mask }
+    impl ThreadAffinityRestore {
+        fn new() -> Self {
+            Self { orig_mask: None }
+        }
+
+        fn pin_to_core(&mut self, core_idx: u32) -> bool {
+            let Some(mask) = 1usize.checked_shl(core_idx) else {
+                return false;
+            };
+            let prev = unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) };
+            if prev == 0 {
+                return false;
+            }
+            if self.orig_mask.is_none() {
+                self.orig_mask = Some(prev);
+            }
+            true
         }
     }
 
-    impl Drop for Core0AffinityGuard {
+    impl Drop for ThreadAffinityRestore {
         fn drop(&mut self) {
-            if self.prev_mask != 0 {
+            if let Some(mask) = self.orig_mask
+                && mask != 0
+            {
                 unsafe {
-                    let _ = SetThreadAffinityMask(GetCurrentThread(), self.prev_mask);
+                    let _ = SetThreadAffinityMask(GetCurrentThread(), mask);
                 }
             }
+        }
+    }
+
+    struct AperfCoreState {
+        core_idx: u32,
+        prev: Option<(u64, Instant)>,
+    }
+
+    /// Multi-core `APERF` sampler that avoids Core 0 bias and averages across CCDs.
+    struct MultiCoreAperfSampler {
+        cores: Vec<AperfCoreState>,
+    }
+
+    impl MultiCoreAperfSampler {
+        fn new(module: &PawnIoModule, msr: u64) -> Self {
+            let mut proc_mask: usize = 0;
+            let mut sys_mask: usize = 0;
+            let ok = unsafe {
+                GetProcessAffinityMask(GetCurrentProcess(), &mut proc_mask, &mut sys_mask)
+            };
+            let mask = if ok != 0 && proc_mask != 0 {
+                proc_mask
+            } else {
+                1usize
+            };
+            let selected = select_aperf_sample_cores(mask, MAX_APERF_SAMPLE_CORES);
+            let mut cores: Vec<AperfCoreState> = selected
+                .into_iter()
+                .map(|core_idx| AperfCoreState {
+                    core_idx,
+                    prev: None,
+                })
+                .collect();
+
+            let mut guard = ThreadAffinityRestore::new();
+            for core in &mut cores {
+                if guard.pin_to_core(core.core_idx)
+                    && let Some(val) = module.read_msr(msr)
+                {
+                    core.prev = Some((val, Instant::now()));
+                }
+            }
+            Self { cores }
+        }
+
+        fn sample_mhz(&mut self, module: &PawnIoModule, msr: u64) -> Option<f64> {
+            let mut readings = Vec::with_capacity(self.cores.len());
+            let mut guard = ThreadAffinityRestore::new();
+            for core in &mut self.cores {
+                if !guard.pin_to_core(core.core_idx) {
+                    continue;
+                }
+                let Some(cur) = module.read_msr(msr) else {
+                    continue;
+                };
+                let now = Instant::now();
+                if let Some((prev, prev_at)) = core.prev {
+                    let dt = now.duration_since(prev_at).as_secs_f64();
+                    if let Some(mhz) = compute_core_effective_clock_mhz(prev, cur, dt) {
+                        readings.push(mhz);
+                    }
+                }
+                core.prev = Some((cur, now));
+            }
+            aggregate_effective_clock_mhz(&readings)
         }
     }
 
@@ -503,7 +648,7 @@ mod imp {
         ccd_layout: Option<(u32, usize)>,
         energy_unit: Option<f64>,
         prev_energy: Option<(u32, Instant)>,
-        prev_aperf: Option<(u64, Instant)>,
+        aperf: MultiCoreAperfSampler,
         last_temp: Option<(f64, Instant)>,
         last_ccd_delta: Option<(f64, Instant)>,
     }
@@ -519,10 +664,7 @@ mod imp {
                 .and_then(|u| decode_rapl_energy_unit(u, false));
             let now = Instant::now();
             let prev_energy = module.read_msr(0xC001_029B).map(|v| (v as u32, now));
-            let prev_aperf = {
-                let _pin = Core0AffinityGuard::enter();
-                module.read_msr(0xC000_00E8).map(|v| (v, now))
-            };
+            let aperf = MultiCoreAperfSampler::new(&module, 0xC000_00E8);
 
             Some(Self {
                 module,
@@ -530,7 +672,7 @@ mod imp {
                 ccd_layout: amd_ccd_smn_layout(cpu.family, cpu.model),
                 energy_unit,
                 prev_energy,
-                prev_aperf,
+                aperf,
                 last_temp: None,
                 last_ccd_delta: None,
             })
@@ -589,23 +731,8 @@ mod imp {
                 self.prev_energy = Some((cur, now));
             }
 
-            // 3) Effective Clock (APERF_RO 0xC000_00E8, pinned to core 0 for monotonicity)
-            let cur_aperf = {
-                let _pin = Core0AffinityGuard::enter();
-                self.module.read_msr(0xC000_00E8)
-            };
-            if let Some(cur_aperf) = cur_aperf {
-                if let Some((prev, prev_at)) = self.prev_aperf {
-                    let dt = now.duration_since(prev_at).as_secs_f64();
-                    if (0.05..=65.0).contains(&dt) && cur_aperf > prev {
-                        let eff_mhz = (cur_aperf - prev) as f64 / dt / 1e6;
-                        if (100.0..=12_000.0).contains(&eff_mhz) {
-                            snap.cpu_effective_clock_mhz = Some(eff_mhz);
-                        }
-                    }
-                }
-                self.prev_aperf = Some((cur_aperf, now));
-            }
+            // 3) Effective Clock (APERF_RO 0xC000_00E8, multi-core average avoiding Core 0 bias)
+            snap.cpu_effective_clock_mhz = self.aperf.sample_mhz(&self.module, 0xC000_00E8);
         }
     }
 
@@ -617,7 +744,7 @@ mod imp {
         has_pkg_dts: bool,
         energy_unit: Option<f64>,
         prev_energy: Option<(u32, Instant)>,
-        prev_aperf: Option<(u64, Instant)>,
+        aperf: MultiCoreAperfSampler,
     }
 
     impl IntelCoreReader {
@@ -638,10 +765,7 @@ mod imp {
                 .and_then(|u| decode_rapl_energy_unit(u, atom_quirk));
             let now = Instant::now();
             let prev_energy = msr.read_msr(0x611).map(|v| (v as u32, now));
-            let prev_aperf = {
-                let _pin = Core0AffinityGuard::enter();
-                msr.read_msr(0xE8).map(|v| (v, now))
-            };
+            let aperf = MultiCoreAperfSampler::new(&msr, 0xE8);
 
             Some(Self {
                 msr,
@@ -649,7 +773,7 @@ mod imp {
                 has_pkg_dts,
                 energy_unit,
                 prev_energy,
-                prev_aperf,
+                aperf,
             })
         }
 
@@ -682,22 +806,7 @@ mod imp {
                 self.prev_energy = Some((cur, now));
             }
 
-            let cur_aperf = {
-                let _pin = Core0AffinityGuard::enter();
-                self.msr.read_msr(0xE8)
-            };
-            if let Some(cur_aperf) = cur_aperf {
-                if let Some((prev, prev_at)) = self.prev_aperf {
-                    let dt = now.duration_since(prev_at).as_secs_f64();
-                    if (0.05..=65.0).contains(&dt) && cur_aperf > prev {
-                        let eff_mhz = (cur_aperf - prev) as f64 / dt / 1e6;
-                        if (100.0..=12_000.0).contains(&eff_mhz) {
-                            snap.cpu_effective_clock_mhz = Some(eff_mhz);
-                        }
-                    }
-                }
-                self.prev_aperf = Some((cur_aperf, now));
-            }
+            snap.cpu_effective_clock_mhz = self.aperf.sample_mhz(&self.msr, 0xE8);
         }
     }
 
@@ -819,6 +928,60 @@ mod tests {
         // Intel Family 6, Model 0xB7 (Raptor Lake) -> ext_mod=0xB, base_fam=6, base_mod=7
         let intel_eax = (0xBu32 << 16) | (6u32 << 8) | (7u32 << 4);
         assert_eq!(decode_cpuid_family_model(intel_eax), (6, 0xB7));
+    }
+
+    #[test]
+    fn selects_multi_core_aperf_targets_avoiding_core0_and_spanning_ccds() {
+        // 32-thread dual-CCD CPU (Ryzen 9 9950X): 8 even physical cores across CCD0 & CCD1, no Core 0.
+        let mask_32t: usize = 0xFFFF_FFFF;
+        let cores = select_aperf_sample_cores(mask_32t, MAX_APERF_SAMPLE_CORES);
+        assert_eq!(cores.len(), 8);
+        assert!(!cores.contains(&0));
+        assert!(cores.iter().all(|&c| c % 2 == 0));
+        assert!(cores.iter().any(|&c| c < 16), "must cover CCD0");
+        assert!(cores.iter().any(|&c| c >= 16), "must cover CCD1");
+        assert_eq!(cores, vec![2, 6, 10, 14, 18, 22, 26, 30]);
+
+        // 16-thread CPU: 7 even non-zero cores.
+        let cores_16t = select_aperf_sample_cores(0xFFFF, MAX_APERF_SAMPLE_CORES);
+        assert_eq!(cores_16t, vec![2, 4, 6, 8, 10, 12, 14]);
+
+        // 4-thread CPU: fewer than 4 even non-zero cores -> all non-zero cores.
+        assert_eq!(select_aperf_sample_cores(0b1111, 8), vec![1, 2, 3]);
+        // 2-thread CPU -> core 1 only.
+        assert_eq!(select_aperf_sample_cores(0b11, 8), vec![1]);
+        // 1-thread VM -> graceful fallback to core 0.
+        assert_eq!(select_aperf_sample_cores(0b1, 8), vec![0]);
+        // Empty mask or max_cores = 0 -> empty.
+        assert!(select_aperf_sample_cores(0, 8).is_empty());
+        assert!(select_aperf_sample_cores(0xFFFF, 0).is_empty());
+    }
+
+    #[test]
+    fn computes_and_aggregates_multi_core_effective_clocks_with_bounds() {
+        // 5000 MHz over 0.5 s = 2.5e9 APERF ticks.
+        let mhz = compute_core_effective_clock_mhz(1_000_000, 2_501_000_000, 0.5).unwrap();
+        assert!((mhz - 5000.0).abs() < 1e-6);
+        // Non-monotonic, zero/short dt, or out-of-range readings are rejected cleanly.
+        assert_eq!(compute_core_effective_clock_mhz(5000, 5000, 0.5), None);
+        assert_eq!(compute_core_effective_clock_mhz(5000, 4000, 0.5), None);
+        assert_eq!(
+            compute_core_effective_clock_mhz(0, 2_500_000_000, 0.01),
+            None
+        );
+        assert_eq!(compute_core_effective_clock_mhz(0, 10_000, 0.5), None); // 0.02 MHz sleeping core
+        assert_eq!(
+            compute_core_effective_clock_mhz(0, 20_000_000_000, 0.5),
+            None
+        ); // 40 GHz spike rejected
+
+        // Aggregation ignores sleeping/NaN/spike entries and averages active cores.
+        let avg =
+            aggregate_effective_clock_mhz(&[4900.0, 5100.0, 40.0, f64::NAN, 15_000.0, 5000.0])
+                .expect("valid avg");
+        assert!((avg - 5000.0).abs() < 1e-9);
+        assert_eq!(aggregate_effective_clock_mhz(&[10.0, f64::NAN]), None);
+        assert_eq!(aggregate_effective_clock_mhz(&[]), None);
     }
 
     #[test]

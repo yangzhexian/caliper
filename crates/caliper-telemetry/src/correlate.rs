@@ -279,6 +279,15 @@ pub fn merge_telemetry_summary(
         avg_board_temp_c: None,
         peak_board_temp_c: None,
         avg_gpu_util_pct: pick(existing.avg_gpu_util_pct, imported.avg_gpu_util_pct),
+        steady_cpu_temp_c: pick(existing.steady_cpu_temp_c, imported.steady_cpu_temp_c),
+        steady_cpu_power_w: pick(existing.steady_cpu_power_w, imported.steady_cpu_power_w),
+        steady_effective_clock_mhz: pick(
+            existing.steady_effective_clock_mhz,
+            imported.steady_effective_clock_mhz,
+        ),
+        steady_gpu_temp_c: pick(existing.steady_gpu_temp_c, imported.steady_gpu_temp_c),
+        steady_gpu_power_w: pick(existing.steady_gpu_power_w, imported.steady_gpu_power_w),
+        steady_gpu_clock_mhz: pick(existing.steady_gpu_clock_mhz, imported.steady_gpu_clock_mhz),
     }
 }
 
