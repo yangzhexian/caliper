@@ -47,6 +47,35 @@ pub(crate) fn utc_now_rfc3339() -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
 }
 
+/// Cumulative OS-wide CPU time counters (100-ns ticks on Windows `GetSystemTimes`).
+///
+/// Note: on Windows `kernel` includes `idle` time, so total elapsed CPU time across all cores
+/// is `delta_kernel + delta_user` and busy time is `delta_total - delta_idle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SystemCpuTimes {
+    pub idle: u64,
+    pub kernel: u64,
+    pub user: u64,
+}
+
+/// Computes true CPU busy-time utilization percentage (`0.0..=100.0`) from two cumulative
+/// [`SystemCpuTimes`] snapshots, independent of CPU boost/throttle clock scaling (WP-508).
+pub(crate) fn compute_system_times_util_pct(
+    prev: SystemCpuTimes,
+    cur: SystemCpuTimes,
+) -> Option<f64> {
+    let d_idle = cur.idle.checked_sub(prev.idle)?;
+    let d_kernel = cur.kernel.checked_sub(prev.kernel)?;
+    let d_user = cur.user.checked_sub(prev.user)?;
+    let d_total = d_kernel.checked_add(d_user)?;
+    if d_total == 0 {
+        return None;
+    }
+    let d_busy = d_total.saturating_sub(d_idle);
+    let pct = (d_busy as f64 / d_total as f64) * 100.0;
+    pct.is_finite().then(|| pct.clamp(0.0, 100.0))
+}
+
 /// Parses a Windows PDH `Processor Information` instance name into a deterministic
 /// `(processor_group, logical_index)` sort key, excluding `_Total` rollups.
 pub(crate) fn parse_core_instance_key(name: &str) -> Option<(u32, u32)> {
@@ -163,13 +192,13 @@ pub(crate) fn extract_power_meter_watts(items: &[(String, f64)]) -> Option<f64> 
 #[cfg(target_os = "windows")]
 mod imp {
     use super::{
-        CpuSensorSnapshot, extract_cpu_thermal_zone_celsius, extract_ordered_core_values,
-        extract_power_meter_watts,
+        CpuSensorSnapshot, SystemCpuTimes, compute_system_times_util_pct,
+        extract_cpu_thermal_zone_celsius, extract_ordered_core_values, extract_power_meter_watts,
     };
     use std::mem::{size_of, zeroed};
     use std::ptr;
     use std::thread;
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
     use windows_sys::Win32::System::Performance::{
         PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE,
         PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
@@ -180,6 +209,7 @@ mod imp {
         CallNtPowerInformation, PROCESSOR_POWER_INFORMATION, ProcessorInformation,
     };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
 
     /// PDH format flag preventing rate counters (such as `% Processor Performance`)
     /// from being capped at 100%, enabling turbo boost frequency calculation.
@@ -190,6 +220,25 @@ mod imp {
         base_mhz: Option<f64>,
         current_mhz: Option<f64>,
         per_core_mhz: Vec<f64>,
+    }
+
+    fn filetime_to_u64(ft: FILETIME) -> u64 {
+        (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
+    }
+
+    fn query_system_cpu_times() -> Option<SystemCpuTimes> {
+        let mut idle: FILETIME = unsafe { zeroed() };
+        let mut kernel: FILETIME = unsafe { zeroed() };
+        let mut user: FILETIME = unsafe { zeroed() };
+        let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+        if ok == 0 {
+            return None;
+        }
+        Some(SystemCpuTimes {
+            idle: filetime_to_u64(idle),
+            kernel: filetime_to_u64(kernel),
+            user: filetime_to_u64(user),
+        })
     }
 
     /// RAII Windows PDH/PCW query handle collecting CPU, memory, power, and thermal metrics.
@@ -204,6 +253,7 @@ mod imp {
         thermal_hp: Option<PDH_HCOUNTER>,
         thermal_std: Option<PDH_HCOUNTER>,
         fallback_base_mhz: Option<f64>,
+        prev_sys_times: Option<SystemCpuTimes>,
     }
 
     impl PdhCpuCollector {
@@ -216,11 +266,15 @@ mod imp {
                 return None;
             }
 
+            // Use true busy-time `% Processor Time` rather than `% Processor Utility` (which
+            // scales busy time by `actual_clock / base_clock` and under-reports 100% load during
+            // downclocked AVX-512 burns).
             let total_util =
-                add_english_counter(query, r"\Processor Information(_Total)\% Processor Utility")
+                add_english_counter(query, r"\Processor Information(_Total)\% Processor Time")
                     .or_else(|| add_english_counter(query, r"\Processor(_Total)\% Processor Time"));
             let per_core_util =
-                add_english_counter(query, r"\Processor Information(*)\% Processor Utility");
+                add_english_counter(query, r"\Processor Information(*)\% Processor Time")
+                    .or_else(|| add_english_counter(query, r"\Processor(*)\% Processor Time"));
             let base_freq =
                 add_english_counter(query, r"\Processor Information(_Total)\Processor Frequency");
             let total_perf = add_english_counter(
@@ -238,6 +292,7 @@ mod imp {
                 add_english_counter(query, r"\Thermal Zone Information(*)\Temperature");
 
             let fallback_base_mhz = query_nt_power_info().and_then(|info| info.base_mhz);
+            let prev_sys_times = query_system_cpu_times();
 
             // Capture baseline point for rate counters.
             let _ = unsafe { PdhCollectQueryData(query) };
@@ -253,6 +308,7 @@ mod imp {
                 thermal_hp,
                 thermal_std,
                 fallback_base_mhz,
+                prev_sys_times,
             })
         }
 
@@ -262,8 +318,17 @@ mod imp {
             let mem_used_gib = query_memory_used_gib();
             let power_fallback = query_nt_power_info();
 
+            let kernel_util_pct = query_system_cpu_times().and_then(|cur| {
+                let pct = self
+                    .prev_sys_times
+                    .and_then(|prev| compute_system_times_util_pct(prev, cur));
+                self.prev_sys_times = Some(cur);
+                pct
+            });
+
             if !pdh_ok {
                 return CpuSensorSnapshot {
+                    cpu_util_pct: kernel_util_pct,
                     cpu_clock_mhz: power_fallback.as_ref().and_then(|p| p.current_mhz),
                     mem_used_gib,
                     per_core_clock_mhz: power_fallback.map(|p| p.per_core_mhz).unwrap_or_default(),
@@ -271,10 +336,11 @@ mod imp {
                 };
             }
 
-            let cpu_util_pct = self
+            let pdh_util_pct = self
                 .total_util
                 .and_then(|c| read_scalar_counter(c, PDH_FMT_DOUBLE))
                 .map(|v| v.clamp(0.0, 100.0));
+            let cpu_util_pct = kernel_util_pct.or(pdh_util_pct);
 
             let per_core_util_pct = self
                 .per_core_util
@@ -559,6 +625,57 @@ pub(crate) use imp::{add_english_counter, read_array_counter};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn computes_true_busy_time_cpu_utilization_boundaries() {
+        let base = SystemCpuTimes {
+            idle: 1_000,
+            kernel: 1_500,
+            user: 500,
+        };
+        // 100% busy (zero idle delta, regardless of clock frequency):
+        let full = SystemCpuTimes {
+            idle: 1_000,
+            kernel: 1_700,
+            user: 1_300,
+        };
+        assert!((compute_system_times_util_pct(base, full).unwrap() - 100.0).abs() < 1e-9);
+
+        // 0% busy (pure idle: kernel delta == idle delta, user delta == 0):
+        let idle = SystemCpuTimes {
+            idle: 2_000,
+            kernel: 2_500,
+            user: 500,
+        };
+        assert!((compute_system_times_util_pct(base, idle).unwrap() - 0.0).abs() < 1e-9);
+
+        // 25% busy (single-CCD 8T on 32T):
+        let quarter = SystemCpuTimes {
+            idle: 1_750,
+            kernel: 2_260,
+            user: 740,
+        };
+        assert!((compute_system_times_util_pct(base, quarter).unwrap() - 25.0).abs() < 1e-9);
+
+        // Zero elapsed ticks -> None.
+        assert_eq!(compute_system_times_util_pct(base, base), None);
+
+        // Counter regression -> None.
+        let regressed = SystemCpuTimes {
+            idle: 900,
+            kernel: 1_500,
+            user: 500,
+        };
+        assert_eq!(compute_system_times_util_pct(base, regressed), None);
+
+        // Idle delta slightly exceeding total due to timer skew clamps cleanly to 0%.
+        let skew = SystemCpuTimes {
+            idle: 1_200,
+            kernel: 1_650,
+            user: 500,
+        };
+        assert_eq!(compute_system_times_util_pct(base, skew), Some(0.0));
+    }
 
     #[test]
     fn parses_and_orders_pdh_core_instance_keys() {

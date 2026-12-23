@@ -211,6 +211,19 @@ pub(crate) fn select_aperf_sample_cores(process_mask: usize, max_cores: usize) -
         .collect()
 }
 
+/// Minimum peak per-core effective clock (MHz) above which sleeping C-state cores are excluded
+/// from package effective-clock aggregation (WP-508). Below this peak the whole CPU is idling.
+pub(crate) const ACTIVE_CORE_FILTER_MIN_PEAK_MHZ: f64 = 1_000.0;
+
+/// Fraction of the hottest active core's effective clock below which a core is considered
+/// C-state sleeping during partial-core loads (e.g. single-CCD Hotspot or 4T/8T scaling).
+///
+/// Chosen at `0.55` so:
+/// - sleeping CCD cores (typically 2%–25% C0 residency, 100–1200 MHz) are cleanly excluded,
+/// - active cores under real clock stretching (even 15%–30% stretching -> 0.70–0.85× peak) and
+///   active Intel hybrid E-cores (typically 0.70–0.80× P-core clock) remain included.
+pub(crate) const ACTIVE_CORE_PEAK_RATIO: f64 = 0.55;
+
 /// Computes a single core's effective clock (MHz) from monotonic `APERF` ticks over `dt_secs`.
 pub(crate) fn compute_core_effective_clock_mhz(prev: u64, cur: u64, dt_secs: f64) -> Option<f64> {
     if !(0.05..=65.0).contains(&dt_secs) || cur <= prev {
@@ -220,12 +233,31 @@ pub(crate) fn compute_core_effective_clock_mhz(prev: u64, cur: u64, dt_secs: f64
     (eff_mhz.is_finite() && (100.0..=12_000.0).contains(&eff_mhz)).then_some(eff_mhz)
 }
 
-/// Aggregates valid per-core effective clock readings into a package-wide average (MHz).
+/// Aggregates valid per-core `APERF` effective clock readings into an active-core average (MHz).
+///
+/// Under load (`peak >= 1000 MHz`), excludes C-state sleeping cores whose effective clock is
+/// below `peak * 0.55` so partial-core / single-CCD workloads report the true effective clock of
+/// the active cores without false-positive clock-stretching alerts. During full-CPU idle
+/// (`peak < 1000 MHz`), averages all valid readings (`>= 100 MHz`).
 pub(crate) fn aggregate_effective_clock_mhz(readings: &[f64]) -> Option<f64> {
+    let valid: Vec<f64> = readings
+        .iter()
+        .copied()
+        .filter(|&mhz| mhz.is_finite() && (100.0..=12_000.0).contains(&mhz))
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    let peak = valid.iter().copied().fold(0.0_f64, f64::max);
+    let active_floor = if peak >= ACTIVE_CORE_FILTER_MIN_PEAK_MHZ {
+        peak * ACTIVE_CORE_PEAK_RATIO
+    } else {
+        100.0
+    };
     let mut sum = 0.0_f64;
     let mut count = 0_usize;
-    for &mhz in readings {
-        if mhz.is_finite() && (100.0..=12_000.0).contains(&mhz) {
+    for mhz in valid {
+        if mhz >= active_floor {
             sum += mhz;
             count += 1;
         }
@@ -975,13 +1007,54 @@ mod tests {
             None
         ); // 40 GHz spike rejected
 
-        // Aggregation ignores sleeping/NaN/spike entries and averages active cores.
+        // All-core full load: all active cores averaged together, NaN/spikes/sub-100 ignored.
         let avg =
             aggregate_effective_clock_mhz(&[4900.0, 5100.0, 40.0, f64::NAN, 15_000.0, 5000.0])
                 .expect("valid avg");
         assert!((avg - 5000.0).abs() < 1e-9);
         assert_eq!(aggregate_effective_clock_mhz(&[10.0, f64::NAN]), None);
         assert_eq!(aggregate_effective_clock_mhz(&[]), None);
+    }
+
+    #[test]
+    fn active_core_effective_clock_excludes_sleeping_ccds_without_hiding_clock_stretching() {
+        // 1) Single-CCD Hotspot (4 active cores on CCD0 ~5060 MHz, 4 sleeping cores on CCD1 180-900 MHz):
+        let hotspot = [5080.0, 5040.0, 5060.0, 5060.0, 180.0, 420.0, 890.0, 260.0];
+        let eff = aggregate_effective_clock_mhz(&hotspot).expect("hotspot avg");
+        assert!((eff - 5060.0).abs() < 1e-6, "got {eff}");
+        let (ratio, stretched) = caliper_core::detect_clock_stretching(5100.0, eff, Some(52.0));
+        assert!(ratio > 0.99);
+        assert!(
+            !stretched,
+            "partial-core load must not false-trigger stretching"
+        );
+
+        // 2) All-core heavy AVX-512 load (all 8 cores active ~3600 MHz):
+        let all_core = [
+            3590.0, 3600.0, 3610.0, 3595.0, 3605.0, 3595.0, 3600.0, 3605.0,
+        ];
+        let all_avg = aggregate_effective_clock_mhz(&all_core).expect("all-core avg");
+        assert!((all_avg - 3600.0).abs() < 1e-6);
+
+        // 3) All-core load with real clock stretching (reported 5000 MHz, one CCD stretching to 4200 MHz):
+        let stretched_cores = [
+            4950.0, 4950.0, 4950.0, 4950.0, 4200.0, 4200.0, 4200.0, 4200.0,
+        ];
+        let stretched_avg = aggregate_effective_clock_mhz(&stretched_cores).expect("stretched avg");
+        assert!((stretched_avg - 4575.0).abs() < 1e-6);
+        let (_, detected) =
+            caliper_core::detect_clock_stretching(5000.0, stretched_avg, Some(99.0));
+        assert!(detected, "real clock stretching must still be detected");
+
+        // 4) Hybrid P+E all-core load (P-cores 5000 MHz + E-cores 3800 MHz -> 0.76x >= 0.55x):
+        let hybrid = [5000.0, 5000.0, 3800.0, 3800.0];
+        let hybrid_avg = aggregate_effective_clock_mhz(&hybrid).expect("hybrid avg");
+        assert!((hybrid_avg - 4400.0).abs() < 1e-6);
+
+        // 5) Full-CPU C-state idle (all cores < 1000 MHz): averages all valid cores >= 100 MHz.
+        let idle = [180.0, 220.0, 260.0, 140.0];
+        let idle_avg = aggregate_effective_clock_mhz(&idle).expect("idle avg");
+        assert!((idle_avg - 200.0).abs() < 1e-6);
     }
 
     #[test]
