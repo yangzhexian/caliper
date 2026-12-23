@@ -105,7 +105,9 @@
   - **三轮体验升级**：重构压力测试为专用 CPU / GPU（及双烤）长时间持续高负载拷机（默认 10 min，可选 5 min / 20 min，支持逐位自校验与随时停止保存）；参考 `Ray-lea/Argus` 升级实时监控图表渲染流畅度（独立滞后时钟滚动图层 + 单调三次曲线 + 420 ms 几何 Y 轴缓动 + 隔离 2 Hz KPI 瓦片）；将多批次对比主视图由占空间的柱状图升级为更适合小幅调优波动的紧凑数值矩阵与折线趋势对比视图。
 - [x] **WP-507** `perf(workloads): eliminate CPU stress bottleneck, add stress intensity tiers, and add steady-state thermal metrics`
   - **压测满载与热稳态评估升级**：彻底消除 CPU 拷机循环内 128 KiB 堆锁争抢、过频全矩阵校验与跨 CCD 原子伪共享，使 CPU 烤机真实打满 PPT 功耗墙；新增压测强度档位（标准稳态 vs 极限拷机）与更准确的有效频率采样口径；在压测结果与多批次对比中显式输出后 1/3 热稳态均温、稳态功耗与稳态有效频率，支撑 95°C 温墙平台下的精准散热/调优对比。
-- **M5 验收标准**：全部 20 项活跃负载的参照基线有据可查、五大场景综合分与子项分在同级别硬件上比例协调且兼容历史 v1 批次；CLI 与桌面端均可创建/执行自定义套装，并一键导出可在 Obsidian/GitHub/Excel/浏览器/图片查看器中完美呈现的中英双语多批次报告包；通过 M5 人工验收清单并闭环 WP-504 ~ WP-507 反馈修复。
+- [x] **WP-508** `feat(workloads): add peak-thermal and single-CCD hotspot CPU stress tiers, and fix CPU util/active-core clock telemetry`
+  - **95°C 温墙复现与遥测口径收官**：新增「全核极限温升（High-PPT L1 旋转核，复现 ~200W / 95°C 全核散热上限）」与「单 CCD 高热流热点（Hotspot，复现日常数值实验与硅脂/PTM7950 接触热阻 95°C 墙）」两类持续 CPU 压测档位；修复 CPU 占比因 PDH `% Processor Utility` 频率折算导致 3.6 GHz 满载误显 83.9% 的问题（改为真实忙碌时间占比）；优化部分核心负载下多核 `APERF` 有效频率聚合，消除空闲休眠核拉低均频导致的时钟拉伸误报。
+- **M5 验收标准**：全部 20 项活跃负载的参照基线有据可查、五大场景综合分与子项分在同级别硬件上比例协调且兼容历史 v1 批次；CLI 与桌面端均可创建/执行自定义套装，并一键导出可在 Obsidian/GitHub/Excel/浏览器/图片查看器中完美呈现的中英双语多批次报告包；通过 M5 人工验收清单并闭环 WP-504 ~ WP-508 反馈修复。
 
 ---
 
