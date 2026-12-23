@@ -1,6 +1,7 @@
 use caliper_core::{
-    BASELINE_REFERENCE_PROFILE, BASELINE_VERSION, BatchStore, CustomPreset, MetricUnit,
-    PresetStore, ScenarioId, ScenarioWorkloadWeight, ScoreDirection, Subsystem, TelemetryProvider,
+    BASELINE_REFERENCE_PROFILE, BASELINE_VERSION, BatchStore, CustomPreset, DEFAULT_STRESS_MINUTES,
+    MAX_STRESS_MINUTES, MIN_STRESS_MINUTES, MetricUnit, PresetStore, ScenarioId,
+    ScenarioWorkloadWeight, ScoreDirection, StressTarget, Subsystem, TelemetryProvider,
     TelemetrySummary, VerificationStatus, WorkloadResult, all_baselines, builtin_scenarios,
     compare_batches, default_data_dir, find_scenario,
 };
@@ -16,8 +17,9 @@ use caliper_view_logic::{
     format_points_number, png_dimensions, render_comparison_text,
 };
 use caliper_workloads::{
-    RunConfig, active_workloads_for_subsystems, find_workload, run_custom_preset_with_telemetry,
-    run_scenario_with_telemetry, run_workloads_with_telemetry,
+    RunConfig, StressRunConfig, active_workloads_for_subsystems, find_workload,
+    run_custom_preset_with_telemetry, run_scenario_with_telemetry, run_sustained_stress,
+    run_workloads_with_telemetry,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -40,6 +42,7 @@ fn main() -> ExitCode {
         "inspect" => cmd_inspect(),
         "telemetry" => cmd_telemetry(&args[1..]),
         "run" => cmd_run(&args[1..]),
+        "stress" => cmd_stress(&args[1..]),
         "list" => cmd_list(&args[1..]),
         "compare" => cmd_compare(&args[1..]),
         "export" => cmd_export(&args[1..]),
@@ -70,6 +73,7 @@ fn print_usage() {
          \x20 caliper-cli inspect\n\
          \x20 caliper-cli telemetry [--gpu <name>]\n\
          \x20 caliper-cli run [--scenario <id> | --preset <id_or_name> | --workload <id1,id2>] [--subsystem <list>] [--storage-dir <dir>] [--gpu <name>] --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--threads N] [--soak-secs N] [--quick] [--no-telemetry] [--data-dir <dir>]\n\
+         \x20 caliper-cli stress [--target cpu|gpu|both] [--minutes N | --seconds N] [--label <name>] [--tags a,b] [--notes <text>] [--gpu <name>] [--threads N] [--no-telemetry] [--data-dir <dir>]\n\
          \x20 caliper-cli list [--data-dir <dir>]\n\
          \x20 caliper-cli compare [--baseline <id>] [--all | <id1> <id2> ...] [--data-dir <dir>]\n\
          \x20 caliper-cli export (--all | <id1> <id2> ...) [--baseline <id>] [--format md|csv|html|svg|png|bundle] [--theme dark|light] [--lang zh|en] [--out <path>] [--data-dir <dir>]\n\
@@ -1206,6 +1210,199 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         println!(
             "Telemetry Saved: {} samples -> {}",
             output.telemetry_samples.len(),
+            tel_path.display()
+        );
+    }
+    if let Some(comp) = batch.composite_score {
+        println!("Composite Score: {} pts", format_points_number(comp));
+    }
+    for res in &batch.results {
+        print_workload_result_line(res);
+    }
+    for w in &batch.warnings {
+        println!("  [WARN] {w}");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct StressOptions {
+    target: StressTarget,
+    duration_secs: u64,
+    label: Option<String>,
+    tags: Vec<String>,
+    notes: String,
+    gpu: Option<String>,
+    threads: Option<usize>,
+    no_telemetry: bool,
+    data_dir: Option<PathBuf>,
+}
+
+fn parse_stress_options(args: &[String]) -> Result<StressOptions, String> {
+    let mut opts = StressOptions {
+        target: StressTarget::Cpu,
+        duration_secs: DEFAULT_STRESS_MINUTES * 60,
+        label: None,
+        tags: Vec::new(),
+        notes: String::new(),
+        gpu: None,
+        threads: None,
+        no_telemetry: false,
+        data_dir: None,
+    };
+    let mut duration_set = false;
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let mut value = |name: &str| -> Result<String, String> {
+            i += 1;
+            let raw = args
+                .get(i)
+                .ok_or_else(|| format!("missing value for {name}"))?
+                .trim();
+            if raw.is_empty() {
+                return Err(format!("empty value for {name}"));
+            }
+            Ok(raw.to_string())
+        };
+        match flag {
+            "--target" => {
+                let raw = value("--target")?;
+                opts.target = StressTarget::parse(&raw)
+                    .ok_or_else(|| format!("invalid --target '{raw}' (expected cpu|gpu|both)"))?;
+            }
+            "--minutes" | "--seconds" => {
+                if duration_set {
+                    return Err("specify only one of --minutes or --seconds".into());
+                }
+                duration_set = true;
+                let raw = value(flag)?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid {flag} '{raw}'"))?;
+                opts.duration_secs = if flag == "--minutes" {
+                    if !(MIN_STRESS_MINUTES..=MAX_STRESS_MINUTES).contains(&parsed) {
+                        return Err(format!(
+                            "--minutes must be within {MIN_STRESS_MINUTES}..={MAX_STRESS_MINUTES}"
+                        ));
+                    }
+                    parsed * 60
+                } else {
+                    if !(1..=MAX_STRESS_MINUTES * 60).contains(&parsed) {
+                        return Err("--seconds must be within 1..=28800".into());
+                    }
+                    parsed
+                };
+            }
+            "--label" => opts.label = Some(value("--label")?),
+            "--tags" => {
+                opts.tags = value("--tags")?
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            "--notes" => opts.notes = value("--notes")?,
+            "--gpu" => opts.gpu = Some(value("--gpu")?),
+            "--threads" => {
+                let raw = value("--threads")?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --threads '{raw}'"))?;
+                if parsed == 0 {
+                    return Err("--threads must be >= 1".into());
+                }
+                opts.threads = Some(parsed);
+            }
+            "--no-telemetry" => opts.no_telemetry = true,
+            "--data-dir" => opts.data_dir = Some(PathBuf::from(value("--data-dir")?)),
+            other => return Err(format!("unknown option '{other}' for stress")),
+        }
+        i += 1;
+    }
+    Ok(opts)
+}
+
+fn cmd_stress(args: &[String]) -> Result<(), String> {
+    let opts = parse_stress_options(args)?;
+    let data_dir = opts.data_dir.clone().unwrap_or_else(default_data_dir);
+    let minutes_label = opts.duration_secs.div_ceil(60);
+    let label = opts
+        .label
+        .clone()
+        .unwrap_or_else(|| format!("{} Stress Test ({minutes_label} min)", opts.target.label()));
+
+    println!("Collecting hardware fingerprint...");
+    let hardware = collect_hardware_fingerprint();
+    let telemetry_provider = (!opts.no_telemetry)
+        .then(|| LiveTelemetryProvider::new().with_gpu_filter(opts.gpu.clone()));
+    let telemetry_ref = telemetry_provider
+        .as_ref()
+        .map(|p| p as &dyn TelemetryProvider);
+
+    let config = StressRunConfig {
+        threads_override: opts.threads,
+        gpu_adapter_filter: opts.gpu.clone(),
+        ..StressRunConfig::new(
+            opts.target,
+            std::time::Duration::from_secs(opts.duration_secs),
+        )
+    };
+    println!(
+        "Running {} sustained stress test for {}s (label='{}', telemetry={})... Press Ctrl+C to abort.",
+        opts.target.label(),
+        opts.duration_secs,
+        label,
+        !opts.no_telemetry
+    );
+    let mut last_print_secs = 0_u64;
+    let out = run_sustained_stress(
+        &config,
+        label,
+        opts.tags,
+        opts.notes,
+        hardware,
+        None,
+        |p| {
+            let secs = p.elapsed_ms / 1000;
+            if secs >= last_print_secs + 5 {
+                last_print_secs = secs;
+                let mut parts = vec![format!("[{secs:>5}s]")];
+                if let Some(g) = p.cpu_gflops {
+                    parts.push(format!("CPU {g:.1} GFLOP/s"));
+                }
+                if let Some(g) = p.gpu_gflops {
+                    parts.push(format!("GPU {:.2} TFLOP/s", g / 1000.0));
+                }
+                parts.push(format!(
+                    "checks {} errors {}",
+                    p.cpu_checks + p.gpu_checks,
+                    p.total_errors()
+                ));
+                println!("  {}", parts.join("  "));
+            }
+        },
+        telemetry_ref,
+    );
+
+    let batch = out.output.batch;
+    if batch.results.is_empty() {
+        for w in &batch.warnings {
+            println!("  [WARN] {w}");
+        }
+        return Err("stress test produced no results (nothing saved)".into());
+    }
+    let store = BatchStore::open(data_dir).map_err(|e| e.to_string())?;
+    let path = store.save(&batch).map_err(|e| e.to_string())?;
+    println!("\nBatch Saved: {} -> {}", batch.id, path.display());
+    if !out.output.telemetry_samples.is_empty() {
+        let tel_path = store
+            .save_telemetry_stream(&batch.id, &out.output.telemetry_samples)
+            .map_err(|e| e.to_string())?;
+        println!(
+            "Telemetry Saved: {} samples -> {}",
+            out.output.telemetry_samples.len(),
             tel_path.display()
         );
     }
@@ -2589,5 +2786,46 @@ mod tests {
         assert!(parse_export_options(&["--all".into(), "--out".into(), "   ".into()]).is_err());
         assert!(parse_export_options(&["--all".into(), "--baseline".into()]).is_err());
         assert!(parse_export_options(&["--all".into(), "--unknown".into()]).is_err());
+    }
+
+    #[test]
+    fn parses_stress_options_with_defaults_targets_and_duration_bounds() {
+        let to_args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let defaults = parse_stress_options(&[]).unwrap();
+        assert_eq!(defaults.target, StressTarget::Cpu);
+        assert_eq!(defaults.duration_secs, 600);
+        assert!(defaults.label.is_none());
+
+        let opts = parse_stress_options(&to_args(&[
+            "--target",
+            "both",
+            "--minutes",
+            "20",
+            "--label",
+            "Dual burn",
+            "--tags",
+            "cooler:aio, paste:ptm",
+            "--threads",
+            "8",
+            "--no-telemetry",
+        ]))
+        .unwrap();
+        assert_eq!(opts.target, StressTarget::CpuGpu);
+        assert_eq!(opts.duration_secs, 1200);
+        assert_eq!(opts.label.as_deref(), Some("Dual burn"));
+        assert_eq!(opts.tags, vec!["cooler:aio", "paste:ptm"]);
+        assert_eq!(opts.threads, Some(8));
+        assert!(opts.no_telemetry);
+
+        let secs = parse_stress_options(&to_args(&["--target", "gpu", "--seconds", "5"])).unwrap();
+        assert_eq!((secs.target, secs.duration_secs), (StressTarget::Gpu, 5));
+
+        assert!(parse_stress_options(&to_args(&["--target", "ram"])).is_err());
+        assert!(parse_stress_options(&to_args(&["--minutes", "0"])).is_err());
+        assert!(parse_stress_options(&to_args(&["--minutes", "481"])).is_err());
+        assert!(parse_stress_options(&to_args(&["--minutes", "5", "--seconds", "5"])).is_err());
+        assert!(parse_stress_options(&to_args(&["--threads", "0"])).is_err());
+        assert!(parse_stress_options(&to_args(&["--label"])).is_err());
+        assert!(parse_stress_options(&to_args(&["--bogus"])).is_err());
     }
 }
