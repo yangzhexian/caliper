@@ -14,8 +14,8 @@ use std::hint::black_box;
 use std::time::Instant;
 use wgpu::util::DeviceExt;
 
-const FP32_ALPHA: f32 = -1023.0 / 1024.0;
-const FP32_BETA: f32 = 2047.0 / 1024.0;
+pub(crate) const FP32_ALPHA: f32 = -1023.0 / 1024.0;
+pub(crate) const FP32_BETA: f32 = 2047.0 / 1024.0;
 const FP32_REL_ERR_LIMIT: f64 = 1e-5;
 const FP16_GEMM_REL_ERR_LIMIT: f64 = 1e-4;
 const VRAM_EXPECTED_TRIAD: f32 = 9.0;
@@ -243,7 +243,7 @@ fn run_with_gpu(
     }
 }
 
-fn create_simple_compute_pipeline(
+pub(crate) fn create_simple_compute_pipeline(
     ctx: &GpuContext,
     label: &str,
     wgsl: &str,

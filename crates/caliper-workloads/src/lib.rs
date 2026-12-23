@@ -13,10 +13,12 @@ pub mod simd;
 pub mod storage;
 pub mod storage_io;
 pub mod strategy;
+pub mod stress;
 
 pub use strategy::{
     PlanProgress, PlanTarget, StrategyRunOutput, resolve_run_config, run_with_strategy,
 };
+pub use stress::{STRESS_GEMM_N, StressProgress, StressRunConfig, run_sustained_stress};
 
 use caliper_core::{
     BASELINE_VERSION, BenchmarkBatch, CustomPreset, HardwareFingerprint, MetricUnit,

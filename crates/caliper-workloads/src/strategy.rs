@@ -251,6 +251,7 @@ pub(crate) fn execute_plan(
         target_duration_secs: strategy.stress_duration_secs(),
         elapsed_secs: started.elapsed().as_secs(),
         stopped_early,
+        stress_target: None,
     };
 
     let mut batch = build_batch(
