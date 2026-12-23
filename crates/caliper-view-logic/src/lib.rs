@@ -1,9 +1,11 @@
 pub mod batches;
 pub mod chart_helpers;
+pub mod compare_views;
 pub mod dashboard;
 pub mod export;
 pub mod i18n;
 pub mod layout;
+pub mod live_stream;
 pub mod presets;
 pub mod runtime;
 pub mod sample_data;
@@ -16,12 +18,22 @@ pub use batches::{
     collect_unique_tags, filter_batches, pick_quick_compare_baseline,
     summarize_batch_telemetry_badge,
 };
+pub use compare_views::{
+    BatchTelemetryOverview, CompactCell, CompactComparisonModel, CompactRow, CompareMetric,
+    DeltaTone, TrendKind, build_compact_comparison, build_comparison_trend_chart, format_delta_pct,
+    summarize_batch_overview,
+};
 pub use dashboard::{
-    DEFAULT_LIVE_INTERVAL_MS, DashboardProgress, DashboardState, LIVE_BUFFER_CAPACITY, LivePoint,
-    LiveReading, LiveTelemetryBuffer, build_live_dimension_chart, component_seen,
-    compute_dashboard_progress, describe_run_profile, describe_run_strategy, format_live_value,
-    live_buffer_from_stream, live_readings, parse_rounds_input, parse_stress_minutes_input,
-    stabilized_dimension_domain,
+    DEFAULT_LIVE_INTERVAL_MS, DashboardProgress, DashboardState, LIVE_BUFFER_CAPACITY,
+    LIVE_RECENT_CAPACITY, LivePoint, LiveReading, LiveTelemetryBuffer, build_live_dimension_chart,
+    component_seen, compute_dashboard_progress, describe_run_profile, describe_run_strategy,
+    describe_stress_run, format_live_value, live_buffer_from_stream, live_readings,
+    parse_rounds_input, parse_stress_minutes_input, stabilized_dimension_domain, stress_test_title,
+};
+pub use live_stream::{
+    LIVE_DOMAIN_EASE_MS, LIVE_STREAM_LAG_MS, LIVE_STREAM_SPAN_MS, StreamDomainAnimator,
+    ease_out_cubic, eased_domain, stream_display_end, stream_is_moving, stream_time_ticks,
+    stream_value_at, stream_value_ticks, stream_window_slice,
 };
 pub use thermal::{
     THERMAL_NOISE_C, ThermalCell, ThermalComparisonModel, ThermalComponentRow, ThermalSource,

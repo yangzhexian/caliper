@@ -9,15 +9,19 @@ use crate::telemetry_timeline::{
 };
 use caliper_core::{
     MAX_RUN_ROUNDS, MAX_STRESS_MINUTES, MIN_RUN_ROUNDS, MIN_STRESS_MINUTES, RunProfile,
-    RunStrategy, ScoreDirection, Subsystem, TelemetrySample,
+    RunStrategy, ScoreDirection, StressTarget, Subsystem, TelemetrySample,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 /// Unified live telemetry sampling and dashboard refresh interval (0.5 s / 500 ms).
 pub const DEFAULT_LIVE_INTERVAL_MS: u64 = 500;
 
 /// Maximum number of retained live points before the buffer halves its resolution.
 pub const LIVE_BUFFER_CAPACITY: usize = 2048;
+
+/// Full-resolution recent history kept for the smooth scrolling live chart (200 s at 500 ms),
+/// independent of the whole-run buffer's adaptive downsampling.
+pub const LIVE_RECENT_CAPACITY: usize = 400;
 
 /// Base EMA smoothing weight applied to live display readouts at 500 ms cadence.
 const DISPLAY_EMA_ALPHA: f64 = 0.45;
@@ -133,6 +137,7 @@ fn step_jump_threshold(dim: TelemetryDimension) -> f64 {
 #[derive(Debug, Clone, Default)]
 pub struct LiveTelemetryBuffer {
     points: Vec<LivePoint>,
+    recent: VecDeque<LivePoint>,
     stride: u32,
     skipped: u32,
     peaks: BTreeMap<&'static str, f64>,
@@ -253,6 +258,13 @@ impl LiveTelemetryBuffer {
             }
         }
         self.latest = Some(sample.clone());
+        self.recent.push_back(LivePoint {
+            t_ms,
+            sample: sample.clone(),
+        });
+        while self.recent.len() > LIVE_RECENT_CAPACITY {
+            self.recent.pop_front();
+        }
 
         self.skipped += 1;
         if self.skipped < self.stride {
@@ -312,6 +324,20 @@ impl LiveTelemetryBuffer {
     /// `true` when any retained or latest sample has a reading for `metric`.
     pub fn has_metric(&self, metric: TelemetryTimelineMetric) -> bool {
         self.peaks.contains_key(metric.id())
+    }
+
+    /// Full-resolution recent `(t_ms, value)` points for `metric` (never downsampled), used by
+    /// the smooth scrolling live chart.
+    pub fn recent_series(&self, metric: TelemetryTimelineMetric) -> Vec<(f64, f64)> {
+        self.recent
+            .iter()
+            .filter_map(|p| metric.extract(&p.sample).map(|v| (p.t_ms as f64, v)))
+            .collect()
+    }
+
+    /// Run-relative timestamp of the most recent sample.
+    pub fn latest_t_ms(&self) -> Option<u64> {
+        self.recent.back().map(|p| p.t_ms)
     }
 }
 
@@ -469,11 +495,12 @@ pub fn compute_dashboard_progress(lang: Lang, st: DashboardState<'_>) -> Dashboa
     };
     let total = st.total;
     let step = st.step.min(total);
-    let step_label = if total > 0 && (st.running || st.completed) {
-        format!("{} / {total}", if st.completed { total } else { step })
-    } else {
-        String::new()
-    };
+    let step_label =
+        if total > 0 && (st.running || st.completed) && !(target.is_some() && total <= 1) {
+            format!("{} / {total}", if st.completed { total } else { step })
+        } else {
+            String::new()
+        };
     let pass_label = (target.is_some() && st.pass > 0).then(|| trf(lang, "Pass {0}", &[&st.pass]));
 
     if st.completed {
@@ -547,17 +574,31 @@ pub fn describe_run_strategy(
     }
 }
 
+/// Localized dedicated stress-test title (`CPU + GPU stress test`).
+pub fn stress_test_title(lang: Lang, target: StressTarget) -> String {
+    trf(lang, "{0} stress test", &[&tr(lang, target.label())])
+}
+
+/// Localized dedicated stress-test description with duration (`GPU stress test 10 min`).
+pub fn describe_stress_run(lang: Lang, target: StressTarget, duration_secs: u64) -> String {
+    trf(
+        lang,
+        "{0} stress test {1} min",
+        &[&tr(lang, target.label()), &duration_secs.div_ceil(60)],
+    )
+}
+
 /// Short localized description of a persisted run profile for batch lists, or `None` for
 /// standard runs (nothing noteworthy to show).
 pub fn describe_run_profile(lang: Lang, profile: Option<&RunProfile>) -> Option<String> {
     let p = profile?;
     match p.mode.as_str() {
         "stress" => {
-            let mins = p
-                .target_duration_secs
-                .unwrap_or(p.elapsed_secs)
-                .div_ceil(60);
-            Some(trf(lang, "Stress test {0} min", &[&mins]))
+            let secs = p.target_duration_secs.unwrap_or(p.elapsed_secs);
+            if let Some(target) = p.stress_target {
+                return Some(describe_stress_run(lang, target, secs));
+            }
+            Some(trf(lang, "Stress test {0} min", &[&secs.div_ceil(60)]))
         }
         "rounds" => Some(trf(lang, "{0} rounds per test", &[&p.iterations])),
         "quick" => Some(tr(lang, "Quick pass").to_string()),
@@ -849,10 +890,28 @@ mod tests {
             target_duration_secs: Some(1800),
             elapsed_secs: 1805,
             stopped_early: false,
+            stress_target: None,
         };
         assert_eq!(
             describe_run_profile(Lang::Zh, Some(&stress)).as_deref(),
             Some("长时压测 30 分钟")
+        );
+        let dedicated = RunProfile {
+            target_duration_secs: Some(600),
+            stress_target: Some(StressTarget::CpuGpu),
+            ..stress.clone()
+        };
+        assert_eq!(
+            describe_run_profile(Lang::En, Some(&dedicated)).as_deref(),
+            Some("CPU + GPU stress test 10 min")
+        );
+        assert_eq!(
+            describe_run_profile(Lang::Zh, Some(&dedicated)).as_deref(),
+            Some("CPU + GPU 压力测试 10 分钟")
+        );
+        assert_eq!(
+            stress_test_title(Lang::Zh, StressTarget::Gpu),
+            "GPU 压力测试"
         );
         let standard = RunProfile {
             mode: "standard".into(),
@@ -885,5 +944,53 @@ mod tests {
             buf.sparkline_values(TelemetryTimelineMetric::CpuTempC, 16),
             vec![60.0, 80.0]
         );
+    }
+
+    #[test]
+    fn recent_ring_stays_full_resolution_while_whole_run_buffer_downsamples() {
+        let mut buf = LiveTelemetryBuffer::new();
+        let total = LIVE_BUFFER_CAPACITY as u64 * 2;
+        for i in 0..total {
+            buf.push(i * 500, sample(60.0 + (i % 7) as f64, None));
+        }
+        let recent = buf.recent_series(TelemetryTimelineMetric::CpuTempC);
+        assert_eq!(recent.len(), LIVE_RECENT_CAPACITY);
+        // Consecutive 500 ms spacing (no stride) and ends at the newest sample.
+        assert!(
+            recent
+                .windows(2)
+                .all(|w| (w[1].0 - w[0].0 - 500.0).abs() < 1e-9)
+        );
+        assert_eq!(buf.latest_t_ms(), Some((total - 1) * 500));
+        assert_eq!(recent.last().unwrap().0, ((total - 1) * 500) as f64);
+        assert!(buf.len() < LIVE_BUFFER_CAPACITY);
+        assert!(
+            buf.recent_series(TelemetryTimelineMetric::GpuTempC)
+                .is_empty()
+        );
+        buf.clear();
+        assert_eq!(buf.latest_t_ms(), None);
+    }
+
+    #[test]
+    fn dedicated_stress_progress_hides_single_step_counter() {
+        let p = compute_dashboard_progress(
+            Lang::En,
+            DashboardState {
+                strategy: RunStrategy::stress_minutes(10),
+                workload_id: Some(caliper_core::STRESS_DUAL_PROGRESS_ID),
+                step: 1,
+                total: 1,
+                pass: 0,
+                elapsed_ms: 60_000,
+                running: true,
+                completed: false,
+            },
+        );
+        assert_eq!(p.step_label, "");
+        assert!(p.pass_label.is_none());
+        assert_eq!(p.time_label, "1:00 / 10:00");
+        assert_eq!(p.status_text, "Running CPU + GPU Stress Test");
+        assert!((p.percent - 10.0).abs() < 1e-3);
     }
 }

@@ -180,6 +180,9 @@ const WORKLOAD_NAMES: &[(&str, &str)] = &[
     ("telemetry.cpu_util_pct", "CPU Utilization"),
     ("telemetry.gpu_clock_mhz", "GPU Clock"),
     ("telemetry.gpu_util_pct", "GPU Utilization"),
+    ("stress.cpu_burn", "CPU Stress Test"),
+    ("stress.gpu_burn", "GPU Stress Test"),
+    ("stress.cpu_gpu_burn", "CPU + GPU Stress Test"),
 ];
 
 fn workload_family(workload_id: &str) -> &str {
@@ -881,7 +884,7 @@ static ZH_ENTRIES: &[(&str, &str)] = &[
     ("Run mode", "运行模式"),
     ("Standard", "标准"),
     ("Custom rounds", "自定义轮次"),
-    ("Stress test", "长时压测"),
+    ("Stress test", "压力测试"),
     ("Rounds per test", "每项测试轮次"),
     ("Duration (min)", "压测时长（分钟）"),
     ("Enter 1 to 50 rounds.", "请输入 1 到 50 之间的轮次。"),
@@ -1033,6 +1036,75 @@ static ZH_ENTRIES: &[(&str, &str)] = &[
     ("Download PawnIO", "获取 PawnIO"),
     ("Refresh", "刷新状态"),
     ("Could not open link: {0}", "无法打开链接：{0}"),
+    // ── Dedicated stress test, smooth live chart, compact comparison (WP-506) ──────
+    ("CPU + GPU", "CPU + GPU"),
+    ("CPU Stress Test", "CPU 压力测试"),
+    ("GPU Stress Test", "GPU 压力测试"),
+    ("CPU + GPU Stress Test", "CPU + GPU 压力测试"),
+    ("{0} stress test", "{0} 压力测试"),
+    ("{0} stress test {1} min", "{0} 压力测试 {1} 分钟"),
+    ("Stress target", "压测对象"),
+    (
+        "Keeps the CPU, the GPU, or both at continuous full load with bit-exact self-checks to validate cooling and overclock stability.",
+        "以逐位自校验的持续满载负载单烤 CPU、单烤 GPU 或双烤，验证散热性能与超频稳定性。",
+    ),
+    (
+        "All-core FP64 DGEMM burn on every logical processor.",
+        "全部逻辑核心持续满载 FP64 DGEMM 烤机。",
+    ),
+    (
+        "Continuous FP32 FMA compute burn on the GPU.",
+        "GPU 持续满载 FP32 FMA 计算烤机。",
+    ),
+    (
+        "CPU and GPU at full load together for worst-case heat and power.",
+        "CPU 与 GPU 同时满载，模拟最严苛的发热与供电工况。",
+    ),
+    ("Start stress test", "开始压力测试"),
+    ("Throughput", "吞吐"),
+    ("Errors {0}", "错误 {0}"),
+    ("No errors", "无错误"),
+    ("Checks {0}", "校验 {0} 次"),
+    ("GPU unavailable", "GPU 不可用"),
+    (
+        "Stress test stopped early. The recorded data was saved.",
+        "压力测试已提前停止，已记录的数据已保存。",
+    ),
+    (
+        "Stress test found {0} computation errors. The system is not stable at these settings.",
+        "压力测试发现 {0} 处计算错误，当前设置下系统不稳定。",
+    ),
+    (
+        "Stress test passed with zero computation errors.",
+        "压力测试通过，全程零计算错误。",
+    ),
+    (
+        "Stress test produced no data. Nothing was saved.",
+        "压力测试未产生数据，本次未保存。",
+    ),
+    ("Values", "数值"),
+    ("Trend", "趋势"),
+    ("Overview", "总览"),
+    ("Peak temp", "峰值温度"),
+    ("Avg power", "平均功耗"),
+    ("Perf per watt", "能效比"),
+    ("Peak CPU temp", "CPU 峰值温度"),
+    ("Peak GPU temp", "GPU 峰值温度"),
+    ("Avg CPU power", "CPU 平均功耗"),
+    ("Avg GPU power", "GPU 平均功耗"),
+    ("Checks passed", "校验通过"),
+    ("Score change", "分数变化"),
+    ("Peak temperature", "峰值温度"),
+    ("Average power", "平均功耗"),
+    ("Score change vs baseline", "相对基准的分数变化"),
+    (
+        "Changes versus the base batch. Green is better, red is worse.",
+        "相对基准批次的变化：绿色更优，红色变差。",
+    ),
+    (
+        "Each point is one batch, in selection order.",
+        "每个点代表一个批次，按选择顺序排列。",
+    ),
 ];
 
 #[cfg(test)]

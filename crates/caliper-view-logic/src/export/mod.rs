@@ -420,6 +420,9 @@ pub(crate) fn resolve_generated_at(options: &ReportOptions) -> String {
 }
 
 pub(crate) fn batch_display_scenario_localized(batch: &BenchmarkBatch, lang: Lang) -> String {
+    if let Some(target) = batch.run_profile.as_ref().and_then(|p| p.stress_target) {
+        return crate::dashboard::stress_test_title(lang, target);
+    }
     if let Some(name) = batch
         .preset_name
         .as_deref()

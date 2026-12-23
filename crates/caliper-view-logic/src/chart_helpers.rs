@@ -585,6 +585,9 @@ pub fn build_dense_series_grid(model: &MultiBatchLineChartModel) -> Vec<Vec<Opti
 }
 
 /// Fast O(S) multi-batch hover readout using a precomputed dense grid from [`build_dense_series_grid`].
+///
+/// `baseline_batch_id = None` (series are sensors or metrics rather than batches) shows plain
+/// values without cross-series deltas.
 pub fn align_line_hover_slice_dense(
     model: &MultiBatchLineChartModel,
     dense_ys: &[Vec<Option<f64>>],
@@ -593,11 +596,15 @@ pub fn align_line_hover_slice_dense(
     lang: Lang,
 ) -> Option<LineHoverSlice> {
     let x_label = model.x_labels.get(tick_idx)?.clone();
-    let baseline_idx = baseline_batch_id
-        .and_then(|bid| model.series.iter().position(|s| s.batch_id == bid))
-        .unwrap_or(0);
-    let base_y = dense_ys
-        .get(baseline_idx)
+    let baseline_idx = baseline_batch_id.map(|bid| {
+        model
+            .series
+            .iter()
+            .position(|s| s.batch_id == bid)
+            .unwrap_or(0)
+    });
+    let base_y = baseline_idx
+        .and_then(|bi| dense_ys.get(bi))
         .and_then(|row| row.get(tick_idx).copied().flatten());
 
     let mut entries = Vec::with_capacity(model.series.len());
@@ -608,7 +615,7 @@ pub fn align_line_hover_slice_dense(
         else {
             continue;
         };
-        let (delta_text, delta_tone) = if idx == baseline_idx {
+        let (delta_text, delta_tone) = if baseline_idx == Some(idx) {
             (Some(tr(lang, "Base").to_string()), TooltipTone::Info)
         } else if let Some(by) = base_y {
             let d = relative_delta_percent(by, y_val, model.direction);
