@@ -27,8 +27,9 @@ pub use dashboard::{
     DEFAULT_LIVE_INTERVAL_MS, DashboardProgress, DashboardState, LIVE_BUFFER_CAPACITY,
     LIVE_RECENT_CAPACITY, LivePoint, LiveReading, LiveTelemetryBuffer, build_live_dimension_chart,
     component_seen, compute_dashboard_progress, describe_run_profile, describe_run_strategy,
-    describe_stress_run, format_live_value, live_buffer_from_stream, live_readings,
-    parse_rounds_input, parse_stress_minutes_input, stabilized_dimension_domain, stress_test_title,
+    describe_stress_run, describe_stress_run_with_intensity, format_live_value,
+    live_buffer_from_stream, live_readings, parse_rounds_input, parse_stress_minutes_input,
+    stabilized_dimension_domain, stress_test_title, stress_test_title_with_intensity,
 };
 pub use live_stream::{
     LIVE_DOMAIN_EASE_MS, LIVE_STREAM_GAP_MS, LIVE_STREAM_LAG_MS, LIVE_STREAM_SPAN_MS,
@@ -37,8 +38,9 @@ pub use live_stream::{
     stream_window_slice,
 };
 pub use thermal::{
-    THERMAL_NOISE_C, ThermalCell, ThermalComparisonModel, ThermalComponentRow, ThermalSource,
-    build_thermal_comparison, build_thermal_comparison_preparsed, missing_sensor_hint,
+    STEADY_CLOCK_NOISE_MHZ, STEADY_TTI_NOISE_PCT, THERMAL_NOISE_C, ThermalCell,
+    ThermalComparisonModel, ThermalComponentRow, ThermalSource, build_thermal_comparison,
+    build_thermal_comparison_preparsed, missing_sensor_hint,
 };
 
 pub use chart_helpers::{
@@ -141,6 +143,22 @@ pub struct BarSeriesItem {
     pub ccd_temp_delta_c: Option<f64>,
     #[serde(default)]
     pub clock_stretching_suspect: bool,
+    #[serde(default)]
+    pub steady_temp_c: Option<f64>,
+    #[serde(default)]
+    pub steady_temp_delta_c: Option<f64>,
+    #[serde(default)]
+    pub steady_power_w: Option<f64>,
+    #[serde(default)]
+    pub steady_power_delta_w: Option<f64>,
+    #[serde(default)]
+    pub steady_effective_clock_mhz: Option<f64>,
+    #[serde(default)]
+    pub steady_effective_clock_delta_mhz: Option<f64>,
+    #[serde(default)]
+    pub thermal_throttle_index_pct: Option<f64>,
+    #[serde(default)]
+    pub thermal_throttle_index_delta_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -293,6 +311,14 @@ fn report_row_to_bar_row(
                 peak_temp_delta_c: e.peak_temp_delta_c,
                 ccd_temp_delta_c: e.ccd_temp_delta_c,
                 clock_stretching_suspect: e.clock_stretching_suspect,
+                steady_temp_c: e.steady_temp_c,
+                steady_temp_delta_c: e.steady_temp_delta_c,
+                steady_power_w: e.steady_power_w,
+                steady_power_delta_w: e.steady_power_delta_w,
+                steady_effective_clock_mhz: e.steady_effective_clock_mhz,
+                steady_effective_clock_delta_mhz: e.steady_effective_clock_delta_mhz,
+                thermal_throttle_index_pct: e.thermal_throttle_index_pct,
+                thermal_throttle_index_delta_pct: e.thermal_throttle_index_delta_pct,
             }
         })
         .collect();
@@ -404,6 +430,14 @@ pub fn build_stable_grouped_bar_chart(
                     peak_temp_delta_c: None,
                     ccd_temp_delta_c: res.telemetry.as_ref().and_then(|t| t.ccd_temp_delta_c),
                     clock_stretching_suspect: false,
+                    steady_temp_c: res.steady_temp_c(),
+                    steady_temp_delta_c: None,
+                    steady_power_w: res.steady_power_w(),
+                    steady_power_delta_w: None,
+                    steady_effective_clock_mhz: res.steady_effective_clock_mhz(),
+                    steady_effective_clock_delta_mhz: None,
+                    thermal_throttle_index_pct: res.thermal_throttle_index_pct(),
+                    thermal_throttle_index_delta_pct: None,
                 }
             })
             .collect();
@@ -753,6 +787,30 @@ fn format_bar_telemetry_suffix(bar: &BarSeriesItem) -> String {
     }
     if let Some(ccd) = bar.ccd_temp_delta_c {
         parts.push(format!("CCD Δ{ccd:.1}°C"));
+    }
+    if let Some(st) = bar.steady_temp_c {
+        if !is_baseline && let Some(dt) = bar.steady_temp_delta_c {
+            parts.push(format!("steady {st:.1}°C ({dt:+.1}°C)"));
+        } else {
+            parts.push(format!("steady {st:.1}°C"));
+        }
+    }
+    if let Some(sp) = bar.steady_power_w {
+        if !is_baseline && let Some(dp) = bar.steady_power_delta_w {
+            parts.push(format!("steady {sp:.1}W ({dp:+.1}W)"));
+        } else {
+            parts.push(format!("steady {sp:.1}W"));
+        }
+    }
+    if let Some(sc) = bar.steady_effective_clock_mhz {
+        if !is_baseline && let Some(dc) = bar.steady_effective_clock_delta_mhz {
+            parts.push(format!("steady {sc:.0}MHz ({dc:+.0}MHz)"));
+        } else {
+            parts.push(format!("steady {sc:.0}MHz"));
+        }
+    }
+    if let Some(tti) = bar.thermal_throttle_index_pct {
+        parts.push(format!("TTI {tti:.2}%"));
     }
     if bar.clock_stretching_suspect {
         parts.push("STRETCH!".into());

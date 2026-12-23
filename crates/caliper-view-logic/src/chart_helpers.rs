@@ -436,6 +436,86 @@ pub fn format_bar_tooltip_rows(bar: &BarSeriesItem, lang: Lang) -> Vec<TooltipMe
         });
     }
 
+    if let Some(st) = bar.steady_temp_c {
+        let (val, tone) = if !is_baseline && let Some(dt) = bar.steady_temp_delta_c {
+            let t = if dt < -0.5 {
+                TooltipTone::Positive
+            } else if dt > 0.5 {
+                TooltipTone::Negative
+            } else {
+                TooltipTone::Neutral
+            };
+            (format!("{st:.1} °C ({dt:+.1} °C)"), t)
+        } else {
+            (format!("{st:.1} °C"), TooltipTone::Neutral)
+        };
+        rows.push(TooltipMetricRow {
+            label: tr(lang, "Steady Temp (final 1/3)").into(),
+            value: val,
+            tone,
+        });
+    }
+
+    if let Some(sp) = bar.steady_power_w {
+        let val = if !is_baseline && let Some(dp) = bar.steady_power_delta_w {
+            format!("{sp:.1} W ({dp:+.1} W)")
+        } else {
+            format!("{sp:.1} W")
+        };
+        rows.push(TooltipMetricRow {
+            label: tr(lang, "Steady Power (final 1/3)").into(),
+            value: val,
+            tone: TooltipTone::Neutral,
+        });
+    }
+
+    if let Some(sc) = bar.steady_effective_clock_mhz {
+        let (val, tone) = if !is_baseline && let Some(dc) = bar.steady_effective_clock_delta_mhz {
+            let t = if dc > 15.0 {
+                TooltipTone::Positive
+            } else if dc < -15.0 {
+                TooltipTone::Negative
+            } else {
+                TooltipTone::Neutral
+            };
+            (format!("{sc:.0} MHz ({dc:+.0} MHz)"), t)
+        } else {
+            (format!("{sc:.0} MHz"), TooltipTone::Neutral)
+        };
+        rows.push(TooltipMetricRow {
+            label: tr(lang, "Steady Eff. Clock (final 1/3)").into(),
+            value: val,
+            tone,
+        });
+    }
+
+    if let Some(tti) = bar.thermal_throttle_index_pct {
+        let (val, tone) = if !is_baseline && let Some(dt) = bar.thermal_throttle_index_delta_pct {
+            let t = if dt < -0.5 {
+                TooltipTone::Positive
+            } else if dt > 0.5 {
+                TooltipTone::Negative
+            } else {
+                TooltipTone::Neutral
+            };
+            (format!("{tti:.2}% ({dt:+.2}%)"), t)
+        } else {
+            (
+                format!("{tti:.2}%"),
+                if tti >= 5.0 {
+                    TooltipTone::Warning
+                } else {
+                    TooltipTone::Neutral
+                },
+            )
+        };
+        rows.push(TooltipMetricRow {
+            label: tr(lang, "Throughput Decay (TTI)").into(),
+            value: val,
+            tone,
+        });
+    }
+
     if bar.clock_stretching_suspect {
         rows.push(TooltipMetricRow {
             label: tr(lang, "Clock Health").into(),

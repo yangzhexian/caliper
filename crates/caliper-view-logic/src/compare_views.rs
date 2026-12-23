@@ -425,6 +425,15 @@ pub struct BatchTelemetryOverview {
     pub peak_gpu_temp_c: Option<f64>,
     pub avg_cpu_power_w: Option<f64>,
     pub avg_gpu_power_w: Option<f64>,
+    pub steady_cpu_temp_c: Option<f64>,
+    pub steady_gpu_temp_c: Option<f64>,
+    pub steady_cpu_power_w: Option<f64>,
+    pub steady_gpu_power_w: Option<f64>,
+    pub steady_cpu_eff_clock_mhz: Option<f64>,
+    pub steady_gpu_clock_mhz: Option<f64>,
+    pub cpu_tti_pct: Option<f64>,
+    pub gpu_tti_pct: Option<f64>,
+    pub ccd_temp_delta_c: Option<f64>,
     pub checks_passed: usize,
     pub checks_total: usize,
 }
@@ -433,10 +442,15 @@ fn mean(values: &[f64]) -> Option<f64> {
     (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
 }
 
-/// Aggregates per-workload telemetry summaries into batch-level peaks and averages.
+/// Aggregates per-workload telemetry summaries into batch-level peaks, averages, and final-1/3
+/// steady-state figures.
 pub fn summarize_batch_overview(batch: &BenchmarkBatch) -> BatchTelemetryOverview {
     let mut out = BatchTelemetryOverview::default();
     let (mut cpu_w, mut gpu_w) = (Vec::new(), Vec::new());
+    let (mut s_cpu_t, mut s_gpu_t) = (Vec::new(), Vec::new());
+    let (mut s_cpu_w, mut s_gpu_w) = (Vec::new(), Vec::new());
+    let (mut s_cpu_clk, mut s_gpu_clk) = (Vec::new(), Vec::new());
+    let mut ccd_deltas = Vec::new();
     let max_opt = |acc: Option<f64>, v: Option<f64>| match (acc, v.filter(|x| x.is_finite())) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
@@ -449,6 +463,13 @@ pub fn summarize_batch_overview(batch: &BenchmarkBatch) -> BatchTelemetryOvervie
             }
             VerificationStatus::Failed { .. } => out.checks_total += 1,
             VerificationStatus::NotApplicable => {}
+        }
+        if let Some(tti) = res.thermal_throttle_index_pct() {
+            if res.subsystem == Subsystem::Gpu {
+                out.gpu_tti_pct = max_opt(out.gpu_tti_pct, Some(tti));
+            } else {
+                out.cpu_tti_pct = max_opt(out.cpu_tti_pct, Some(tti));
+            }
         }
         let Some(tel) = res.telemetry.as_ref() else {
             continue;
@@ -467,9 +488,43 @@ pub fn summarize_batch_overview(batch: &BenchmarkBatch) -> BatchTelemetryOvervie
         if let Some(w) = tel.avg_gpu_power_w.filter(|w| w.is_finite() && *w > 0.0) {
             gpu_w.push(w);
         }
+        if let Some(t) = tel.steady_cpu_temp_c.filter(|v| v.is_finite()) {
+            s_cpu_t.push(t);
+        }
+        if let Some(t) = tel.steady_gpu_temp_c.filter(|v| v.is_finite()) {
+            s_gpu_t.push(t);
+        }
+        if let Some(w) = tel.steady_cpu_power_w.filter(|v| v.is_finite() && *v > 0.0) {
+            s_cpu_w.push(w);
+        }
+        if let Some(w) = tel.steady_gpu_power_w.filter(|v| v.is_finite() && *v > 0.0) {
+            s_gpu_w.push(w);
+        }
+        if let Some(c) = tel
+            .steady_effective_clock_mhz
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            s_cpu_clk.push(c);
+        }
+        if let Some(c) = tel
+            .steady_gpu_clock_mhz
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            s_gpu_clk.push(c);
+        }
+        if let Some(d) = tel.ccd_temp_delta_c.filter(|v| v.is_finite()) {
+            ccd_deltas.push(d);
+        }
     }
     out.avg_cpu_power_w = mean(&cpu_w);
     out.avg_gpu_power_w = mean(&gpu_w);
+    out.steady_cpu_temp_c = mean(&s_cpu_t);
+    out.steady_gpu_temp_c = mean(&s_gpu_t);
+    out.steady_cpu_power_w = mean(&s_cpu_w);
+    out.steady_gpu_power_w = mean(&s_gpu_w);
+    out.steady_cpu_eff_clock_mhz = mean(&s_cpu_clk);
+    out.steady_gpu_clock_mhz = mean(&s_gpu_clk);
+    out.ccd_temp_delta_c = mean(&ccd_deltas);
     out
 }
 
@@ -477,6 +532,9 @@ pub fn summarize_batch_overview(batch: &BenchmarkBatch) -> BatchTelemetryOvervie
 enum OverviewKind {
     Temp,
     Power,
+    SteadyPower,
+    Clock,
+    DecayPct,
 }
 
 fn overview_row(
@@ -496,7 +554,11 @@ fn overview_row(
         .enumerate()
         .map(|(idx, v)| {
             let v = (*v)?;
-            let value_text = format!("{v:.1}");
+            let value_text = match kind {
+                OverviewKind::Clock => format!("{v:.0}"),
+                OverviewKind::DecayPct => format!("{v:.2}"),
+                _ => format!("{v:.1}"),
+            };
             if Some(idx) == baseline_index {
                 return Some(base_cell(value_text, None));
             }
@@ -518,6 +580,36 @@ fn overview_row(
                     None,
                     None,
                 ),
+                (OverviewKind::SteadyPower, Some(b)) => {
+                    let d = v - b;
+                    delta_cell(
+                        value_text,
+                        Some(format!("{d:+.1} W")),
+                        DeltaTone::Neutral,
+                        None,
+                        None,
+                    )
+                }
+                (OverviewKind::Clock, Some(b)) => {
+                    let d = v - b;
+                    delta_cell(
+                        value_text,
+                        Some(format!("{d:+.0} MHz")),
+                        tone_from_threshold(d, crate::thermal::STEADY_CLOCK_NOISE_MHZ),
+                        Some(d),
+                        None,
+                    )
+                }
+                (OverviewKind::DecayPct, Some(b)) => {
+                    let d = v - b;
+                    delta_cell(
+                        value_text,
+                        Some(format!("{d:+.2}%")),
+                        tone_from_threshold(-d, crate::thermal::STEADY_TTI_NOISE_PCT),
+                        Some(-d),
+                        None,
+                    )
+                }
                 _ => delta_cell(value_text, None, DeltaTone::Neutral, None, None),
             })
         })
@@ -549,6 +641,22 @@ fn build_summary_rows(
 
     let mut temp_rows = Vec::new();
     temp_rows.extend(overview_row(
+        "overview.steady_cpu_temp",
+        tr(lang, "Steady CPU temp (final 1/3)"),
+        "°C",
+        &pick(|o| o.steady_cpu_temp_c),
+        baseline_index,
+        OverviewKind::Temp,
+    ));
+    temp_rows.extend(overview_row(
+        "overview.steady_gpu_temp",
+        tr(lang, "Steady GPU temp (final 1/3)"),
+        "°C",
+        &pick(|o| o.steady_gpu_temp_c),
+        baseline_index,
+        OverviewKind::Temp,
+    ));
+    temp_rows.extend(overview_row(
         "overview.peak_cpu_temp",
         tr(lang, "Peak CPU temp"),
         "°C",
@@ -564,9 +672,33 @@ fn build_summary_rows(
         baseline_index,
         OverviewKind::Temp,
     ));
+    temp_rows.extend(overview_row(
+        "overview.ccd_temp_delta",
+        tr(lang, "CCD temp delta"),
+        "°C",
+        &pick(|o| o.ccd_temp_delta_c),
+        baseline_index,
+        OverviewKind::Temp,
+    ));
     let mut rows = finalize_rows(temp_rows, MIN_TEMP_HEAT_SCALE);
 
     let mut power_rows = Vec::new();
+    power_rows.extend(overview_row(
+        "overview.steady_cpu_power",
+        tr(lang, "Steady CPU power (final 1/3)"),
+        "W",
+        &pick(|o| o.steady_cpu_power_w),
+        baseline_index,
+        OverviewKind::SteadyPower,
+    ));
+    power_rows.extend(overview_row(
+        "overview.steady_gpu_power",
+        tr(lang, "Steady GPU power (final 1/3)"),
+        "W",
+        &pick(|o| o.steady_gpu_power_w),
+        baseline_index,
+        OverviewKind::SteadyPower,
+    ));
     power_rows.extend(overview_row(
         "overview.avg_cpu_power",
         tr(lang, "Avg CPU power"),
@@ -584,6 +716,44 @@ fn build_summary_rows(
         OverviewKind::Power,
     ));
     rows.extend(finalize_rows(power_rows, MIN_PCT_HEAT_SCALE));
+
+    let mut clock_rows = Vec::new();
+    clock_rows.extend(overview_row(
+        "overview.steady_cpu_clock",
+        tr(lang, "Steady CPU eff. clock (final 1/3)"),
+        "MHz",
+        &pick(|o| o.steady_cpu_eff_clock_mhz),
+        baseline_index,
+        OverviewKind::Clock,
+    ));
+    clock_rows.extend(overview_row(
+        "overview.steady_gpu_clock",
+        tr(lang, "Steady GPU clock (final 1/3)"),
+        "MHz",
+        &pick(|o| o.steady_gpu_clock_mhz),
+        baseline_index,
+        OverviewKind::Clock,
+    ));
+    rows.extend(finalize_rows(clock_rows, 150.0));
+
+    let mut decay_rows = Vec::new();
+    decay_rows.extend(overview_row(
+        "overview.cpu_tti",
+        tr(lang, "CPU throughput decay (TTI)"),
+        "%",
+        &pick(|o| o.cpu_tti_pct),
+        baseline_index,
+        OverviewKind::DecayPct,
+    ));
+    decay_rows.extend(overview_row(
+        "overview.gpu_tti",
+        tr(lang, "GPU throughput decay (TTI)"),
+        "%",
+        &pick(|o| o.gpu_tti_pct),
+        baseline_index,
+        OverviewKind::DecayPct,
+    ));
+    rows.extend(finalize_rows(decay_rows, 3.0));
 
     if overviews.iter().any(|o| o.checks_total > 0) {
         let cells = overviews

@@ -7,11 +7,17 @@
 
 use crate::telemetry_timeline::{SensorComponent, TelemetryTimelineMetric, TimedTelemetrySample};
 use crate::{BATCH_PALETTE_HEX, TooltipTone};
-use caliper_core::{BenchmarkBatch, TelemetrySample, TelemetrySummary};
+use caliper_core::{
+    BenchmarkBatch, Subsystem, TelemetrySample, TelemetrySummary, steady_state_window_samples,
+};
 use serde::{Deserialize, Serialize};
 
 /// Temperature delta (°C) below which a change is treated as measurement noise.
 pub const THERMAL_NOISE_C: f64 = 0.5;
+/// Steady clock delta (MHz) below which a change is treated as measurement noise.
+pub const STEADY_CLOCK_NOISE_MHZ: f64 = 15.0;
+/// Steady TTI delta (percentage points) below which a change is treated as noise.
+pub const STEADY_TTI_NOISE_PCT: f64 = 0.5;
 
 /// Where a batch's temperature figures came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,7 +31,7 @@ pub enum ThermalSource {
     Missing,
 }
 
-/// One batch's temperatures for one component.
+/// One batch's temperatures and final-1/3 steady-state metrics for one component.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThermalCell {
     pub batch_id: String,
@@ -39,6 +45,33 @@ pub struct ThermalCell {
     pub delta_avg_c: Option<f64>,
     pub is_baseline: bool,
     pub source: ThermalSource,
+    /// Final-1/3 steady-state average temperature (°C, WP-507).
+    #[serde(default)]
+    pub steady_temp_c: Option<f64>,
+    /// `steady_temp_c - baseline steady_temp_c` (°C, negative = cooler).
+    #[serde(default)]
+    pub delta_steady_temp_c: Option<f64>,
+    /// Final-1/3 steady-state average power (W, WP-507).
+    #[serde(default)]
+    pub steady_power_w: Option<f64>,
+    /// `steady_power_w - baseline steady_power_w` (W).
+    #[serde(default)]
+    pub delta_steady_power_w: Option<f64>,
+    /// Final-1/3 steady-state effective clock (CPU) or core clock (GPU) in MHz (WP-507).
+    #[serde(default)]
+    pub steady_clock_mhz: Option<f64>,
+    /// `steady_clock_mhz - baseline steady_clock_mhz` (MHz, positive = higher sustained clock).
+    #[serde(default)]
+    pub delta_steady_clock_mhz: Option<f64>,
+    /// Sustained throughput decay percentage (`thermal_throttle_index_pct`, WP-507).
+    #[serde(default)]
+    pub tti_pct: Option<f64>,
+    /// `tti_pct - baseline tti_pct` (percentage points, negative = less throttling).
+    #[serde(default)]
+    pub delta_tti_pct: Option<f64>,
+    /// Dual-CCD temperature delta (°C, CPU only).
+    #[serde(default)]
+    pub ccd_delta_c: Option<f64>,
 }
 
 impl ThermalCell {
@@ -50,6 +83,43 @@ impl ThermalCell {
             Some(d) if d > THERMAL_NOISE_C => TooltipTone::Negative,
             _ => TooltipTone::Neutral,
         }
+    }
+
+    /// Semantic tone for final-1/3 steady-state temperature delta (cooler is better).
+    pub fn steady_temp_tone(&self) -> TooltipTone {
+        match self.delta_steady_temp_c {
+            _ if self.is_baseline => TooltipTone::Info,
+            Some(d) if d < -THERMAL_NOISE_C => TooltipTone::Positive,
+            Some(d) if d > THERMAL_NOISE_C => TooltipTone::Negative,
+            _ => TooltipTone::Neutral,
+        }
+    }
+
+    /// Semantic tone for final-1/3 steady-state clock delta (higher sustained clock is better).
+    pub fn steady_clock_tone(&self) -> TooltipTone {
+        match self.delta_steady_clock_mhz {
+            _ if self.is_baseline => TooltipTone::Info,
+            Some(d) if d > STEADY_CLOCK_NOISE_MHZ => TooltipTone::Positive,
+            Some(d) if d < -STEADY_CLOCK_NOISE_MHZ => TooltipTone::Negative,
+            _ => TooltipTone::Neutral,
+        }
+    }
+
+    /// Semantic tone for throughput decay (TTI %) delta (lower decay is better).
+    pub fn tti_tone(&self) -> TooltipTone {
+        match self.delta_tti_pct {
+            _ if self.is_baseline => TooltipTone::Info,
+            Some(d) if d < -STEADY_TTI_NOISE_PCT => TooltipTone::Positive,
+            Some(d) if d > STEADY_TTI_NOISE_PCT => TooltipTone::Negative,
+            _ => TooltipTone::Neutral,
+        }
+    }
+
+    pub fn has_steady_state(&self) -> bool {
+        self.steady_temp_c.is_some()
+            || self.steady_power_w.is_some()
+            || self.steady_clock_mhz.is_some()
+            || self.tti_pct.is_some()
     }
 }
 
@@ -72,6 +142,11 @@ impl ThermalComponentRow {
         let span = (self.scale_max_c - self.scale_min_c).max(1e-6);
         (((value_c - self.scale_min_c) / span).clamp(0.0, 1.0)) as f32
     }
+
+    /// `true` when at least one batch has final-1/3 steady-state metrics for this component.
+    pub fn has_steady_state(&self) -> bool {
+        self.cells.iter().any(ThermalCell::has_steady_state)
+    }
 }
 
 /// CPU and GPU temperature comparison across the selected batches.
@@ -89,6 +164,11 @@ impl ThermalComparisonModel {
     /// `true` when no component has any reading at all.
     pub fn is_empty(&self) -> bool {
         self.rows.iter().all(|r| !r.available)
+    }
+
+    /// `true` when any component has final-1/3 steady-state readings.
+    pub fn has_steady_state(&self) -> bool {
+        self.rows.iter().any(ThermalComponentRow::has_steady_state)
     }
 }
 
@@ -193,6 +273,149 @@ fn batch_temps(
     batch_temps_values(batch, values, component)
 }
 
+#[derive(Default)]
+struct SteadyExtras {
+    steady_temp_c: Option<f64>,
+    steady_power_w: Option<f64>,
+    steady_clock_mhz: Option<f64>,
+    tti_pct: Option<f64>,
+    ccd_delta_c: Option<f64>,
+}
+
+fn mean_finite(iter: impl Iterator<Item = f64>) -> Option<f64> {
+    let mut sum = 0.0_f64;
+    let mut n = 0_usize;
+    for v in iter {
+        if v.is_finite() {
+            sum += v;
+            n += 1;
+        }
+    }
+    (n > 0).then(|| sum / n as f64)
+}
+
+fn steady_tail_slice_timed(samples: &[TimedTelemetrySample]) -> &[TimedTelemetrySample] {
+    if samples.len() < 3 {
+        return &[];
+    }
+    if let (Some(first), Some(last)) = (samples[0].unix_ms, samples[samples.len() - 1].unix_ms)
+        && last > first
+    {
+        let cutoff = first + ((last - first) * 2) / 3;
+        if let Some(pos) = samples
+            .iter()
+            .position(|s| s.unix_ms.is_some_and(|t| t >= cutoff))
+        {
+            return &samples[pos..];
+        }
+    }
+    let first_ms = samples[0].sample.elapsed_ms;
+    let last_ms = samples[samples.len() - 1].sample.elapsed_ms;
+    if last_ms > first_ms {
+        let cutoff = first_ms + ((last_ms - first_ms) * 2) / 3;
+        if let Some(pos) = samples.iter().position(|s| s.sample.elapsed_ms >= cutoff) {
+            return &samples[pos..];
+        }
+    }
+    let tail_len = (samples.len() / 3).max(1);
+    &samples[samples.len() - tail_len..]
+}
+
+fn extract_batch_steady_extras_from_summary(
+    batch: &BenchmarkBatch,
+    component: SensorComponent,
+) -> SteadyExtras {
+    let want_sub = match component {
+        SensorComponent::Cpu => Subsystem::Cpu,
+        SensorComponent::Gpu => Subsystem::Gpu,
+    };
+    let mut t_vals = Vec::new();
+    let mut p_vals = Vec::new();
+    let mut c_vals = Vec::new();
+    let mut ccd_vals = Vec::new();
+    let mut tti_val: Option<f64> = None;
+
+    for res in &batch.results {
+        if res.subsystem == want_sub
+            && let Some(tti) = res.thermal_throttle_index_pct()
+        {
+            tti_val = Some(tti_val.map_or(tti, |cur| cur.max(tti)));
+        }
+        let Some(tel) = res.telemetry.as_ref() else {
+            continue;
+        };
+        match component {
+            SensorComponent::Cpu => {
+                if let Some(v) = tel.steady_cpu_temp_c {
+                    t_vals.push(v);
+                }
+                if let Some(v) = tel.steady_cpu_power_w {
+                    p_vals.push(v);
+                }
+                if let Some(v) = tel.steady_effective_clock_mhz {
+                    c_vals.push(v);
+                }
+                if let Some(v) = tel.ccd_temp_delta_c {
+                    ccd_vals.push(v);
+                }
+            }
+            SensorComponent::Gpu => {
+                if let Some(v) = tel.steady_gpu_temp_c {
+                    t_vals.push(v);
+                }
+                if let Some(v) = tel.steady_gpu_power_w {
+                    p_vals.push(v);
+                }
+                if let Some(v) = tel.steady_gpu_clock_mhz {
+                    c_vals.push(v);
+                }
+            }
+        }
+    }
+
+    SteadyExtras {
+        steady_temp_c: mean_finite(t_vals.into_iter()),
+        steady_power_w: mean_finite(p_vals.into_iter()),
+        steady_clock_mhz: mean_finite(c_vals.into_iter()),
+        tti_pct: tti_val,
+        ccd_delta_c: mean_finite(ccd_vals.into_iter()),
+    }
+}
+
+fn extract_steady_extras_from_samples<'a>(
+    batch: &BenchmarkBatch,
+    tail: impl Iterator<Item = &'a TelemetrySample> + Clone,
+    all_samples: impl Iterator<Item = &'a TelemetrySample>,
+    component: SensorComponent,
+) -> SteadyExtras {
+    let fallback = extract_batch_steady_extras_from_summary(batch, component);
+    let (stream_temp, stream_power, stream_clock) = match component {
+        SensorComponent::Cpu => (
+            mean_finite(tail.clone().filter_map(|s| s.cpu_temp_c)),
+            mean_finite(tail.clone().filter_map(|s| s.cpu_power_w)),
+            mean_finite(tail.filter_map(|s| s.cpu_effective_clock_mhz)),
+        ),
+        SensorComponent::Gpu => (
+            mean_finite(tail.clone().filter_map(|s| s.gpu_temp_c)),
+            mean_finite(tail.clone().filter_map(|s| s.gpu_power_w)),
+            mean_finite(tail.filter_map(|s| s.gpu_clock_mhz)),
+        ),
+    };
+    let stream_ccd = if component == SensorComponent::Cpu {
+        mean_finite(all_samples.filter_map(|s| s.ccd_temp_delta_c))
+    } else {
+        None
+    };
+
+    SteadyExtras {
+        steady_temp_c: stream_temp.or(fallback.steady_temp_c),
+        steady_power_w: stream_power.or(fallback.steady_power_w),
+        steady_clock_mhz: stream_clock.or(fallback.steady_clock_mhz),
+        tti_pct: fallback.tti_pct,
+        ccd_delta_c: stream_ccd.or(fallback.ccd_delta_c),
+    }
+}
+
 fn build_row_preparsed(
     streams: &[(&BenchmarkBatch, &[TimedTelemetrySample])],
     baseline_id: &str,
@@ -208,6 +431,13 @@ fn build_row_preparsed(
                 .filter_map(|s| metric.extract(&s.sample))
                 .collect();
             let (avg_c, peak_c, source) = batch_temps_values(batch, values, component);
+            let tail = steady_tail_slice_timed(samples);
+            let steady = extract_steady_extras_from_samples(
+                batch,
+                tail.iter().map(|t| &t.sample),
+                samples.iter().map(|t| &t.sample),
+                component,
+            );
             ThermalCell {
                 batch_id: batch.id.clone(),
                 batch_label: batch.label.clone(),
@@ -218,6 +448,15 @@ fn build_row_preparsed(
                 delta_avg_c: None,
                 is_baseline: batch.id == baseline_id,
                 source,
+                steady_temp_c: steady.steady_temp_c,
+                delta_steady_temp_c: None,
+                steady_power_w: steady.steady_power_w,
+                delta_steady_power_w: None,
+                steady_clock_mhz: steady.steady_clock_mhz,
+                delta_steady_clock_mhz: None,
+                tti_pct: steady.tti_pct,
+                delta_tti_pct: None,
+                ccd_delta_c: steady.ccd_delta_c,
             }
         })
         .collect();
@@ -234,6 +473,9 @@ fn build_row(
         .enumerate()
         .map(|(idx, &(batch, samples))| {
             let (avg_c, peak_c, source) = batch_temps(batch, samples, component);
+            let tail = steady_state_window_samples(samples);
+            let steady =
+                extract_steady_extras_from_samples(batch, tail.iter(), samples.iter(), component);
             ThermalCell {
                 batch_id: batch.id.clone(),
                 batch_label: batch.label.clone(),
@@ -244,6 +486,15 @@ fn build_row(
                 delta_avg_c: None,
                 is_baseline: batch.id == baseline_id,
                 source,
+                steady_temp_c: steady.steady_temp_c,
+                delta_steady_temp_c: None,
+                steady_power_w: steady.steady_power_w,
+                delta_steady_power_w: None,
+                steady_clock_mhz: steady.steady_clock_mhz,
+                delta_steady_clock_mhz: None,
+                tti_pct: steady.tti_pct,
+                delta_tti_pct: None,
+                ccd_delta_c: steady.ccd_delta_c,
             }
         })
         .collect();
@@ -251,17 +502,37 @@ fn build_row(
 }
 
 fn finalize_row(mut cells: Vec<ThermalCell>, component: SensorComponent) -> ThermalComponentRow {
-    let (base_peak, base_avg) = cells
-        .iter()
-        .find(|c| c.is_baseline)
-        .map(|c| (c.peak_c, c.avg_c))
-        .unwrap_or((None, None));
+    let (base_peak, base_avg, base_steady_temp, base_steady_power, base_steady_clock, base_tti) =
+        cells
+            .iter()
+            .find(|c| c.is_baseline)
+            .map(|c| {
+                (
+                    c.peak_c,
+                    c.avg_c,
+                    c.steady_temp_c,
+                    c.steady_power_w,
+                    c.steady_clock_mhz,
+                    c.tti_pct,
+                )
+            })
+            .unwrap_or((None, None, None, None, None, None));
     for cell in &mut cells {
         if cell.is_baseline {
             continue;
         }
         cell.delta_peak_c = cell.peak_c.zip(base_peak).map(|(v, b)| v - b);
         cell.delta_avg_c = cell.avg_c.zip(base_avg).map(|(v, b)| v - b);
+        cell.delta_steady_temp_c = cell.steady_temp_c.zip(base_steady_temp).map(|(v, b)| v - b);
+        cell.delta_steady_power_w = cell
+            .steady_power_w
+            .zip(base_steady_power)
+            .map(|(v, b)| v - b);
+        cell.delta_steady_clock_mhz = cell
+            .steady_clock_mhz
+            .zip(base_steady_clock)
+            .map(|(v, b)| v - b);
+        cell.delta_tti_pct = cell.tti_pct.zip(base_tti).map(|(v, b)| v - b);
     }
 
     let readings: Vec<f64> = cells
@@ -371,5 +642,59 @@ mod tests {
                 .iter()
                 .all(|c| c.delta_tone() == TooltipTone::Neutral)
         );
+    }
+
+    #[test]
+    fn computes_final_third_steady_state_temp_power_clock_and_deltas() {
+        let mut batches = sample_tuning_batches();
+        batches.truncate(2);
+        batches[0].results[0]
+            .extra_metrics
+            .insert("thermal_throttle_index_pct".into(), 4.0);
+        batches[1].results[0]
+            .extra_metrics
+            .insert("thermal_throttle_index_pct".into(), 1.5);
+
+        // 6 samples each: ramp up during first 4, steady equilibrium during final 2 (indices 4 & 5).
+        let mk_stream = |steady_t: f64, steady_w: f64, steady_clk: f64| -> Vec<TelemetrySample> {
+            (0..6)
+                .map(|i| {
+                    let is_tail = i >= 4;
+                    TelemetrySample {
+                        elapsed_ms: i * 500,
+                        cpu_temp_c: Some(if is_tail { steady_t } else { 70.0 }),
+                        cpu_power_w: Some(if is_tail { steady_w } else { 140.0 }),
+                        cpu_effective_clock_mhz: Some(if is_tail { steady_clk } else { 5200.0 }),
+                        ccd_temp_delta_c: Some(3.5),
+                        ..Default::default()
+                    }
+                })
+                .collect()
+        };
+        let s0 = mk_stream(94.8, 175.0, 4800.0);
+        let s1 = mk_stream(93.0, 200.0, 5020.0);
+        let refs: Vec<(&BenchmarkBatch, &[TelemetrySample])> =
+            vec![(&batches[0], &s0), (&batches[1], &s1)];
+
+        let model = build_thermal_comparison(&refs, &batches[0].id);
+        assert!(model.has_steady_state());
+        let cpu = model.row(SensorComponent::Cpu).expect("cpu row");
+        assert!(cpu.has_steady_state());
+        let base = &cpu.cells[0];
+        let tuned = &cpu.cells[1];
+        assert!((base.steady_temp_c.unwrap() - 94.8).abs() < 1e-9);
+        assert!((base.steady_power_w.unwrap() - 175.0).abs() < 1e-9);
+        assert!((base.steady_clock_mhz.unwrap() - 4800.0).abs() < 1e-9);
+        assert_eq!(base.tti_pct, Some(4.0));
+        assert_eq!(base.ccd_delta_c, Some(3.5));
+
+        assert!((tuned.steady_temp_c.unwrap() - 93.0).abs() < 1e-9);
+        assert!((tuned.delta_steady_temp_c.unwrap() - (-1.8)).abs() < 1e-9);
+        assert_eq!(tuned.steady_temp_tone(), TooltipTone::Positive);
+        assert!((tuned.delta_steady_power_w.unwrap() - 25.0).abs() < 1e-9);
+        assert!((tuned.delta_steady_clock_mhz.unwrap() - 220.0).abs() < 1e-9);
+        assert_eq!(tuned.steady_clock_tone(), TooltipTone::Positive);
+        assert!((tuned.delta_tti_pct.unwrap() - (-2.5)).abs() < 1e-9);
+        assert_eq!(tuned.tti_tone(), TooltipTone::Positive);
     }
 }

@@ -446,6 +446,115 @@ fn write_thermal_monitoring_html(html: &mut String, input: &ReportInput<'_>, lan
     }
     let _ = writeln!(html, "      </tbody></table></div>");
 
+    if thermal.has_steady_state() {
+        let _ = writeln!(
+            html,
+            r#"      <h3 style="margin:18px 0 10px;font-size:15px">{}</h3>"#,
+            escape_xml(tr(lang, "Steady-State Thermal Balance (Final 1/3)"))
+        );
+        let _ = writeln!(html, r#"      <div class="table-wrap"><table><thead><tr>"#);
+        for h in [
+            tr(lang, "Component"),
+            tr(lang, "Batch"),
+            tr(lang, "Steady Temp (°C)"),
+            tr(lang, "Steady Temp Delta"),
+            tr(lang, "Steady Power (W)"),
+            tr(lang, "Steady Power Delta"),
+            tr(lang, "Steady Eff. Clock (MHz)"),
+            tr(lang, "Clock Delta"),
+            tr(lang, "TTI (%)"),
+            tr(lang, "CCD Temp Delta"),
+        ] {
+            let _ = write!(html, "<th>{}</th>", escape_xml(h));
+        }
+        let _ = writeln!(html, "</tr></thead><tbody>");
+        for row in &thermal.rows {
+            if !row.has_steady_state() {
+                continue;
+            }
+            let comp = tr(lang, row.component.label());
+            for cell in &row.cells {
+                if !cell.has_steady_state() {
+                    continue;
+                }
+                let st = cell
+                    .steady_temp_c
+                    .map(|v| format!("{v:.1} °C"))
+                    .unwrap_or_else(|| "—".to_string());
+                let (st_d, st_cls) = if cell.is_baseline && cell.steady_temp_c.is_some() {
+                    (tr(lang, "Base").to_string(), "delta-base")
+                } else {
+                    match cell.delta_steady_temp_c {
+                        Some(d) if d < -THERMAL_NOISE_C => (format!("{d:+.1} °C"), "delta-pos"),
+                        Some(d) if d > THERMAL_NOISE_C => (format!("{d:+.1} °C"), "delta-neg"),
+                        Some(d) => (format!("{d:+.1} °C"), "delta-flat"),
+                        None => ("—".to_string(), "delta-flat"),
+                    }
+                };
+                let sp = cell
+                    .steady_power_w
+                    .map(|v| format!("{v:.1} W"))
+                    .unwrap_or_else(|| "—".to_string());
+                let sp_d = if cell.is_baseline && cell.steady_power_w.is_some() {
+                    tr(lang, "Base").to_string()
+                } else {
+                    cell.delta_steady_power_w
+                        .map(|d| format!("{d:+.1} W"))
+                        .unwrap_or_else(|| "—".to_string())
+                };
+                let sc = cell
+                    .steady_clock_mhz
+                    .map(|v| format!("{v:.0} MHz"))
+                    .unwrap_or_else(|| "—".to_string());
+                let (sc_d, sc_cls) = if cell.is_baseline && cell.steady_clock_mhz.is_some() {
+                    (tr(lang, "Base").to_string(), "delta-base")
+                } else {
+                    match cell.delta_steady_clock_mhz {
+                        Some(d) if d > crate::thermal::STEADY_CLOCK_NOISE_MHZ => {
+                            (format!("{d:+.0} MHz"), "delta-pos")
+                        }
+                        Some(d) if d < -crate::thermal::STEADY_CLOCK_NOISE_MHZ => {
+                            (format!("{d:+.0} MHz"), "delta-neg")
+                        }
+                        Some(d) => (format!("{d:+.0} MHz"), "delta-flat"),
+                        None => ("—".to_string(), "delta-flat"),
+                    }
+                };
+                let tti = cell
+                    .tti_pct
+                    .map(|v| format!("{v:.2}%"))
+                    .unwrap_or_else(|| "—".to_string());
+                let ccd = cell
+                    .ccd_delta_c
+                    .map(|v| format!("{v:.1} °C"))
+                    .unwrap_or_else(|| "—".to_string());
+                let base_badge = if cell.is_baseline {
+                    format!(
+                        r#" <span class="badge badge-base">{}</span>"#,
+                        escape_xml(tr(lang, "Base"))
+                    )
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(
+                    html,
+                    r#"        <tr><td><strong>{}</strong></td><td>{}{base_badge}</td><td class="num"><strong>{}</strong></td><td class="num {st_cls}">{}</td><td class="num">{}</td><td class="num">{}</td><td class="num">{}</td><td class="num {sc_cls}">{}</td><td class="num">{}</td><td class="num">{}</td></tr>"#,
+                    escape_xml(comp),
+                    escape_xml(&cell.batch_label),
+                    escape_xml(&st),
+                    escape_xml(&st_d),
+                    escape_xml(&sp),
+                    escape_xml(&sp_d),
+                    escape_xml(&sc),
+                    escape_xml(&sc_d),
+                    escape_xml(&tti),
+                    escape_xml(&ccd),
+                );
+            }
+        }
+        let _ = writeln!(html, "      </tbody></table></div>");
+    }
+
     if !missing_notes.is_empty() {
         let _ = writeln!(
             html,

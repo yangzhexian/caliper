@@ -9,7 +9,7 @@ use crate::telemetry_timeline::{
 };
 use caliper_core::{
     MAX_RUN_ROUNDS, MAX_STRESS_MINUTES, MIN_RUN_ROUNDS, MIN_STRESS_MINUTES, RunProfile,
-    RunStrategy, ScoreDirection, StressTarget, Subsystem, TelemetrySample,
+    RunStrategy, ScoreDirection, StressIntensity, StressTarget, Subsystem, TelemetrySample,
 };
 use std::collections::{BTreeMap, VecDeque};
 
@@ -579,6 +579,22 @@ pub fn stress_test_title(lang: Lang, target: StressTarget) -> String {
     trf(lang, "{0} stress test", &[&tr(lang, target.label())])
 }
 
+/// Localized dedicated stress-test title including optional CPU intensity tier.
+pub fn stress_test_title_with_intensity(
+    lang: Lang,
+    target: StressTarget,
+    intensity: Option<StressIntensity>,
+) -> String {
+    match intensity.filter(|_| target.includes_cpu()) {
+        Some(tier) => trf(
+            lang,
+            "{0} stress test ({1})",
+            &[&tr(lang, target.label()), &tr(lang, tier.label())],
+        ),
+        None => stress_test_title(lang, target),
+    }
+}
+
 /// Localized dedicated stress-test description with duration (`GPU stress test 10 min`).
 pub fn describe_stress_run(lang: Lang, target: StressTarget, duration_secs: u64) -> String {
     trf(
@@ -586,6 +602,27 @@ pub fn describe_stress_run(lang: Lang, target: StressTarget, duration_secs: u64)
         "{0} stress test {1} min",
         &[&tr(lang, target.label()), &duration_secs.div_ceil(60)],
     )
+}
+
+/// Localized dedicated stress-test description including CPU intensity tier and duration.
+pub fn describe_stress_run_with_intensity(
+    lang: Lang,
+    target: StressTarget,
+    intensity: Option<StressIntensity>,
+    duration_secs: u64,
+) -> String {
+    match intensity.filter(|_| target.includes_cpu()) {
+        Some(tier) => trf(
+            lang,
+            "{0} stress test ({1}) {2} min",
+            &[
+                &tr(lang, target.label()),
+                &tr(lang, tier.label()),
+                &duration_secs.div_ceil(60),
+            ],
+        ),
+        None => describe_stress_run(lang, target, duration_secs),
+    }
 }
 
 /// Short localized description of a persisted run profile for batch lists, or `None` for
@@ -596,7 +633,12 @@ pub fn describe_run_profile(lang: Lang, profile: Option<&RunProfile>) -> Option<
         "stress" => {
             let secs = p.target_duration_secs.unwrap_or(p.elapsed_secs);
             if let Some(target) = p.stress_target {
-                return Some(describe_stress_run(lang, target, secs));
+                return Some(describe_stress_run_with_intensity(
+                    lang,
+                    target,
+                    p.stress_intensity,
+                    secs,
+                ));
             }
             Some(trf(lang, "Stress test {0} min", &[&secs.div_ceil(60)]))
         }
@@ -891,6 +933,7 @@ mod tests {
             elapsed_secs: 1805,
             stopped_early: false,
             stress_target: None,
+            stress_intensity: None,
         };
         assert_eq!(
             describe_run_profile(Lang::Zh, Some(&stress)).as_deref(),
@@ -899,6 +942,7 @@ mod tests {
         let dedicated = RunProfile {
             target_duration_secs: Some(600),
             stress_target: Some(StressTarget::CpuGpu),
+            stress_intensity: None,
             ..stress.clone()
         };
         assert_eq!(
@@ -908,6 +952,20 @@ mod tests {
         assert_eq!(
             describe_run_profile(Lang::Zh, Some(&dedicated)).as_deref(),
             Some("CPU + GPU 压力测试 10 分钟")
+        );
+        let max_cpu = RunProfile {
+            target_duration_secs: Some(600),
+            stress_target: Some(StressTarget::Cpu),
+            stress_intensity: Some(StressIntensity::Maximum),
+            ..stress.clone()
+        };
+        assert_eq!(
+            describe_run_profile(Lang::En, Some(&max_cpu)).as_deref(),
+            Some("CPU stress test (Maximum burn) 10 min")
+        );
+        assert_eq!(
+            describe_run_profile(Lang::Zh, Some(&max_cpu)).as_deref(),
+            Some("CPU 压力测试（极限拷机）10 分钟")
         );
         assert_eq!(
             stress_test_title(Lang::Zh, StressTarget::Gpu),

@@ -420,8 +420,14 @@ pub(crate) fn resolve_generated_at(options: &ReportOptions) -> String {
 }
 
 pub(crate) fn batch_display_scenario_localized(batch: &BenchmarkBatch, lang: Lang) -> String {
-    if let Some(target) = batch.run_profile.as_ref().and_then(|p| p.stress_target) {
-        return crate::dashboard::stress_test_title(lang, target);
+    if let Some(profile) = batch.run_profile.as_ref()
+        && let Some(target) = profile.stress_target
+    {
+        return crate::dashboard::stress_test_title_with_intensity(
+            lang,
+            target,
+            profile.stress_intensity,
+        );
     }
     if let Some(name) = batch
         .preset_name
@@ -864,9 +870,9 @@ mod tests {
         assert_eq!(&bytes_zh[0..3], b"\xEF\xBB\xBF", "UTF-8 BOM required");
         let text_zh = std::str::from_utf8(&bytes_zh[3..]).expect("valid utf-8");
         let first_line = text_zh.lines().next().expect("header line");
-        assert_eq!(first_line.split(',').count(), 26);
+        assert_eq!(first_line.split(',').count(), 33);
         assert!(first_line.starts_with("批次 ID,批次名称,是否基准"));
-        assert!(first_line.ends_with("GPU 平均温度（°C）"));
+        assert!(first_line.ends_with("吞吐衰减率（%）"));
         assert!(!first_line.contains("主板"));
         assert!(text_zh.contains("\"BIOS \"\"1402\"\", EXPO 6000\nPTM7950\""));
         assert!(text_zh.contains("\r\n"));
@@ -883,16 +889,23 @@ mod tests {
         assert_ne!(&bytes_en[0..3], b"\xEF\xBB\xBF");
         let text_en = std::str::from_utf8(&bytes_en).expect("valid utf-8");
         let en_header = text_en.lines().next().expect("en header");
-        assert_eq!(en_header.split(',').count(), 26);
+        assert_eq!(en_header.split(',').count(), 33);
         assert!(en_header.starts_with("batch_id,batch_label,is_baseline,scenario"));
-        assert!(en_header.ends_with("gpu_avg_temp_c"));
+        assert!(en_header.ends_with("thermal_throttle_index_pct"));
         assert!(!en_header.contains("board_"));
-        // Verify trailing hardware temperature columns are populated from stream/summary data.
+        // Verify hardware temperature and steady-state columns are populated from stream/summary data.
         let sample_row = text_en.lines().nth(1).expect("first data row");
-        let last_col = sample_row.rsplit(',').next().unwrap_or("");
+        let cols: Vec<&str> = sample_row.split(',').collect();
+        assert_eq!(cols.len(), 33);
         assert!(
-            last_col.parse::<f64>().is_ok(),
-            "expected numeric gpu_avg_temp_c in CSV row, got '{last_col}'"
+            cols[25].parse::<f64>().is_ok(),
+            "expected numeric gpu_avg_temp_c in CSV row, got '{}'",
+            cols[25]
+        );
+        assert!(
+            cols[26].parse::<f64>().is_ok(),
+            "expected numeric steady_temp_c in CSV row, got '{}'",
+            cols[26]
         );
     }
 

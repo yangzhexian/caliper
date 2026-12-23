@@ -18,7 +18,14 @@ pub struct BatchFilterQuery {
 /// Stable grouping key for a batch's scenario: the custom preset name when present, otherwise
 /// the built-in scenario id.
 pub fn batch_scenario_key(batch: &BenchmarkBatch) -> String {
-    if let Some(target) = batch.run_profile.as_ref().and_then(|p| p.stress_target) {
+    if let Some(profile) = batch.run_profile.as_ref()
+        && let Some(target) = profile.stress_target
+    {
+        if target.includes_cpu()
+            && let Some(intensity) = profile.stress_intensity
+        {
+            return format!("stress:{}:{}", target.as_str(), intensity.as_str());
+        }
         return format!("stress:{}", target.as_str());
     }
     batch.display_scenario().to_string()

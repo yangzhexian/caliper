@@ -9,7 +9,7 @@ use caliper_core::{Significance, Subsystem};
 
 const UTF8_BOM: &[u8; 3] = b"\xEF\xBB\xBF";
 
-const CSV_HEADERS_EN: [&str; 26] = [
+const CSV_HEADERS_EN: [&str; 33] = [
     "batch_id",
     "batch_label",
     "is_baseline",
@@ -36,9 +36,16 @@ const CSV_HEADERS_EN: [&str; 26] = [
     "cpu_avg_temp_c",
     "gpu_peak_temp_c",
     "gpu_avg_temp_c",
+    "steady_temp_c",
+    "steady_temp_delta_c",
+    "steady_power_w",
+    "steady_power_delta_w",
+    "steady_effective_clock_mhz",
+    "steady_effective_clock_delta_mhz",
+    "thermal_throttle_index_pct",
 ];
 
-const CSV_HEADERS_ZH: [&str; 26] = [
+const CSV_HEADERS_ZH: [&str; 33] = [
     "批次 ID",
     "批次名称",
     "是否基准",
@@ -65,6 +72,13 @@ const CSV_HEADERS_ZH: [&str; 26] = [
     "CPU 平均温度（°C）",
     "GPU 峰值温度（°C）",
     "GPU 平均温度（°C）",
+    "稳态均温（°C）",
+    "稳态温差（°C）",
+    "稳态功耗（W）",
+    "稳态功耗差（W）",
+    "稳态有效频率（MHz）",
+    "稳态频率差（MHz）",
+    "吞吐衰减率（%）",
 ];
 
 pub(crate) fn render_csv(input: &ReportInput<'_>, options: &ReportOptions) -> Vec<u8> {
@@ -174,7 +188,45 @@ pub(crate) fn render_csv(input: &ReportInput<'_>, options: &ReportOptions) -> Ve
                     .or_else(|| gpu_cell.and_then(|c| c.avg_c)),
             );
 
-            let fields: [&str; 26] = [
+            let comp_cell = match row.subsystem {
+                Subsystem::Gpu => gpu_cell,
+                _ => cpu_cell,
+            };
+            let steady_temp = fmt_temp(
+                bar.steady_temp_c
+                    .or_else(|| comp_cell.and_then(|c| c.steady_temp_c)),
+            );
+            let steady_temp_delta = fmt_temp(
+                bar.steady_temp_delta_c
+                    .or_else(|| comp_cell.and_then(|c| c.delta_steady_temp_c)),
+            );
+            let steady_power = bar
+                .steady_power_w
+                .or_else(|| comp_cell.and_then(|c| c.steady_power_w))
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_default();
+            let steady_power_delta = bar
+                .steady_power_delta_w
+                .or_else(|| comp_cell.and_then(|c| c.delta_steady_power_w))
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_default();
+            let steady_clock = bar
+                .steady_effective_clock_mhz
+                .or_else(|| comp_cell.and_then(|c| c.steady_clock_mhz))
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_default();
+            let steady_clock_delta = bar
+                .steady_effective_clock_delta_mhz
+                .or_else(|| comp_cell.and_then(|c| c.delta_steady_clock_mhz))
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_default();
+            let tti_pct = bar
+                .thermal_throttle_index_pct
+                .or_else(|| comp_cell.and_then(|c| c.tti_pct))
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_default();
+
+            let fields: [&str; 33] = [
                 &bar.batch_id,
                 &bar.batch_label,
                 is_base_str,
@@ -201,6 +253,13 @@ pub(crate) fn render_csv(input: &ReportInput<'_>, options: &ReportOptions) -> Ve
                 &cpu_avg,
                 &gpu_peak,
                 &gpu_avg,
+                &steady_temp,
+                &steady_temp_delta,
+                &steady_power,
+                &steady_power_delta,
+                &steady_clock,
+                &steady_clock_delta,
+                &tti_pct,
             ];
             write_csv_row(&mut text, &fields);
         }

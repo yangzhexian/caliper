@@ -339,6 +339,100 @@ fn write_thermal_monitoring_section(out: &mut String, input: &ReportInput<'_>, l
         }
     }
     out.push('\n');
+    if thermal.has_steady_state() {
+        let _ = writeln!(
+            out,
+            "### {}\n",
+            tr(lang, "Steady-State Thermal Balance (Final 1/3)")
+        );
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            tr(lang, "Component"),
+            tr(lang, "Batch"),
+            tr(lang, "Steady Temp (°C)"),
+            tr(lang, "Steady Temp Delta"),
+            tr(lang, "Steady Power (W)"),
+            tr(lang, "Steady Power Delta"),
+            tr(lang, "Steady Eff. Clock (MHz)"),
+            tr(lang, "Clock Delta"),
+            tr(lang, "TTI (%)"),
+            tr(lang, "CCD Temp Delta")
+        );
+        let _ = writeln!(
+            out,
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        );
+        for row in &thermal.rows {
+            if !row.has_steady_state() {
+                continue;
+            }
+            let comp = escape_md_cell(tr(lang, row.component.label()));
+            for cell in &row.cells {
+                if !cell.has_steady_state() {
+                    continue;
+                }
+                let batch_label = if cell.is_baseline {
+                    format!("**{}**", escape_md_cell(&cell.batch_label))
+                } else {
+                    escape_md_cell(&cell.batch_label)
+                };
+                let st = cell
+                    .steady_temp_c
+                    .map(|v| format!("{v:.1} °C"))
+                    .unwrap_or_else(|| "—".to_string());
+                let st_d = if cell.is_baseline && cell.steady_temp_c.is_some() {
+                    tr(lang, "Base").to_string()
+                } else {
+                    match cell.delta_steady_temp_c {
+                        Some(d) if d < -THERMAL_NOISE_C => format!("**{d:+.1} °C**"),
+                        Some(d) => format!("{d:+.1} °C"),
+                        None => "—".to_string(),
+                    }
+                };
+                let sp = cell
+                    .steady_power_w
+                    .map(|v| format!("{v:.1} W"))
+                    .unwrap_or_else(|| "—".to_string());
+                let sp_d = if cell.is_baseline && cell.steady_power_w.is_some() {
+                    tr(lang, "Base").to_string()
+                } else {
+                    cell.delta_steady_power_w
+                        .map(|d| format!("{d:+.1} W"))
+                        .unwrap_or_else(|| "—".to_string())
+                };
+                let sc = cell
+                    .steady_clock_mhz
+                    .map(|v| format!("{v:.0} MHz"))
+                    .unwrap_or_else(|| "—".to_string());
+                let sc_d = if cell.is_baseline && cell.steady_clock_mhz.is_some() {
+                    tr(lang, "Base").to_string()
+                } else {
+                    match cell.delta_steady_clock_mhz {
+                        Some(d) if d > crate::thermal::STEADY_CLOCK_NOISE_MHZ => {
+                            format!("**{d:+.0} MHz**")
+                        }
+                        Some(d) => format!("{d:+.0} MHz"),
+                        None => "—".to_string(),
+                    }
+                };
+                let tti = cell
+                    .tti_pct
+                    .map(|v| format!("{v:.2}%"))
+                    .unwrap_or_else(|| "—".to_string());
+                let ccd = cell
+                    .ccd_delta_c
+                    .map(|v| format!("{v:.1} °C"))
+                    .unwrap_or_else(|| "—".to_string());
+                let _ = writeln!(
+                    out,
+                    "| {comp} | {batch_label} | {st} | {st_d} | {sp} | {sp_d} | {sc} | {sc_d} | {tti} | {ccd} |"
+                );
+            }
+        }
+        out.push('\n');
+    }
+
     for (comp, hint) in missing_notes {
         let _ = writeln!(out, "> **{comp}**: {hint}");
     }
