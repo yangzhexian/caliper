@@ -10,9 +10,9 @@ use crate::ui::{Lang, t, tf};
 use caliper_core::{
     AppConfig, BatchStore, BenchmarkBatch, ComparisonReport, CustomPreset, DEFAULT_STRESS_MINUTES,
     DataDirSource, HardwareFingerprint, LanguagePreference, PresetStore, RunStrategy, ScenarioId,
-    ScenarioWorkloadWeight, StressTarget, TelemetrySample, ThemePreference, compare_batches,
-    count_batch_files, import_legacy_batches, legacy_data_dir, load_app_config, resolve_data_dir,
-    save_app_config,
+    ScenarioWorkloadWeight, StressIntensity, StressTarget, TelemetrySample, ThemePreference,
+    compare_batches, count_batch_files, import_legacy_batches, legacy_data_dir, load_app_config,
+    resolve_data_dir, save_app_config,
 };
 use caliper_telemetry::{
     ARGUS_HIST_SOURCE, CorrelateOptions, ElevationError, PAWNIO_DOWNLOAD_URL, PawnIoStatus,
@@ -35,8 +35,8 @@ use caliper_view_logic::{
     build_stable_grouped_bar_chart, build_telemetry_timeline_chart_preparsed,
     build_thermal_comparison_preparsed, collect_unique_tags, compute_dashboard_progress,
     compute_plot_height, compute_radar_layout, current_export_timestamp_utc, default_export_target,
-    describe_run_strategy, describe_stress_run, equalize_preset_weights, export_format,
-    export_markdown, format_tags, list_curve_workloads, list_scatter_workloads,
+    describe_run_strategy, describe_stress_run_with_intensity, equalize_preset_weights,
+    export_format, export_markdown, format_tags, list_curve_workloads, list_scatter_workloads,
     live_buffer_from_stream, live_readings, metric_available_preparsed, normalize_optional_setting,
     page_content_width, parse_cooldown_ms, parse_rounds_input, parse_stress_minutes_input,
     parse_tags, pick_quick_compare_baseline, preparse_telemetry_stream, resolve_batch_label,
@@ -216,6 +216,7 @@ struct SmokeStep {
     trend_kind: TrendKind,
     run_mode: RunModeChoice,
     stress_target: StressTarget,
+    stress_intensity: StressIntensity,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -351,6 +352,7 @@ pub struct CaliperApp {
     pub notes_input: Entity<InputState>,
     pub run_mode: RunModeChoice,
     pub stress_target: StressTarget,
+    pub stress_intensity: StressIntensity,
     pub rounds_input: Entity<InputState>,
     pub stress_minutes_input: Entity<InputState>,
     pub run_mode_error: Option<&'static str>,
@@ -364,6 +366,7 @@ pub struct CaliperApp {
     pub run_current_workload: Option<String>,
     pub run_strategy: RunStrategy,
     pub active_stress_target: Option<StressTarget>,
+    pub active_stress_intensity: Option<StressIntensity>,
     pub stress_status: Option<StressProgress>,
     pub run_title: String,
     pub run_telemetry_active: bool,
@@ -621,6 +624,7 @@ impl CaliperApp {
             tags_input,
             notes_input,
             stress_target: StressTarget::Cpu,
+            stress_intensity: StressIntensity::Standard,
             rounds_input,
             stress_minutes_input,
             run_mode_error: None,
@@ -633,6 +637,7 @@ impl CaliperApp {
             run_current_workload: None,
             run_strategy: RunStrategy::Standard,
             active_stress_target: None,
+            active_stress_intensity: None,
             stress_status: None,
             run_title: String::new(),
             run_telemetry_active: false,
@@ -1258,7 +1263,7 @@ impl CaliperApp {
                 .run_strategy
                 .stress_duration_secs()
                 .unwrap_or(DEFAULT_STRESS_MINUTES * 60);
-            describe_stress_run(lang, target, secs)
+            describe_stress_run_with_intensity(lang, target, self.active_stress_intensity, secs)
         } else {
             let preset_iters = self
                 .selected_preset_id
@@ -1771,6 +1776,14 @@ impl CaliperApp {
     pub fn set_stress_target(&mut self, target: StressTarget, cx: &mut Context<Self>) {
         if !self.is_running {
             self.stress_target = target;
+            self.run_mode_error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn set_stress_intensity(&mut self, intensity: StressIntensity, cx: &mut Context<Self>) {
+        if !self.is_running {
+            self.stress_intensity = intensity;
             self.run_mode_error = None;
             cx.notify();
         }
@@ -2473,6 +2486,7 @@ impl CaliperApp {
                     app.selected_preset_id = app.custom_presets.first().map(|p| p.id.clone());
                     app.run_mode = step.run_mode;
                     app.stress_target = step.stress_target;
+                    app.stress_intensity = step.stress_intensity;
                     app.compare_chart_mode = step.mode;
                     app.compare_metric = step.compare_metric;
                     app.trend_kind = step.trend_kind;
@@ -2551,8 +2565,10 @@ impl CaliperApp {
                 self.run_completed = finished;
                 self.run_strategy = RunStrategy::stress_minutes(DEFAULT_STRESS_MINUTES);
                 self.active_stress_target = Some(StressTarget::CpuGpu);
+                self.active_stress_intensity = Some(StressIntensity::Maximum);
                 self.stress_status = Some(StressProgress {
                     target: StressTarget::CpuGpu,
+                    intensity: Some(StressIntensity::Maximum),
                     elapsed_ms: if finished { 600_000 } else { 254_000 },
                     duration_ms: 600_000,
                     cpu_gflops: Some(1548.6),
@@ -2878,65 +2894,81 @@ impl CaliperApp {
         let notes = self.notes_input.read(cx).value().trim().to_string();
         let tags = parse_tags(&raw_tags);
 
-        let (target, fallback_label, run_config, run_total, initial_wl, stress_target) =
-            if self.run_mode == RunModeChoice::Stress {
-                let duration_secs = strategy
-                    .stress_duration_secs()
-                    .unwrap_or(DEFAULT_STRESS_MINUTES * 60);
-                let st = self.stress_target;
-                let fallback = describe_stress_run(self.lang, st, duration_secs);
-                let cfg = RunConfig {
-                    storage_dir: self.config.storage_dir.as_ref().map(PathBuf::from),
-                    gpu_adapter_filter: self.config.gpu_adapter_filter.clone(),
-                    ..RunConfig::default()
-                };
-                (
-                    RunTarget::Stress {
-                        target: st,
-                        duration_secs,
-                    },
-                    fallback,
-                    cfg,
-                    1_usize,
-                    Some(st.progress_workload_id().to_string()),
-                    Some(st),
-                )
-            } else {
-                let Some(preset) = self
-                    .selected_preset_id
-                    .as_ref()
-                    .and_then(|pid| self.custom_presets.iter().find(|p| p.id == *pid))
-                    .cloned()
-                else {
-                    self.run_notices =
-                        vec![Notice::warning("Select or create a preset first.", vec![])];
-                    cx.notify();
-                    return;
-                };
-                let title = preset.name.clone();
-                let fallback = match strategy {
-                    RunStrategy::Quick => tf(self.lang, "{0} (Quick)", &[&title]),
-                    _ => title,
-                };
-                let cfg = RunConfig {
-                    iterations: preset.default_iterations.clamp(1, 20),
-                    quick: false,
-                    cooldown_ms: preset.cooldown_ms,
-                    threads_override: None,
-                    soak_duration_secs: preset.soak_duration_secs,
-                    storage_dir: self.config.storage_dir.as_ref().map(PathBuf::from),
-                    gpu_adapter_filter: self.config.gpu_adapter_filter.clone(),
-                };
-                let total = preset.workloads.len();
-                (
-                    RunTarget::CustomPreset(preset),
-                    fallback,
-                    cfg,
-                    total,
-                    None,
-                    None,
-                )
+        let (
+            target,
+            fallback_label,
+            run_config,
+            run_total,
+            initial_wl,
+            stress_target,
+            stress_intensity,
+        ) = if self.run_mode == RunModeChoice::Stress {
+            let duration_secs = strategy
+                .stress_duration_secs()
+                .unwrap_or(DEFAULT_STRESS_MINUTES * 60);
+            let st = self.stress_target;
+            let intensity = self.stress_intensity;
+            let active_intensity = st.includes_cpu().then_some(intensity);
+            let fallback =
+                describe_stress_run_with_intensity(self.lang, st, active_intensity, duration_secs);
+            let cfg = RunConfig {
+                storage_dir: self.config.storage_dir.as_ref().map(PathBuf::from),
+                gpu_adapter_filter: self.config.gpu_adapter_filter.clone(),
+                ..RunConfig::default()
             };
+            (
+                RunTarget::Stress {
+                    target: st,
+                    intensity,
+                    duration_secs,
+                },
+                fallback,
+                cfg,
+                1_usize,
+                Some(
+                    st.progress_workload_id_with_intensity(intensity)
+                        .to_string(),
+                ),
+                Some(st),
+                active_intensity,
+            )
+        } else {
+            let Some(preset) = self
+                .selected_preset_id
+                .as_ref()
+                .and_then(|pid| self.custom_presets.iter().find(|p| p.id == *pid))
+                .cloned()
+            else {
+                self.run_notices =
+                    vec![Notice::warning("Select or create a preset first.", vec![])];
+                cx.notify();
+                return;
+            };
+            let title = preset.name.clone();
+            let fallback = match strategy {
+                RunStrategy::Quick => tf(self.lang, "{0} (Quick)", &[&title]),
+                _ => title,
+            };
+            let cfg = RunConfig {
+                iterations: preset.default_iterations.clamp(1, 20),
+                quick: false,
+                cooldown_ms: preset.cooldown_ms,
+                threads_override: None,
+                soak_duration_secs: preset.soak_duration_secs,
+                storage_dir: self.config.storage_dir.as_ref().map(PathBuf::from),
+                gpu_adapter_filter: self.config.gpu_adapter_filter.clone(),
+            };
+            let total = preset.workloads.len();
+            (
+                RunTarget::CustomPreset(preset),
+                fallback,
+                cfg,
+                total,
+                None,
+                None,
+                None,
+            )
+        };
 
         let label = resolve_batch_label(&raw_label, &fallback_label, false);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2949,6 +2981,7 @@ impl CaliperApp {
         self.run_current_workload = initial_wl;
         self.run_strategy = strategy;
         self.active_stress_target = stress_target;
+        self.active_stress_intensity = stress_intensity;
         self.stress_status = None;
         self.run_title = label.clone();
         self.run_telemetry_active = self.run_enable_telemetry;
@@ -3625,19 +3658,26 @@ fn build_smoke_walkthrough_steps() -> Vec<SmokeStep> {
                 trend_kind: TrendKind::Scores,
                 run_mode: RunModeChoice::Standard,
                 stress_target: StressTarget::Cpu,
+                stress_intensity: StressIntensity::Standard,
             };
             let compare = |mode: CompareChartMode| SmokeStep {
                 tab: ActiveTab::Compare,
                 mode,
                 ..base.clone()
             };
-            // Run setup: preset list with every run mode + dedicated stress targets, then empty.
+            // Run setup: preset list with every run mode + dedicated stress targets & intensities, then empty.
             for run_mode in RunModeChoice::ALL {
                 steps.push(SmokeStep {
                     run_mode,
                     ..base.clone()
                 });
             }
+            steps.push(SmokeStep {
+                run_mode: RunModeChoice::Stress,
+                stress_target: StressTarget::Cpu,
+                stress_intensity: StressIntensity::Maximum,
+                ..base.clone()
+            });
             for target in [StressTarget::Gpu, StressTarget::CpuGpu] {
                 steps.push(SmokeStep {
                     run_mode: RunModeChoice::Stress,
@@ -3808,6 +3848,7 @@ fn smoke_demo_batches(samples: &[BenchmarkBatch]) -> Vec<BenchmarkBatch> {
                 elapsed_secs: 602,
                 stopped_early: false,
                 stress_target: Some(StressTarget::CpuGpu),
+                stress_intensity: Some(StressIntensity::Maximum),
             }),
         ),
     ];

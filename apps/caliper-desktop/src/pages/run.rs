@@ -2,7 +2,7 @@ use crate::app::{CaliperApp, NoticeTone, ROUNDS_PRESETS, RunModeChoice};
 use crate::ui::{
     Lang, SegmentItem, caption, card, chip, divider, field, page, page_header, segmented, t, tf,
 };
-use caliper_core::{CustomPreset, STRESS_MINUTE_PRESETS, StressTarget};
+use caliper_core::{CustomPreset, STRESS_MINUTE_PRESETS, StressIntensity, StressTarget};
 use caliper_view_logic::format_preset_subtitle;
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::Input;
@@ -82,6 +82,19 @@ fn stress_target_description(lang: Lang, target: StressTarget) -> &'static str {
         StressTarget::CpuGpu => t(
             lang,
             "CPU and GPU at full load together for worst-case heat and power.",
+        ),
+    }
+}
+
+fn stress_intensity_description(lang: Lang, intensity: StressIntensity) -> &'static str {
+    match intensity {
+        StressIntensity::Standard => t(
+            lang,
+            "Heavy AVX2 all-core load for cooler, thermal paste, and fan-curve comparisons.",
+        ),
+        StressIntensity::Maximum => t(
+            lang,
+            "Widest SIMD (AVX-512) FMA burn to saturate PPT limits and validate overclock stability.",
         ),
     }
 }
@@ -178,25 +191,90 @@ fn render_stress_setup_card(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> i
     let mut body = card(cx)
         .gap_3()
         .child(caption(t(lang, "Stress target"), cx))
-        .child(targets)
-        .child(divider(cx))
-        .child(
-            div()
+        .child(targets);
+
+    if app.stress_target.includes_cpu() {
+        let mut tiers = div().h_flex().flex_wrap().gap_2p5().w_full();
+        for (idx, tier) in StressIntensity::ALL.into_iter().enumerate() {
+            let selected = app.stress_intensity == tier;
+            let radio = div()
+                .flex_none()
+                .size(px(14.0))
+                .rounded_full()
+                .border_1()
+                .border_color(if selected { primary } else { border })
                 .h_flex()
-                .flex_wrap()
-                .items_end()
-                .gap_3()
+                .items_center()
+                .justify_center()
+                .when(selected, |d| {
+                    d.child(div().size(px(6.0)).rounded_full().bg(primary))
+                });
+
+            let mut tile = div()
+                .id(("stress-intensity-card", idx))
+                .v_flex()
+                .flex_1()
+                .min_w(px(240.0))
+                .gap_1()
+                .px_3p5()
+                .py_2p5()
+                .rounded_md()
+                .border_1()
                 .child(
-                    div().w(px(140.0)).child(field(
-                        t(lang, "Duration (min)"),
-                        Input::new(&app.stress_minutes_input)
-                            .small()
-                            .disabled(disabled),
-                        cx,
-                    )),
+                    div().h_flex().items_center().gap_2().child(radio).child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(fg)
+                            .child(t(lang, tier.label())),
+                    ),
                 )
-                .child(quick_chips),
-        );
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(stress_intensity_description(lang, tier)),
+                );
+
+            if !disabled {
+                tile = tile
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_stress_intensity(tier, cx);
+                    }));
+            }
+            let styled = if selected {
+                tile.bg(primary.opacity(0.08))
+                    .border_color(primary.opacity(0.55))
+            } else {
+                tile.border_color(border.opacity(0.65))
+                    .hover(move |s| s.bg(hover_bg))
+            };
+            tiers = tiers.child(styled);
+        }
+        body = body
+            .child(divider(cx))
+            .child(caption(t(lang, "CPU intensity"), cx))
+            .child(tiers);
+    }
+
+    body = body.child(divider(cx)).child(
+        div()
+            .h_flex()
+            .flex_wrap()
+            .items_end()
+            .gap_3()
+            .child(
+                div().w(px(140.0)).child(field(
+                    t(lang, "Duration (min)"),
+                    Input::new(&app.stress_minutes_input)
+                        .small()
+                        .disabled(disabled),
+                    cx,
+                )),
+            )
+            .child(quick_chips),
+    );
 
     if let Some(err_key) = app.run_mode_error {
         body = body.child(

@@ -95,6 +95,12 @@ fn render_thermal_comparison_card(
         body = body.child(render_component_row(lang, row, idx, cx));
     }
 
+    if model.has_steady_state() {
+        body = body
+            .child(divider(cx))
+            .child(render_steady_state_table(lang, model, cx));
+    }
+
     if let Some(btn) = elevate_btn {
         let hint_text = if matches!(
             app.pawnio_status,
@@ -166,6 +172,202 @@ fn render_component_row(
         ));
     }
     section
+}
+
+fn render_steady_state_table(
+    lang: Lang,
+    model: &ThermalComparisonModel,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let header = div()
+        .h_flex()
+        .flex_wrap()
+        .items_baseline()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .text_xs()
+                .font_semibold()
+                .text_color(theme.foreground)
+                .child(t(lang, "Steady-State Thermal Balance (Final 1/3)")),
+        )
+        .child(caption(
+            t(
+                lang,
+                "Final-1/3 thermal equilibrium metrics separate cooler and undervolt gains even at a 95 °C thermal wall.",
+            ),
+            cx,
+        ));
+
+    let mut out = div().v_flex().gap_2().pt_1().child(header);
+    for (r_idx, row) in model.rows.iter().enumerate() {
+        if !row.has_steady_state() {
+            continue;
+        }
+        let is_cpu = row.component == caliper_view_logic::SensorComponent::Cpu;
+        let clk_col_title = if is_cpu {
+            t(lang, "Steady eff. clock")
+        } else {
+            t(lang, "Steady clock")
+        };
+
+        let col_hdr = |label: &'static str, w: f32| {
+            div()
+                .flex_none()
+                .w(px(w))
+                .text_right()
+                .text_size(px(11.0))
+                .text_color(theme.muted_foreground)
+                .child(label)
+        };
+        let mut tbl = div().v_flex().gap_1().child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .px_1p5()
+                .py_1()
+                .rounded(px(4.0))
+                .bg(theme.muted.opacity(0.35))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(140.0))
+                        .text_size(px(11.0))
+                        .font_medium()
+                        .text_color(theme.foreground)
+                        .child(t(lang, row.component.label())),
+                )
+                .child(col_hdr(t(lang, "Steady temp"), 116.0))
+                .child(col_hdr(t(lang, "Steady power"), 114.0))
+                .child(col_hdr(clk_col_title, 128.0))
+                .child(col_hdr(t(lang, "TTI (%)"), 86.0))
+                .child(col_hdr(t(lang, "CCD Delta"), 64.0)),
+        );
+
+        for (c_idx, cell) in row.cells.iter().enumerate() {
+            if !cell.has_steady_state() {
+                continue;
+            }
+            let temp_val = cell
+                .steady_temp_c
+                .map_or_else(|| "—".to_string(), |v| format!("{v:.1} °C"));
+            let temp_delta = if cell.is_baseline && cell.steady_temp_c.is_some() {
+                Some((t(lang, "Base").to_string(), theme.info))
+            } else {
+                cell.delta_steady_temp_c
+                    .map(|d| (format!("{d:+.1}"), tone_color(cell.steady_temp_tone(), cx)))
+            };
+
+            let power_val = cell
+                .steady_power_w
+                .map_or_else(|| "—".to_string(), |v| format!("{v:.1} W"));
+            let power_delta = if cell.is_baseline && cell.steady_power_w.is_some() {
+                Some((t(lang, "Base").to_string(), theme.info))
+            } else {
+                cell.delta_steady_power_w
+                    .map(|d| (format!("{d:+.1}"), theme.muted_foreground))
+            };
+
+            let clk_val = cell
+                .steady_clock_mhz
+                .map_or_else(|| "—".to_string(), |v| format!("{v:.0} MHz"));
+            let clk_delta = if cell.is_baseline && cell.steady_clock_mhz.is_some() {
+                Some((t(lang, "Base").to_string(), theme.info))
+            } else {
+                cell.delta_steady_clock_mhz
+                    .map(|d| (format!("{d:+.0}"), tone_color(cell.steady_clock_tone(), cx)))
+            };
+
+            let tti_val = cell
+                .tti_pct
+                .map_or_else(|| "—".to_string(), |v| format!("{v:.2}%"));
+            let tti_delta = if cell.is_baseline && cell.tti_pct.is_some() {
+                Some((t(lang, "Base").to_string(), theme.info))
+            } else {
+                cell.delta_tti_pct
+                    .map(|d| (format!("{d:+.2}"), tone_color(cell.tti_tone(), cx)))
+            };
+
+            let ccd_val = cell
+                .ccd_delta_c
+                .map_or_else(|| "—".to_string(), |v| format!("{v:.1} °C"));
+
+            let metric_cell = |val: String, delta: Option<(String, Hsla)>, w: f32| {
+                let mut el = div()
+                    .h_flex()
+                    .flex_none()
+                    .w(px(w))
+                    .items_baseline()
+                    .justify_end()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(theme.foreground)
+                            .child(val),
+                    );
+                if let Some((d_txt, d_col)) = delta {
+                    el = el.child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_medium()
+                            .text_color(d_col)
+                            .child(d_txt),
+                    );
+                }
+                el
+            };
+
+            let hover_bg = theme.muted.opacity(0.28);
+            tbl = tbl.child(
+                div()
+                    .id(("steady-row", r_idx * 16 + c_idx))
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px_1p5()
+                    .h(px(24.0))
+                    .rounded(px(4.0))
+                    .hover(move |s| s.bg(hover_bg))
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_1()
+                            .min_w(px(140.0))
+                            .items_center()
+                            .gap_2()
+                            .child(swatch(cell.color_hex, 7.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(ellipsize(&cell.batch_label, 24)),
+                            ),
+                    )
+                    .child(metric_cell(temp_val, temp_delta, 116.0))
+                    .child(metric_cell(power_val, power_delta, 114.0))
+                    .child(metric_cell(clk_val, clk_delta, 128.0))
+                    .child(metric_cell(tti_val, tti_delta, 86.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(64.0))
+                            .text_right()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(ccd_val),
+                    ),
+            );
+        }
+        out = out.child(tbl);
+    }
+    out
 }
 
 fn render_thermal_cell(

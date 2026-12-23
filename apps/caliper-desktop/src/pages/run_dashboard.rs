@@ -1,7 +1,7 @@
 use crate::app::CaliperApp;
 use crate::charts::views::cached_box_style;
 use crate::ui::{Lang, caption, card, divider, format_short_timestamp, page, page_header, t, tf};
-use caliper_core::{BenchmarkBatch, VerificationStatus, WorkloadResult};
+use caliper_core::{BenchmarkBatch, Subsystem, VerificationStatus, WorkloadResult};
 use caliper_view_logic::{
     batch_scenario_caption, format_metric_localized, format_points_number, workload_name,
 };
@@ -264,7 +264,147 @@ fn render_result_card(
             ),
     );
 
-    card(cx).child(header).child(table).child(footer)
+    let mut out = card(cx).child(header);
+    if let Some(steady_strip) = render_steady_state_summary(lang, batch, cx) {
+        out = out.child(divider(cx)).child(steady_strip);
+    }
+    out.child(table).child(footer)
+}
+
+fn render_steady_state_summary(lang: Lang, batch: &BenchmarkBatch, cx: &App) -> Option<Div> {
+    let is_stress = batch.run_profile.as_ref().is_some_and(|p| p.is_stress())
+        || batch
+            .results
+            .iter()
+            .any(|r| caliper_core::is_stress_workload(&r.workload_id));
+    if !is_stress {
+        return None;
+    }
+
+    let mut sections = Vec::new();
+    for res in &batch.results {
+        let steady_temp = res.steady_temp_c();
+        let steady_power = res.steady_power_w();
+        let steady_clock = res.steady_effective_clock_mhz();
+        let tti = res.thermal_throttle_index_pct();
+        let peak_temp = res.peak_temp_c();
+        let ccd_delta = (res.subsystem != Subsystem::Gpu)
+            .then(|| res.telemetry.as_ref().and_then(|t| t.ccd_temp_delta_c))
+            .flatten();
+        if steady_temp.is_none()
+            && steady_power.is_none()
+            && steady_clock.is_none()
+            && tti.is_none()
+            && peak_temp.is_none()
+        {
+            continue;
+        }
+        sections.push((
+            res,
+            steady_temp,
+            steady_power,
+            steady_clock,
+            tti,
+            peak_temp,
+            ccd_delta,
+        ));
+    }
+    if sections.is_empty() {
+        return None;
+    }
+
+    let theme = cx.theme();
+    let mut wrap = div()
+        .v_flex()
+        .gap_2()
+        .child(caption(t(lang, "Steady state (final 1/3)"), cx));
+
+    for (res, steady_temp, steady_power, steady_clock, tti, peak_temp, ccd_delta) in sections {
+        let mut kpis = div().h_flex().flex_wrap().gap_2p5().w_full();
+        let make_kpi = |label: &'static str, value: String, tone: Option<Hsla>| {
+            div()
+                .v_flex()
+                .flex_1()
+                .min_w(px(124.0))
+                .gap_0p5()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(theme.muted.opacity(0.38))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(tone.unwrap_or(theme.foreground))
+                        .child(value),
+                )
+        };
+        if let Some(st) = steady_temp {
+            kpis = kpis.child(make_kpi(
+                t(lang, "Steady temp"),
+                format!("{st:.1} °C"),
+                None,
+            ));
+        }
+        if let Some(sp) = steady_power {
+            kpis = kpis.child(make_kpi(
+                t(lang, "Steady power"),
+                format!("{sp:.1} W"),
+                None,
+            ));
+        }
+        if let Some(sc) = steady_clock {
+            let clk_lbl = if res.subsystem == Subsystem::Gpu {
+                t(lang, "Steady clock")
+            } else {
+                t(lang, "Steady eff. clock")
+            };
+            kpis = kpis.child(make_kpi(clk_lbl, format!("{sc:.0} MHz"), None));
+        }
+        if let Some(d) = tti {
+            let tone = if d >= 5.0 {
+                Some(theme.warning)
+            } else if d <= 1.5 {
+                Some(theme.success)
+            } else {
+                None
+            };
+            kpis = kpis.child(make_kpi(
+                t(lang, "Throughput decay (TTI)"),
+                format!("{d:.2}%"),
+                tone,
+            ));
+        }
+        if let Some(pk) = peak_temp {
+            kpis = kpis.child(make_kpi(t(lang, "Peak temp"), format!("{pk:.1} °C"), None));
+        }
+        if let Some(ccd) = ccd_delta {
+            kpis = kpis.child(make_kpi(
+                t(lang, "CCD temp delta"),
+                format!("{ccd:.1} °C"),
+                None,
+            ));
+        }
+
+        if batch.results.len() > 1 {
+            wrap = wrap.child(
+                div()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(theme.muted_foreground)
+                    .child(workload_name(lang, &res.workload_id, &res.display_name).to_string()),
+            );
+        }
+        wrap = wrap.child(kpis);
+    }
+
+    Some(wrap)
 }
 
 fn render_result_row(lang: Lang, res: &WorkloadResult, cx: &App) -> impl IntoElement {

@@ -1,6 +1,7 @@
 use crate::app::Notice;
 use caliper_core::{
-    CustomPreset, HardwareFingerprint, RunStrategy, ScenarioId, StressTarget, TelemetrySample,
+    CustomPreset, HardwareFingerprint, RunStrategy, ScenarioId, StressIntensity, StressTarget,
+    TelemetrySample,
 };
 use caliper_telemetry::{
     DEFAULT_SAMPLE_INTERVAL_MS, LiveSampleSink, LiveTelemetryProvider, collect_hardware_fingerprint,
@@ -49,9 +50,10 @@ pub enum RunTarget {
     #[allow(dead_code)]
     Builtin(ScenarioId),
     CustomPreset(CustomPreset),
-    /// Dedicated sustained CPU / GPU burn-in (WP-506).
+    /// Dedicated sustained CPU / GPU burn-in (WP-506 / WP-507).
     Stress {
         target: StressTarget,
+        intensity: StressIntensity,
         duration_secs: u64,
     },
 }
@@ -165,14 +167,16 @@ fn execute_in_worker(request: RunRequest, tx: Sender<RunEvent>) {
             RunTarget::CustomPreset(preset) => PlanTarget::Preset(preset),
             RunTarget::Stress {
                 target,
+                intensity,
                 duration_secs,
             } => {
                 let config = StressRunConfig {
                     threads_override: request.run_config.threads_override,
                     gpu_adapter_filter: request.run_config.gpu_adapter_filter.clone(),
                     ..StressRunConfig::new(*target, Duration::from_secs((*duration_secs).max(1)))
+                        .with_intensity(*intensity)
                 };
-                let progress_id = target.progress_workload_id();
+                let progress_id = target.progress_workload_id_with_intensity(*intensity);
                 return run_sustained_stress(
                     &config,
                     request.label,
@@ -455,6 +459,7 @@ mod tests {
         let request = RunRequest {
             target: RunTarget::Stress {
                 target: StressTarget::Cpu,
+                intensity: StressIntensity::Standard,
                 duration_secs: 1,
             },
             label: "stress-runner".into(),
@@ -494,7 +499,7 @@ mod tests {
         assert!(!statuses.is_empty());
         assert!(statuses.iter().all(|s| s.target == StressTarget::Cpu));
         assert!(progress.iter().all(|(id, step, total, pass)| id
-            == caliper_core::STRESS_CPU_WORKLOAD_ID
+            == caliper_core::STRESS_CPU_STANDARD_WORKLOAD_ID
             && (*step, *total, *pass) == (1, 1, 0)));
         let Some(RunEvent::Completed {
             output,
