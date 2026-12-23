@@ -1,9 +1,14 @@
 use crate::app::Notice;
-use caliper_core::{CustomPreset, HardwareFingerprint, RunStrategy, ScenarioId, TelemetrySample};
+use caliper_core::{
+    CustomPreset, HardwareFingerprint, RunStrategy, ScenarioId, StressTarget, TelemetrySample,
+};
 use caliper_telemetry::{
     DEFAULT_SAMPLE_INTERVAL_MS, LiveSampleSink, LiveTelemetryProvider, collect_hardware_fingerprint,
 };
-use caliper_workloads::{BatchRunOutput, PlanTarget, RunConfig, run_with_strategy};
+use caliper_workloads::{
+    BatchRunOutput, PlanTarget, RunConfig, StressProgress, StressRunConfig, run_sustained_stress,
+    run_with_strategy,
+};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -44,6 +49,11 @@ pub enum RunTarget {
     #[allow(dead_code)]
     Builtin(ScenarioId),
     CustomPreset(CustomPreset),
+    /// Dedicated sustained CPU / GPU burn-in (WP-506).
+    Stress {
+        target: StressTarget,
+        duration_secs: u64,
+    },
 }
 
 pub struct RunRequest {
@@ -70,6 +80,8 @@ pub enum RunEvent {
         elapsed_ms: u64,
     },
     LiveSample(Box<TelemetrySample>),
+    /// Live throughput and self-check counters of a dedicated stress test.
+    StressStatus(Box<StressProgress>),
     Completed {
         output: Box<BatchRunOutput>,
         stopped_early: bool,
@@ -151,6 +163,36 @@ fn execute_in_worker(request: RunRequest, tx: Sender<RunEvent>) {
         let target = match &request.target {
             RunTarget::Builtin(sid) => PlanTarget::Scenario(*sid),
             RunTarget::CustomPreset(preset) => PlanTarget::Preset(preset),
+            RunTarget::Stress {
+                target,
+                duration_secs,
+            } => {
+                let config = StressRunConfig {
+                    threads_override: request.run_config.threads_override,
+                    gpu_adapter_filter: request.run_config.gpu_adapter_filter.clone(),
+                    ..StressRunConfig::new(*target, Duration::from_secs((*duration_secs).max(1)))
+                };
+                let progress_id = target.progress_workload_id();
+                return run_sustained_stress(
+                    &config,
+                    request.label,
+                    request.tags,
+                    request.notes,
+                    hardware,
+                    Some(cancel.as_ref()),
+                    |p| {
+                        let _ = progress_tx.send(RunEvent::Progress {
+                            workload_id: progress_id.to_string(),
+                            step: 1,
+                            total: 1,
+                            pass: 0,
+                            elapsed_ms: p.elapsed_ms,
+                        });
+                        let _ = progress_tx.send(RunEvent::StressStatus(Box::new(p.clone())));
+                    },
+                    provider_ref,
+                );
+            }
         };
         run_with_strategy(
             target,
@@ -232,6 +274,7 @@ mod tests {
                     step, total, pass, ..
                 } => steps.push((step, total, pass)),
                 RunEvent::LiveSample(_) => live += 1,
+                RunEvent::StressStatus(_) => {}
                 done @ (RunEvent::Completed { .. } | RunEvent::Failed(_)) => {
                     return (steps, live, Some(done));
                 }
@@ -405,6 +448,67 @@ mod tests {
         assert!(gate.should_emit(t0 + Duration::from_millis(1000)));
         assert!(gate.should_emit(t0 + Duration::from_millis(1495)));
         assert!(gate.should_emit(t0 + Duration::from_millis(2000)));
+    }
+
+    #[test]
+    fn background_runner_streams_dedicated_stress_status_and_completes() {
+        let request = RunRequest {
+            target: RunTarget::Stress {
+                target: StressTarget::Cpu,
+                duration_secs: 1,
+            },
+            label: "stress-runner".into(),
+            tags: vec![],
+            notes: String::new(),
+            hardware: HardwareFingerprint::default(),
+            hardware_ready: true,
+            run_config: RunConfig {
+                threads_override: Some(2),
+                ..quick_config()
+            },
+            strategy: RunStrategy::stress_minutes(1),
+            enable_telemetry: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let rx = spawn_scenario_run(request);
+        let mut statuses = Vec::new();
+        let mut progress = Vec::new();
+        let mut done = None;
+        while let Ok(event) = rx.recv() {
+            match event {
+                RunEvent::StressStatus(p) => statuses.push(*p),
+                RunEvent::Progress {
+                    workload_id,
+                    step,
+                    total,
+                    pass,
+                    ..
+                } => progress.push((workload_id, step, total, pass)),
+                RunEvent::LiveSample(_) => {}
+                other => {
+                    done = Some(other);
+                    break;
+                }
+            }
+        }
+        assert!(!statuses.is_empty());
+        assert!(statuses.iter().all(|s| s.target == StressTarget::Cpu));
+        assert!(progress.iter().all(|(id, step, total, pass)| id
+            == caliper_core::STRESS_CPU_WORKLOAD_ID
+            && (*step, *total, *pass) == (1, 1, 0)));
+        let Some(RunEvent::Completed {
+            output,
+            stopped_early,
+            covered_all,
+        }) = done
+        else {
+            panic!("stress runner did not complete");
+        };
+        assert!(!stopped_early);
+        assert!(covered_all);
+        let profile = output.batch.run_profile.expect("profile");
+        assert!(profile.is_dedicated_stress());
+        assert_eq!(output.batch.results.len(), 1);
     }
 
     #[test]

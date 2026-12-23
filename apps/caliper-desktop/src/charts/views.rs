@@ -4,20 +4,23 @@
 //! that 60-240 Hz `PlotElement` hover/spring notifications only re-render the leaf plot view
 //! instead of repainting the sidebar, title bar, batch chips, or composite tiles.
 
-use crate::app::{Notice, NoticeTone};
+use crate::app::{CaliperApp, Notice, NoticeTone};
 use crate::charts::efficiency_scatter::EfficiencyScatterPlot;
 use crate::charts::multi_line::MultiSeriesLinePlot;
-use crate::ui::{Lang, card, hex_hsla};
+use crate::ui::{Lang, caption, card, divider, hex_hsla, swatch, t, tf};
 use caliper_view_logic::{
-    DashboardProgress, EfficiencyScatterModel, MultiBatchLineChartModel, RadarAxis, ScatterXAxis,
-    monotone_cubic_segments,
+    DashboardProgress, EfficiencyScatterModel, LiveReading, MultiBatchLineChartModel, RadarAxis,
+    ScatterXAxis, TelemetryDimension, format_live_value, monotone_cubic_segments, unit_label,
 };
+use caliper_workloads::StressProgress;
 use gpui_kit::component::chart::RadarChart;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::*;
 use gpui_kit::*;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
+
+const SPARKLINE_HEIGHT: f32 = 26.0;
 
 /// Returns a definite-size [`StyleRefinement`] required by GPUI's `Entity::cached(...)`.
 ///
@@ -280,17 +283,18 @@ impl Render for PlotSlotView {
     }
 }
 
-/// Snapshot rendered by [`LiveProgressView`], updated by the 1 Hz elapsed ticker and run events.
+/// Snapshot rendered by [`LiveProgressView`], updated by the 500 ms ticker and run events.
 #[derive(Clone, PartialEq)]
 pub struct LiveProgressState {
     pub lang: Lang,
     pub is_dark: bool,
     pub progress: DashboardProgress,
     pub strategy_text: String,
+    pub stress_status: Option<StressProgress>,
     pub run_notices: Vec<Notice>,
 }
 
-/// Isolated GPUI view for the Run Dashboard progress card so 1 Hz elapsed ticks only update this
+/// Isolated GPUI view for the Run Dashboard progress card so 500 ms ticks only update this
 /// card without invalidating the live telemetry plot or outer page shell.
 pub struct LiveProgressView {
     state: Option<LiveProgressState>,
@@ -370,6 +374,10 @@ impl Render for LiveProgressView {
             )
             .child(Progress::new("dash-progress-bar").value(progress.percent));
 
+        if let Some(ref sp) = st.stress_status {
+            body = body.child(render_stress_status_strip(lang, sp, cx));
+        }
+
         for notice in &st.run_notices {
             let color = match notice.tone {
                 NoticeTone::Error => theme.danger,
@@ -380,6 +388,333 @@ impl Render for LiveProgressView {
             body = body.child(div().text_xs().text_color(color).child(notice.render(lang)));
         }
         body.into_any_element()
+    }
+}
+
+fn render_stress_status_strip(lang: Lang, sp: &StressProgress, cx: &App) -> Div {
+    let theme = cx.theme();
+    let mut row = div()
+        .h_flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .text_xs();
+
+    let mut perf = div().h_flex().flex_wrap().items_center().gap_3();
+    if let Some(g) = sp.cpu_gflops {
+        perf = perf.child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(swatch(0x3B82F6, 7.0))
+                .child(div().font_medium().text_color(theme.foreground).child(tf(
+                    lang,
+                    "CPU {0} GFLOP/s",
+                    &[&format!("{g:.1}")],
+                ))),
+        );
+    }
+    if sp.gpu_unavailable {
+        perf = perf.child(
+            div()
+                .text_color(theme.warning)
+                .child(t(lang, "GPU unavailable")),
+        );
+    } else if let Some(g) = sp.gpu_gflops {
+        perf = perf.child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(swatch(0x10B981, 7.0))
+                .child(div().font_medium().text_color(theme.foreground).child(tf(
+                    lang,
+                    "GPU {0} TFLOP/s",
+                    &[&format!("{:.2}", g / 1000.0)],
+                ))),
+        );
+    }
+
+    let total_checks = sp.cpu_checks + sp.gpu_checks;
+    let total_errors = sp.total_errors();
+    let check_info = div()
+        .h_flex()
+        .items_center()
+        .gap_3()
+        .child(div().text_color(theme.muted_foreground).child(tf(
+            lang,
+            "Checks {0}",
+            &[&total_checks],
+        )))
+        .child(
+            div()
+                .font_semibold()
+                .text_color(if total_errors > 0 {
+                    theme.danger
+                } else {
+                    theme.success
+                })
+                .child(if total_errors > 0 {
+                    tf(lang, "Errors {0}", &[&total_errors])
+                } else {
+                    t(lang, "No errors").to_string()
+                }),
+        );
+
+    row = row.child(perf).child(check_info);
+    row
+}
+
+/// One dimension's KPI tile snapshot for [`LiveTilesView`].
+#[derive(Clone, PartialEq)]
+pub struct LiveTileSnapshot {
+    pub dim: TelemetryDimension,
+    pub readings: Vec<LiveReading>,
+    pub sparklines: Vec<(Vec<f64>, u32)>,
+    pub y_domain: (f64, f64),
+}
+
+/// One series entry in the live chart header legend.
+#[derive(Clone, PartialEq)]
+pub struct LiveLegendEntry {
+    pub label: String,
+    pub color_hex: u32,
+    pub peak: Option<f64>,
+}
+
+/// Snapshot rendered by [`LiveTilesView`], refreshed at 2 Hz without touching `CaliperApp`.
+#[derive(Clone, PartialEq)]
+pub struct LiveTilesState {
+    pub lang: Lang,
+    pub is_dark: bool,
+    pub has_samples: bool,
+    pub active_dim: TelemetryDimension,
+    pub tiles: Vec<LiveTileSnapshot>,
+    pub legend: Vec<LiveLegendEntry>,
+    pub unit_symbol: String,
+}
+
+/// Isolated view for the 4 live sensor KPI tiles and chart legend so 500 ms telemetry updates
+/// never re-render the outer app shell or interrupt the 60+ Hz [`LiveStreamView`].
+pub struct LiveTilesView {
+    app: WeakEntity<CaliperApp>,
+    state: Option<LiveTilesState>,
+}
+
+impl LiveTilesView {
+    pub fn new(app: WeakEntity<CaliperApp>) -> Self {
+        Self { app, state: None }
+    }
+
+    pub fn set_state(&mut self, next: LiveTilesState, cx: &mut Context<Self>) {
+        if self.state.as_ref() == Some(&next) {
+            return;
+        }
+        self.state = Some(next);
+        cx.notify();
+    }
+}
+
+impl Render for LiveTilesView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(ref st) = self.state else {
+            return div().into_any_element();
+        };
+        let lang = st.lang;
+        let theme = cx.theme();
+        let (primary, border, fg, muted, hover_bg, bg_tint, bar_track) = (
+            theme.primary,
+            theme.border,
+            theme.foreground,
+            theme.muted_foreground,
+            theme.muted.opacity(0.45),
+            theme.background.opacity(0.35),
+            theme.muted.opacity(0.45),
+        );
+
+        let mut tiles = div().h_flex().flex_wrap().gap_2p5().w_full();
+        for (idx, tile_snap) in st.tiles.iter().enumerate() {
+            let dim = tile_snap.dim;
+            let active = st.active_dim == dim;
+            let app_weak = self.app.clone();
+
+            let mut rows = div().v_flex().gap_2();
+            for (r_idx, reading) in tile_snap.readings.iter().enumerate() {
+                let comp = reading.metric.component();
+                let comp_color = hex_hsla(comp.color_hex());
+                let current_text = if reading.available() {
+                    format_live_value(reading.metric, reading.current)
+                } else if st.has_samples {
+                    t(lang, "No sensor").to_string()
+                } else {
+                    "—".to_string()
+                };
+                let peak_text = reading.peak.map(|p| {
+                    tf(
+                        lang,
+                        "Peak {0}",
+                        &[&format_live_value(reading.metric, Some(p))],
+                    )
+                });
+
+                let val_el = if r_idx == 0 && reading.available() {
+                    div()
+                        .text_base()
+                        .font_semibold()
+                        .text_color(fg)
+                        .child(current_text)
+                } else {
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(if reading.available() { fg } else { muted })
+                        .child(current_text)
+                };
+
+                let header_row = div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w_0()
+                            .child(swatch(comp.color_hex(), 7.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(t(lang, comp.label())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_none()
+                            .items_baseline()
+                            .gap_1p5()
+                            .child(val_el)
+                            .children(
+                                peak_text
+                                    .map(|p| div().text_size(px(11.0)).text_color(muted).child(p)),
+                            ),
+                    );
+
+                let level_bar = div()
+                    .w_full()
+                    .h(px(3.0))
+                    .rounded_full()
+                    .bg(bar_track)
+                    .overflow_hidden()
+                    .children(reading.available().then(|| {
+                        let frac = reading.fill_ratio.clamp(0.02, 1.0);
+                        div()
+                            .h_full()
+                            .w(relative(frac))
+                            .rounded_full()
+                            .bg(comp_color.opacity(0.85))
+                    }));
+
+                rows = rows.child(div().v_flex().gap_1().child(header_row).child(level_bar));
+            }
+
+            let mut tile = div()
+                .id(("dash-dim-tile", idx))
+                .v_flex()
+                .flex_1()
+                .min_w(px(200.0))
+                .gap_2()
+                .px_3()
+                .py_2p5()
+                .rounded_md()
+                .border_1()
+                .cursor_pointer()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(if active { fg } else { muted })
+                        .child(t(lang, dim.label())),
+                )
+                .child(rows)
+                .on_click(move |_, _, cx| {
+                    let _ = app_weak.update(cx, |app, cx| app.set_dashboard_dimension(dim, cx));
+                });
+
+            if !tile_snap.sparklines.is_empty() {
+                tile = tile.child(render_multi_sparkline(
+                    tile_snap.sparklines.clone(),
+                    tile_snap.y_domain,
+                    SPARKLINE_HEIGHT,
+                ));
+            }
+
+            let styled = if active {
+                tile.bg(primary.opacity(0.08))
+                    .border_color(primary.opacity(0.55))
+            } else {
+                tile.bg(bg_tint)
+                    .border_color(border.opacity(0.65))
+                    .hover(move |s| s.bg(hover_bg))
+            };
+            tiles = tiles.child(styled);
+        }
+
+        let mut container = div().v_flex().gap_3().child(tiles);
+        if st.has_samples && !st.legend.is_empty() {
+            let unit = unit_label(lang, &st.unit_symbol);
+            let mut legend = div().h_flex().flex_wrap().items_center().gap_4();
+            for item in &st.legend {
+                let mut el = div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .child(swatch(item.color_hex, 8.0))
+                    .child(div().text_color(muted).child(item.label.clone()));
+                if let Some(peak) = item.peak {
+                    el = el.child(
+                        div()
+                            .text_color(fg)
+                            .child(format!("{} {peak:.1} {unit}", t(lang, "Peak"))),
+                    );
+                }
+                legend = legend.child(el);
+            }
+            container = container.child(divider(cx)).child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_baseline()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(fg)
+                                    .child(t(lang, st.active_dim.label())),
+                            )
+                            .child(caption(unit, cx)),
+                    )
+                    .child(legend),
+            );
+        } else {
+            container = container.child(divider(cx));
+        }
+
+        container.into_any_element()
     }
 }
 

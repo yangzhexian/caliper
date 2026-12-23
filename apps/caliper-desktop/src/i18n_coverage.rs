@@ -18,8 +18,12 @@ const SOURCES: &[(&str, &str)] = &[
     ("pages/settings.rs", include_str!("pages/settings.rs")),
     ("charts/mod.rs", include_str!("charts/mod.rs")),
     (
-        "charts/grouped_bar.rs",
-        include_str!("charts/grouped_bar.rs"),
+        "charts/compact_table.rs",
+        include_str!("charts/compact_table.rs"),
+    ),
+    (
+        "charts/live_stream.rs",
+        include_str!("charts/live_stream.rs"),
     ),
     ("charts/multi_line.rs", include_str!("charts/multi_line.rs")),
     (

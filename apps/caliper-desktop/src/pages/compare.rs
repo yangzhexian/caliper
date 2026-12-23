@@ -3,8 +3,8 @@ use crate::app::{
     MIN_COMPARE_BATCHES,
 };
 use crate::charts::capability_radar::render_capability_radar_card;
+use crate::charts::compact_table::render_compact_table_card;
 use crate::charts::efficiency_scatter::render_efficiency_scatter_card;
-use crate::charts::grouped_bar::render_grouped_bar_card;
 use crate::charts::multi_line::render_multi_line_card;
 use crate::charts::thermal_view::{ThermalViewData, render_thermal_section};
 use crate::ui::{
@@ -13,9 +13,9 @@ use crate::ui::{
 use caliper_core::{BenchmarkBatch, ComparisonReport};
 use caliper_view_logic::layout::CARD_PADDING_X;
 use caliper_view_logic::{
-    BATCH_PALETTE_HEX, ScatterXAxis, classify_comparison_warnings, compute_plot_height,
-    compute_radar_layout, format_batch_meta_tooltip, format_points_number, page_content_width,
-    summarize_comparison_baseline, workload_name,
+    BATCH_PALETTE_HEX, ScatterXAxis, TrendKind, classify_comparison_warnings, compute_plot_height,
+    compute_radar_layout, format_batch_meta_tooltip, format_delta_pct, format_points_number,
+    page_content_width, summarize_comparison_baseline, workload_name,
 };
 use gpui_kit::component::button::*;
 use gpui_kit::component::tag::Tag;
@@ -305,7 +305,7 @@ fn render_composite_strip(
         let (delta_txt, delta_color) = match *delta {
             _ if is_base => (t(lang, "Base").to_string(), theme.info),
             Some(d) => (
-                format!("{d:+.1}%"),
+                format_delta_pct(d),
                 if d > 0.5 {
                     theme.success
                 } else if d < -0.5 {
@@ -320,10 +320,10 @@ fn render_composite_strip(
             .id(("compare-comp-tile", idx))
             .v_flex()
             .flex_1()
-            .min_w(px(176.0))
-            .gap_1()
-            .px_3p5()
-            .py_2p5()
+            .min_w(px(164.0))
+            .gap_0p5()
+            .px_3()
+            .py_2()
             .rounded_lg()
             .bg(theme.group_box)
             .border_1()
@@ -540,15 +540,17 @@ fn render_chart_mode_tabs(
     active: CompareChartMode,
     cx: &mut Context<CaliperApp>,
 ) -> impl IntoElement {
-    const MODES: [CompareChartMode; 5] = [
-        CompareChartMode::GroupedBar,
+    const MODES: [CompareChartMode; 6] = [
+        CompareChartMode::CompactTable,
+        CompareChartMode::Trend,
         CompareChartMode::Thermals,
         CompareChartMode::MultiLine,
         CompareChartMode::Radar,
         CompareChartMode::Scatter,
     ];
     let labels = [
-        t(lang, "Scores"),
+        t(lang, "Values"),
+        t(lang, "Trend"),
         t(lang, "Thermals"),
         t(lang, "Curves"),
         t(lang, "Radar"),
@@ -576,19 +578,23 @@ fn render_active_chart(
     let plot_h = compute_plot_height(app.viewport_h);
 
     match app.compare_chart_mode {
-        CompareChartMode::GroupedBar => {
-            let Some(chart) = cache.grouped_bar.as_ref() else {
+        CompareChartMode::CompactTable => {
+            let (Some(compact), Some(grouped)) =
+                (cache.compact_table.as_ref(), cache.grouped_bar.as_ref())
+            else {
                 return card(cx)
                     .child(caption(t(lang, "The selected batches share no tests."), cx))
                     .into_any_element();
             };
-            if chart.rows.is_empty() {
+            if grouped.rows.is_empty() && compact.summary.is_empty() {
                 return card(cx)
                     .child(caption(t(lang, "The selected batches share no tests."), cx))
                     .into_any_element();
             }
-            render_grouped_bar_card(lang, Arc::clone(chart), cx).into_any_element()
+            render_compact_table_card(lang, Arc::clone(compact), Arc::clone(grouped), cx)
+                .into_any_element()
         }
+        CompareChartMode::Trend => render_trend_section(app, cache, plot_h, cx).into_any_element(),
         CompareChartMode::Thermals => {
             let Some(comparison) = cache.thermal_comparison.as_ref() else {
                 return card(cx)
@@ -637,6 +643,55 @@ fn render_active_chart(
         CompareChartMode::Scatter => {
             render_scatter_section(app, cache, plot_h, cx).into_any_element()
         }
+    }
+}
+
+fn render_trend_section(
+    app: &CaliperApp,
+    cache: &CompareViewCache,
+    plot_h: f32,
+    cx: &mut Context<CaliperApp>,
+) -> impl IntoElement {
+    let lang = app.lang;
+    let items = TrendKind::ALL
+        .iter()
+        .map(|k| SegmentItem::new(t(lang, k.label()), app.trend_kind == *k))
+        .collect();
+    let kind_ctl = segmented(
+        "compare-trend-kind",
+        items,
+        |this: &mut CaliperApp, idx, _, cx| this.set_trend_kind(TrendKind::ALL[idx], cx),
+        cx,
+    );
+    let pickers = div()
+        .h_flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(kind_ctl)
+        .child(caption(
+            t(lang, "Each point is one batch, in selection order."),
+            cx,
+        ));
+
+    match cache.trend.as_ref() {
+        Some((model, _)) => render_multi_line_card(
+            lang,
+            model,
+            app.compare_plot_view.clone(),
+            plot_h,
+            pickers,
+            cx,
+        )
+        .into_any_element(),
+        None => card(cx)
+            .child(pickers)
+            .child(caption(
+                t(lang, "No trend data in the selected batches."),
+                cx,
+            ))
+            .into_any_element(),
     }
 }
 

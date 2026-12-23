@@ -1,8 +1,8 @@
-use crate::app::{CaliperApp, NoticeTone, ROUNDS_PRESETS, RunModeChoice, STRESS_MINUTE_PRESETS};
+use crate::app::{CaliperApp, NoticeTone, ROUNDS_PRESETS, RunModeChoice};
 use crate::ui::{
     Lang, SegmentItem, caption, card, chip, divider, field, page, page_header, segmented, t, tf,
 };
-use caliper_core::CustomPreset;
+use caliper_core::{CustomPreset, STRESS_MINUTE_PRESETS, StressTarget};
 use caliper_view_logic::format_preset_subtitle;
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::Input;
@@ -13,15 +13,50 @@ use gpui_kit::*;
 
 pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
     let lang = app.lang;
+    let is_stress = app.run_mode == RunModeChoice::Stress;
+
     let mut col = page()
         .child(page_header(t(lang, "Run Benchmark"), None, cx))
-        .child(render_presets_card(app, cx))
-        .child(render_run_config(app, cx));
+        .child(render_mode_bar(app, cx));
+
+    if is_stress {
+        col = col
+            .child(render_stress_setup_card(app, cx))
+            .child(render_run_launch_card(app, true, cx));
+    } else {
+        col = col
+            .child(render_presets_card(app, cx))
+            .child(render_run_launch_card(app, false, cx));
+    }
 
     if !app.run_notices.is_empty() {
         col = col.child(render_idle_notices(app, cx));
     }
     col
+}
+
+fn render_mode_bar(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
+    let lang = app.lang;
+    let mode_items = RunModeChoice::ALL
+        .iter()
+        .map(|m| SegmentItem::new(m.label(lang), app.run_mode == *m))
+        .collect();
+    let mode_ctl = segmented(
+        "run-mode-seg",
+        mode_items,
+        |this: &mut CaliperApp, idx, _, cx| {
+            this.set_run_mode(RunModeChoice::ALL[idx], cx);
+        },
+        cx,
+    );
+    div()
+        .h_flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(mode_ctl)
+        .child(caption(mode_description(lang, app.run_mode), cx))
 }
 
 fn render_idle_notices(app: &CaliperApp, cx: &App) -> impl IntoElement {
@@ -38,6 +73,140 @@ fn render_idle_notices(app: &CaliperApp, cx: &App) -> impl IntoElement {
         box_div = box_div.child(div().text_xs().text_color(color).child(notice.render(lang)));
     }
     box_div
+}
+
+fn stress_target_description(lang: Lang, target: StressTarget) -> &'static str {
+    match target {
+        StressTarget::Cpu => t(lang, "All-core FP64 DGEMM burn on every logical processor."),
+        StressTarget::Gpu => t(lang, "Continuous FP32 FMA compute burn on the GPU."),
+        StressTarget::CpuGpu => t(
+            lang,
+            "CPU and GPU at full load together for worst-case heat and power.",
+        ),
+    }
+}
+
+fn render_stress_setup_card(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
+    let lang = app.lang;
+    let theme = cx.theme();
+    let (primary, border, fg, muted, hover_bg, danger_color) = (
+        theme.primary,
+        theme.border,
+        theme.foreground,
+        theme.muted_foreground,
+        theme.muted.opacity(0.45),
+        theme.danger,
+    );
+    let disabled = app.is_running;
+
+    let mut targets = div().h_flex().flex_wrap().gap_2p5().w_full();
+    for (idx, target) in StressTarget::ALL.into_iter().enumerate() {
+        let selected = app.stress_target == target;
+        let radio = div()
+            .flex_none()
+            .size(px(14.0))
+            .rounded_full()
+            .border_1()
+            .border_color(if selected { primary } else { border })
+            .h_flex()
+            .items_center()
+            .justify_center()
+            .when(selected, |d| {
+                d.child(div().size(px(6.0)).rounded_full().bg(primary))
+            });
+
+        let mut tile = div()
+            .id(("stress-target-card", idx))
+            .v_flex()
+            .flex_1()
+            .min_w(px(210.0))
+            .gap_1p5()
+            .px_3p5()
+            .py_3()
+            .rounded_md()
+            .border_1()
+            .child(
+                div().h_flex().items_center().gap_2().child(radio).child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(fg)
+                        .child(t(lang, target.label())),
+                ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(stress_target_description(lang, target)),
+            );
+
+        if !disabled {
+            tile = tile
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_stress_target(target, cx);
+                }));
+        }
+        let styled = if selected {
+            tile.bg(primary.opacity(0.08))
+                .border_color(primary.opacity(0.55))
+        } else {
+            tile.border_color(border.opacity(0.65))
+                .hover(move |s| s.bg(hover_bg))
+        };
+        targets = targets.child(styled);
+    }
+
+    let cur_raw = app.stress_minutes_input.read(cx).value().trim().to_string();
+    let mut quick_chips = div().h_flex().items_center().gap_1p5().flex_wrap();
+    for &m in &STRESS_MINUTE_PRESETS {
+        let active = cur_raw == m.to_string();
+        quick_chips = quick_chips.child(
+            chip(
+                ("run-stress-chip", m as usize),
+                tf(lang, "{0} min", &[&m]),
+                active,
+                cx,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.set_stress_minutes(m, window, cx);
+            })),
+        );
+    }
+
+    let mut body = card(cx)
+        .gap_3()
+        .child(caption(t(lang, "Stress target"), cx))
+        .child(targets)
+        .child(divider(cx))
+        .child(
+            div()
+                .h_flex()
+                .flex_wrap()
+                .items_end()
+                .gap_3()
+                .child(
+                    div().w(px(140.0)).child(field(
+                        t(lang, "Duration (min)"),
+                        Input::new(&app.stress_minutes_input)
+                            .small()
+                            .disabled(disabled),
+                        cx,
+                    )),
+                )
+                .child(quick_chips),
+        );
+
+    if let Some(err_key) = app.run_mode_error {
+        body = body.child(
+            div()
+                .text_xs()
+                .text_color(danger_color)
+                .child(t(lang, err_key)),
+        );
+    }
+    body
 }
 
 fn render_presets_card(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
@@ -254,35 +423,21 @@ fn mode_description(lang: Lang, mode: RunModeChoice) -> &'static str {
         ),
         RunModeChoice::Stress => t(
             lang,
-            "Loops the whole preset with no cooldown until time runs out, exposing heat soak and sustained clocks.",
+            "Keeps the CPU, the GPU, or both at continuous full load with bit-exact self-checks to validate cooling and overclock stability.",
         ),
     }
 }
 
-fn render_run_config(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
+fn render_run_launch_card(
+    app: &CaliperApp,
+    is_stress: bool,
+    cx: &mut Context<CaliperApp>,
+) -> impl IntoElement {
     let lang = app.lang;
     let danger_color = cx.theme().danger;
-    let mode_items = RunModeChoice::ALL
-        .iter()
-        .map(|m| SegmentItem::new(m.label(lang), app.run_mode == *m))
-        .collect();
-    let mode_ctl = segmented(
-        "run-mode-seg",
-        mode_items,
-        |this: &mut CaliperApp, idx, _, cx| {
-            this.set_run_mode(RunModeChoice::ALL[idx], cx);
-        },
-        cx,
-    );
+    let mut body = card(cx);
 
-    let mut mode_section = div()
-        .v_flex()
-        .gap_2()
-        .child(caption(t(lang, "Run mode"), cx))
-        .child(div().h_flex().flex_wrap().child(mode_ctl))
-        .child(caption(mode_description(lang, app.run_mode), cx));
-
-    if app.run_mode == RunModeChoice::Rounds {
+    if !is_stress && app.run_mode == RunModeChoice::Rounds {
         let cur_raw = app.rounds_input.read(cx).value().trim().to_string();
         let mut quick_chips = div().h_flex().items_center().gap_1p5().flex_wrap();
         for &r in &ROUNDS_PRESETS {
@@ -299,7 +454,7 @@ fn render_run_config(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl Int
                 })),
             );
         }
-        mode_section = mode_section.child(
+        let mut rounds_box = div().v_flex().gap_2().child(
             div()
                 .h_flex()
                 .flex_wrap()
@@ -316,112 +471,78 @@ fn render_run_config(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl Int
                 )
                 .child(quick_chips),
         );
-    } else if app.run_mode == RunModeChoice::Stress {
-        let cur_raw = app.stress_minutes_input.read(cx).value().trim().to_string();
-        let mut quick_chips = div().h_flex().items_center().gap_1p5().flex_wrap();
-        for &m in &STRESS_MINUTE_PRESETS {
-            let active = cur_raw == m.to_string();
-            quick_chips = quick_chips.child(
-                chip(
-                    ("run-stress-chip", m as usize),
-                    tf(lang, "{0} min", &[&m]),
-                    active,
-                    cx,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.set_stress_minutes(m, window, cx);
-                })),
+        if let Some(err_key) = app.run_mode_error {
+            rounds_box = rounds_box.child(
+                div()
+                    .text_xs()
+                    .text_color(danger_color)
+                    .child(t(lang, err_key)),
             );
         }
-        mode_section = mode_section.child(
-            div()
-                .h_flex()
-                .flex_wrap()
-                .items_end()
-                .gap_3()
-                .child(
-                    div().w(px(140.0)).child(field(
-                        t(lang, "Duration (min)"),
-                        Input::new(&app.stress_minutes_input)
-                            .small()
-                            .disabled(app.is_running),
-                        cx,
-                    )),
-                )
-                .child(quick_chips),
-        );
+        body = body.child(rounds_box).child(divider(cx));
     }
 
-    if let Some(err_key) = app.run_mode_error {
-        mode_section = mode_section.child(
-            div()
-                .text_xs()
-                .text_color(danger_color)
-                .child(t(lang, err_key)),
-        );
-    }
+    let can_start = !app.is_running && (is_stress || app.selected_preset_id.is_some());
+    let start_label = if app.is_running {
+        t(lang, "Running…")
+    } else if is_stress {
+        t(lang, "Start stress test")
+    } else {
+        t(lang, "Start")
+    };
 
-    let can_start = !app.is_running && app.selected_preset_id.is_some();
-
-    card(cx)
-        .child(mode_section)
-        .child(divider(cx))
-        .child(
-            div()
-                .h_flex()
-                .gap_4()
-                .child(field(
-                    t(lang, "Batch name"),
-                    Input::new(&app.label_input)
-                        .small()
-                        .disabled(app.is_running),
-                    cx,
-                ))
-                .child(field(
-                    t(lang, "Tags"),
-                    Input::new(&app.tags_input).small().disabled(app.is_running),
-                    cx,
-                )),
-        )
-        .child(field(
-            t(lang, "Notes"),
-            Input::new(&app.notes_input)
-                .small()
-                .disabled(app.is_running),
-            cx,
-        ))
-        .child(divider(cx))
-        .child(
-            div()
-                .h_flex()
-                .items_center()
-                .justify_between()
-                .gap_4()
-                .child(
-                    Switch::new("run-telemetry-switch")
-                        .small()
-                        .checked(app.run_enable_telemetry)
-                        .disabled(app.is_running)
-                        .label(t(lang, "Live telemetry"))
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.run_enable_telemetry = *checked;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("start-benchmark-btn")
-                        .primary()
-                        .icon(IconName::Play)
-                        .loading(app.is_running)
-                        .disabled(!can_start)
-                        .label(if app.is_running {
-                            t(lang, "Running…")
-                        } else {
-                            t(lang, "Start")
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.start_benchmark(cx);
-                        })),
-                ),
-        )
+    body.child(
+        div()
+            .h_flex()
+            .gap_4()
+            .child(field(
+                t(lang, "Batch name"),
+                Input::new(&app.label_input)
+                    .small()
+                    .disabled(app.is_running),
+                cx,
+            ))
+            .child(field(
+                t(lang, "Tags"),
+                Input::new(&app.tags_input).small().disabled(app.is_running),
+                cx,
+            )),
+    )
+    .child(field(
+        t(lang, "Notes"),
+        Input::new(&app.notes_input)
+            .small()
+            .disabled(app.is_running),
+        cx,
+    ))
+    .child(divider(cx))
+    .child(
+        div()
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                Switch::new("run-telemetry-switch")
+                    .small()
+                    .checked(app.run_enable_telemetry)
+                    .disabled(app.is_running)
+                    .label(t(lang, "Live telemetry"))
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.run_enable_telemetry = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("start-benchmark-btn")
+                    .primary()
+                    .icon(IconName::Play)
+                    .loading(app.is_running)
+                    .disabled(!can_start)
+                    .label(start_label)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_benchmark(cx);
+                    })),
+            ),
+    )
 }

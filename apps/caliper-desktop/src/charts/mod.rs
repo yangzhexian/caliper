@@ -1,12 +1,12 @@
 pub mod capability_radar;
+pub mod compact_table;
 pub mod efficiency_scatter;
-pub mod grouped_bar;
+pub mod live_stream;
 pub mod multi_line;
 pub mod thermal_view;
 pub mod views;
 
 use crate::ui::{ellipsize, hex_hsla, swatch};
-use caliper_core::Significance;
 use caliper_view_logic::{TooltipMetricRow, TooltipTone};
 use gpui_kit::component::*;
 use gpui_kit::*;
@@ -20,17 +20,6 @@ pub fn tone_color(tone: TooltipTone, cx: &App) -> Hsla {
         TooltipTone::Negative => theme.danger,
         TooltipTone::Info => theme.info,
         TooltipTone::Warning => theme.warning,
-    }
-}
-
-/// Maps comparison significance to the active theme's semantic color.
-pub fn significance_color(sig: Significance, cx: &App) -> Hsla {
-    let theme = cx.theme();
-    match sig {
-        Significance::Improved => theme.success,
-        Significance::Regressed => theme.danger,
-        Significance::Baseline => theme.info,
-        Significance::WithinNoise => theme.muted_foreground,
     }
 }
 

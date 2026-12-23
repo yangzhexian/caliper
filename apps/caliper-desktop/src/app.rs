@@ -1,15 +1,18 @@
+use crate::charts::live_stream::{LiveStreamFrame, LiveStreamSeries, LiveStreamView};
 use crate::charts::views::{
-    LiveProgressState, LiveProgressView, PlotSlot, PlotSlotKey, PlotSlotView,
+    LiveLegendEntry, LiveProgressState, LiveProgressView, LiveTileSnapshot, LiveTilesState,
+    LiveTilesView, PlotSlot, PlotSlotKey, PlotSlotView,
 };
 use crate::components;
 use crate::pages;
 use crate::runner::{RunEvent, RunRequest, RunTarget, spawn_scenario_run};
 use crate::ui::{Lang, t, tf};
 use caliper_core::{
-    AppConfig, BatchStore, BenchmarkBatch, ComparisonReport, CustomPreset, DataDirSource,
-    HardwareFingerprint, LanguagePreference, PresetStore, RunStrategy, ScenarioId,
-    ScenarioWorkloadWeight, TelemetrySample, ThemePreference, compare_batches, count_batch_files,
-    import_legacy_batches, legacy_data_dir, load_app_config, resolve_data_dir, save_app_config,
+    AppConfig, BatchStore, BenchmarkBatch, ComparisonReport, CustomPreset, DEFAULT_STRESS_MINUTES,
+    DataDirSource, HardwareFingerprint, LanguagePreference, PresetStore, RunStrategy, ScenarioId,
+    ScenarioWorkloadWeight, StressTarget, TelemetrySample, ThemePreference, compare_batches,
+    count_batch_files, import_legacy_batches, legacy_data_dir, load_app_config, resolve_data_dir,
+    save_app_config,
 };
 use caliper_telemetry::{
     ARGUS_HIST_SOURCE, CorrelateOptions, ElevationError, PAWNIO_DOWNLOAD_URL, PawnIoStatus,
@@ -21,26 +24,28 @@ use caliper_telemetry::{
 };
 use caliper_view_logic::layout::CARD_PADDING_X;
 use caliper_view_logic::{
-    DashboardState, EfficiencyScatterModel, ExportThemePreference, ExportWriteSummary,
-    GroupedBarChartModel, LiveTelemetryBuffer, MultiBatchLineChartModel, PresetFormInput,
-    PresetValidationError, RadarAxis, RadarAxisLeader, RadarChartModel, ReportFormat, ReportInput,
-    ReportOptions, ScatterXAxis, SensorComponent, TITLE_BAR_HEIGHT, TelemetryDimension,
-    ThermalComparisonModel, TimedTelemetrySample, WorkloadOption, batch_scenario_key,
-    build_capability_radar, build_dense_series_grid, build_efficiency_scatter,
-    build_live_dimension_chart, build_series_line_chart, build_stable_grouped_bar_chart,
-    build_telemetry_timeline_chart_preparsed, build_thermal_comparison_preparsed,
-    collect_unique_tags, compute_dashboard_progress, compute_plot_height, compute_radar_layout,
-    current_export_timestamp_utc, default_export_target, describe_run_strategy,
-    equalize_preset_weights, export_format, export_markdown, format_tags, list_curve_workloads,
-    list_scatter_workloads, live_buffer_from_stream, metric_available_preparsed,
-    normalize_optional_setting, page_content_width, parse_cooldown_ms, parse_rounds_input,
-    parse_stress_minutes_input, parse_tags, pick_quick_compare_baseline, preparse_telemetry_stream,
-    resolve_batch_label, sample_telemetry_streams, sample_tuning_batches, scenario_title,
+    CompactComparisonModel, CompareMetric, DashboardState, EfficiencyScatterModel,
+    ExportThemePreference, ExportWriteSummary, GroupedBarChartModel, LIVE_STREAM_GAP_MS,
+    LiveTelemetryBuffer, MultiBatchLineChartModel, PresetFormInput, PresetValidationError,
+    RadarAxis, RadarAxisLeader, RadarChartModel, ReportFormat, ReportInput, ReportOptions,
+    ScatterXAxis, SensorComponent, TITLE_BAR_HEIGHT, TelemetryDimension, ThermalComparisonModel,
+    TimedTelemetrySample, TrendKind, WorkloadOption, batch_scenario_key, build_capability_radar,
+    build_compact_comparison, build_comparison_trend_chart, build_dense_series_grid,
+    build_efficiency_scatter, build_live_dimension_chart, build_series_line_chart,
+    build_stable_grouped_bar_chart, build_telemetry_timeline_chart_preparsed,
+    build_thermal_comparison_preparsed, collect_unique_tags, compute_dashboard_progress,
+    compute_plot_height, compute_radar_layout, current_export_timestamp_utc, default_export_target,
+    describe_run_strategy, describe_stress_run, equalize_preset_weights, export_format,
+    export_markdown, format_tags, list_curve_workloads, list_scatter_workloads,
+    live_buffer_from_stream, live_readings, metric_available_preparsed, normalize_optional_setting,
+    page_content_width, parse_cooldown_ms, parse_rounds_input, parse_stress_minutes_input,
+    parse_tags, pick_quick_compare_baseline, preparse_telemetry_stream, resolve_batch_label,
+    sample_telemetry_streams, sample_tuning_batches, scenario_title, smooth_stream_points,
     step_editable_weight, summarize_radar_leaders, template_from_builtin_scenario, tr, trf,
     unique_clone_preset_name, validate_and_build_preset, weights_to_editable_points,
     write_report_bundle_atomic,
 };
-use caliper_workloads::RunConfig;
+use caliper_workloads::{RunConfig, StressProgress};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement;
@@ -122,12 +127,11 @@ impl RunModeChoice {
 
 /// Quick round shortcuts offered next to the custom rounds input.
 pub const ROUNDS_PRESETS: [u32; 3] = [3, 5, 10];
-/// Stress duration shortcuts (minutes) offered next to the duration input.
-pub const STRESS_MINUTE_PRESETS: [u64; 3] = [10, 30, 60];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CompareChartMode {
-    GroupedBar,
+    CompactTable,
+    Trend,
     Thermals,
     MultiLine,
     Radar,
@@ -208,7 +212,10 @@ struct SmokeStep {
     template_step: bool,
     thermal_dimension: TelemetryDimension,
     thermal_component: SensorComponent,
+    compare_metric: CompareMetric,
+    trend_kind: TrendKind,
     run_mode: RunModeChoice,
+    stress_target: StressTarget,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -238,6 +245,8 @@ struct CompareCacheKey {
     selected_ids: Vec<String>,
     baseline_id: Option<String>,
     mode: CompareChartMode,
+    compare_metric: CompareMetric,
+    trend_kind: TrendKind,
     curve_workload: Option<String>,
     scatter_workload: Option<String>,
     thermal_dimension: TelemetryDimension,
@@ -259,6 +268,8 @@ pub struct CompareViewCache {
     pub baseline_id: String,
     pub report: Option<Arc<ComparisonReport>>,
     pub grouped_bar: Option<Arc<GroupedBarChartModel>>,
+    pub compact_table: Option<Arc<CompactComparisonModel>>,
+    pub trend: Option<CachedLineChart>,
     pub thermal_comparison: Option<Arc<ThermalComparisonModel>>,
     pub thermal_component_available: Vec<bool>,
     pub thermal_timeline: Option<CachedLineChart>,
@@ -315,6 +326,8 @@ pub struct CaliperApp {
     pub baseline_batch_id: Option<String>,
     pub force_sample_preview: bool,
     pub compare_chart_mode: CompareChartMode,
+    pub compare_metric: CompareMetric,
+    pub trend_kind: TrendKind,
     pub selected_curve_workload: Option<String>,
     pub selected_scatter_workload: Option<String>,
     pub scatter_x_axis: ScatterXAxis,
@@ -324,6 +337,8 @@ pub struct CaliperApp {
     compare_cache_rev: u64,
     pub compare_plot_view: Entity<PlotSlotView>,
     pub live_plot_view: Entity<PlotSlotView>,
+    pub live_stream_view: Entity<LiveStreamView>,
+    pub live_tiles_view: Entity<LiveTilesView>,
     pub live_progress_view: Entity<LiveProgressView>,
     live_buffer_rev: u64,
     live_chart_cache: Option<LiveChartCache>,
@@ -335,6 +350,7 @@ pub struct CaliperApp {
     pub tags_input: Entity<InputState>,
     pub notes_input: Entity<InputState>,
     pub run_mode: RunModeChoice,
+    pub stress_target: StressTarget,
     pub rounds_input: Entity<InputState>,
     pub stress_minutes_input: Entity<InputState>,
     pub run_mode_error: Option<&'static str>,
@@ -347,6 +363,8 @@ pub struct CaliperApp {
     pub run_elapsed_ms: u64,
     pub run_current_workload: Option<String>,
     pub run_strategy: RunStrategy,
+    pub active_stress_target: Option<StressTarget>,
+    pub stress_status: Option<StressProgress>,
     pub run_title: String,
     pub run_telemetry_active: bool,
     pub dashboard_open: bool,
@@ -455,6 +473,9 @@ impl CaliperApp {
                 .collect();
         let compare_plot_view = cx.new(|_| PlotSlotView::new());
         let live_plot_view = cx.new(|_| PlotSlotView::new());
+        let live_stream_view = cx.new(|_| LiveStreamView::new());
+        let weak_for_tiles = cx.entity().downgrade();
+        let live_tiles_view = cx.new(move |_| LiveTilesView::new(weak_for_tiles));
         let live_progress_view = cx.new(|_| LiveProgressView::new());
 
         let label_input = input(
@@ -471,7 +492,8 @@ impl CaliperApp {
         let preset_cooldown_input = input(window, cx, "500", Some("500".to_string()));
         let preset_soak_input = input(window, cx, t(lang, "Default"), None);
         let rounds_input = input(window, cx, "5", Some("5".to_string()));
-        let stress_minutes_input = input(window, cx, "30", Some("30".to_string()));
+        let default_stress = DEFAULT_STRESS_MINUTES.to_string();
+        let stress_minutes_input = input(window, cx, &default_stress, Some(default_stress.clone()));
         let export_title_input = input(window, cx, t(lang, "Auto-generated title"), None);
         let cooldown_input = input(window, cx, "500", Some(config.cooldown_ms.to_string()));
         let storage_dir_input = input(
@@ -575,7 +597,9 @@ impl CaliperApp {
             selected_compare_ids: Vec::new(),
             baseline_batch_id: None,
             force_sample_preview: false,
-            compare_chart_mode: CompareChartMode::GroupedBar,
+            compare_chart_mode: CompareChartMode::CompactTable,
+            compare_metric: CompareMetric::Result,
+            trend_kind: TrendKind::Scores,
             selected_curve_workload: None,
             selected_scatter_workload: None,
             scatter_x_axis: ScatterXAxis::AvgPowerW,
@@ -585,6 +609,8 @@ impl CaliperApp {
             compare_cache_rev: 0,
             compare_plot_view,
             live_plot_view,
+            live_stream_view,
+            live_tiles_view,
             live_progress_view,
             live_buffer_rev: 0,
             live_chart_cache: None,
@@ -594,6 +620,7 @@ impl CaliperApp {
             label_input,
             tags_input,
             notes_input,
+            stress_target: StressTarget::Cpu,
             rounds_input,
             stress_minutes_input,
             run_mode_error: None,
@@ -605,6 +632,8 @@ impl CaliperApp {
             run_elapsed_ms: 0,
             run_current_workload: None,
             run_strategy: RunStrategy::Standard,
+            active_stress_target: None,
+            stress_status: None,
             run_title: String::new(),
             run_telemetry_active: false,
             dashboard_open: false,
@@ -764,6 +793,14 @@ impl CaliperApp {
         self.live_chart_cache.as_ref()?.model.as_ref()
     }
 
+    /// `true` when the active live dashboard dimension has at least one sensor channel with data.
+    pub fn live_dimension_has_data(&self) -> bool {
+        self.dashboard_dimension
+            .metrics()
+            .iter()
+            .any(|&m| self.live_buffer.has_metric(m))
+    }
+
     fn bump_batches_rev(&mut self) {
         self.batches_rev = self.batches_rev.wrapping_add(1).max(1);
     }
@@ -858,6 +895,8 @@ impl CaliperApp {
             selected_ids: self.selected_compare_ids.clone(),
             baseline_id: self.baseline_batch_id.clone(),
             mode: self.compare_chart_mode,
+            compare_metric: self.compare_metric,
+            trend_kind: self.trend_kind,
             curve_workload: self.selected_curve_workload.clone(),
             scatter_workload: self.selected_scatter_workload.clone(),
             thermal_dimension: self.thermal_dimension,
@@ -880,6 +919,8 @@ impl CaliperApp {
         };
 
         let mut grouped_bar = None;
+        let mut compact_table = None;
+        let mut trend = None;
         let mut thermal_comparison = None;
         let mut thermal_component_available = Vec::new();
         let mut thermal_timeline = None;
@@ -893,9 +934,29 @@ impl CaliperApp {
 
         if let Some(ref rep) = report {
             match self.compare_chart_mode {
-                CompareChartMode::GroupedBar => {
-                    grouped_bar =
-                        Some(Arc::new(build_stable_grouped_bar_chart(rep, &selected_vec)));
+                CompareChartMode::CompactTable => {
+                    let grouped = build_stable_grouped_bar_chart(rep, &selected_vec);
+                    let compact = build_compact_comparison(
+                        self.lang,
+                        &grouped,
+                        rep,
+                        &selected_vec,
+                        self.compare_metric,
+                    );
+                    grouped_bar = Some(Arc::new(grouped));
+                    compact_table = Some(Arc::new(compact));
+                }
+                CompareChartMode::Trend => {
+                    trend = build_comparison_trend_chart(
+                        self.lang,
+                        rep,
+                        &selected_vec,
+                        self.trend_kind,
+                    )
+                    .map(|m| {
+                        let dense = Arc::from(build_dense_series_grid(&m));
+                        (Arc::new(m), dense)
+                    });
                 }
                 CompareChartMode::Thermals => {
                     let timed_streams =
@@ -967,6 +1028,8 @@ impl CaliperApp {
             baseline_id,
             report,
             grouped_bar,
+            compact_table,
+            trend,
             thermal_comparison,
             thermal_component_available,
             thermal_timeline,
@@ -1114,7 +1177,30 @@ impl CaliperApp {
                 }
                 _ => (PlotSlotKey::empty(is_dark), PlotSlot::Empty),
             },
-            CompareChartMode::GroupedBar => (PlotSlotKey::empty(is_dark), PlotSlot::Empty),
+            CompareChartMode::Trend => match cache.trend.as_ref() {
+                Some((model, dense)) => {
+                    let id = format!("compare-trend-{}", model.workload_id);
+                    let key = PlotSlotKey::multi_line(
+                        &id, cache.rev, plot_h, lang, is_dark, false, false, false, false,
+                    );
+                    let slot = PlotSlot::MultiLine {
+                        id: SharedString::from(id),
+                        model: Arc::clone(model),
+                        dense_ys: Arc::clone(dense),
+                        baseline_batch_id: None,
+                        lang,
+                        model_rev: cache.rev,
+                        height: plot_h,
+                        smooth: false,
+                        fill_area: false,
+                        exact_y_domain: false,
+                        live_tail_dot: false,
+                    };
+                    (key, slot)
+                }
+                None => (PlotSlotKey::empty(is_dark), PlotSlot::Empty),
+            },
+            CompareChartMode::CompactTable => (PlotSlotKey::empty(is_dark), PlotSlot::Empty),
         };
 
         self.compare_plot_view
@@ -1167,25 +1253,148 @@ impl CaliperApp {
                 completed: self.run_completed,
             },
         );
-        let preset_iters = self
-            .selected_preset_id
-            .as_deref()
-            .and_then(|pid| self.custom_presets.iter().find(|p| p.id == pid))
-            .map_or(self.config.default_iterations, |p| p.default_iterations);
-        let strategy_text = describe_run_strategy(lang, self.run_strategy, preset_iters);
+        let strategy_text = if let Some(target) = self.active_stress_target {
+            let secs = self
+                .run_strategy
+                .stress_duration_secs()
+                .unwrap_or(DEFAULT_STRESS_MINUTES * 60);
+            describe_stress_run(lang, target, secs)
+        } else {
+            let preset_iters = self
+                .selected_preset_id
+                .as_deref()
+                .and_then(|pid| self.custom_presets.iter().find(|p| p.id == pid))
+                .map_or(self.config.default_iterations, |p| p.default_iterations);
+            describe_run_strategy(lang, self.run_strategy, preset_iters)
+        };
         let state = LiveProgressState {
             lang,
             is_dark,
             progress,
             strategy_text,
+            stress_status: self.stress_status.clone(),
             run_notices: self.run_notices.clone(),
         };
         self.live_progress_view
             .update(cx, |v, cx| v.set_state(state, cx));
     }
 
+    fn sync_live_tiles_view(&self, cx: &mut Context<Self>) {
+        if !self.run_telemetry_active {
+            return;
+        }
+        let lang = self.lang;
+        let is_dark = cx.theme().mode.is_dark();
+        let has_samples = !self.live_buffer.is_empty();
+        let tiles = TelemetryDimension::ALL
+            .into_iter()
+            .map(|dim| {
+                let readings = live_readings(&self.live_buffer, dim);
+                let sparklines = readings
+                    .iter()
+                    .filter(|r| r.available())
+                    .map(|r| {
+                        (
+                            self.live_buffer.smoothed_sparkline_values(r.metric, 64),
+                            r.metric.component().color_hex(),
+                        )
+                    })
+                    .filter(|(vals, _)| vals.len() >= 2)
+                    .collect();
+                LiveTileSnapshot {
+                    dim,
+                    readings,
+                    sparklines,
+                    y_domain: self.live_buffer.stabilized_domain(dim),
+                }
+            })
+            .collect();
+        let active_dim = self.dashboard_dimension;
+        let legend = active_dim
+            .metrics()
+            .iter()
+            .filter(|&&m| self.live_buffer.has_metric(m))
+            .map(|&m| {
+                let comp = m.component();
+                LiveLegendEntry {
+                    label: tr(lang, comp.label()).to_string(),
+                    color_hex: comp.color_hex(),
+                    peak: self.live_buffer.peak(m),
+                }
+            })
+            .collect();
+        let state = LiveTilesState {
+            lang,
+            is_dark,
+            has_samples,
+            active_dim,
+            tiles,
+            legend,
+            unit_symbol: active_dim.unit_symbol().to_string(),
+        };
+        self.live_tiles_view
+            .update(cx, |v, cx| v.set_state(state, cx));
+    }
+
+    fn sync_live_stream_view(&self, cx: &mut Context<Self>) {
+        let is_dark = cx.theme().mode.is_dark();
+        if !self.is_running || !self.run_telemetry_active || self.live_buffer.is_empty() {
+            self.live_stream_view.update(cx, |v, cx| v.clear(cx));
+            return;
+        }
+        let dim = self.dashboard_dimension;
+        let lang = self.lang;
+        let series: Vec<LiveStreamSeries> = dim
+            .metrics()
+            .iter()
+            .filter_map(|&m| {
+                let raw = self.live_buffer.recent_series(m);
+                if raw.is_empty() {
+                    return None;
+                }
+                let smoothed = smooth_stream_points(&raw, LIVE_STREAM_GAP_MS);
+                let comp = m.component();
+                Some(LiveStreamSeries {
+                    label: tr(lang, comp.label()).to_string(),
+                    color_hex: comp.color_hex(),
+                    points: Arc::from(smoothed),
+                })
+            })
+            .collect();
+        if series.is_empty() {
+            self.live_stream_view.update(cx, |v, cx| v.clear(cx));
+            return;
+        }
+        let dim_key = match dim {
+            TelemetryDimension::Temperature => 0,
+            TelemetryDimension::Power => 1,
+            TelemetryDimension::Clock => 2,
+            TelemetryDimension::Utilization => 3,
+        };
+        let frame = LiveStreamFrame {
+            rev: self.live_buffer_rev,
+            dimension_key: dim_key,
+            unit_symbol: dim.unit_symbol().to_string(),
+            series,
+            latest_ms: self.live_buffer.latest_t_ms().unwrap_or(0) as f64,
+            target_domain: self.live_buffer.stabilized_domain(dim),
+            run_started_at: self.run_started_at,
+            live: self.is_running,
+            is_dark,
+        };
+        self.live_stream_view
+            .update(cx, |v, cx| v.set_frame(frame, cx));
+    }
+
     fn sync_live_views(&mut self, cx: &mut Context<Self>) {
         self.sync_live_progress_view(cx);
+        self.sync_live_tiles_view(cx);
+        if self.is_running {
+            self.sync_live_stream_view(cx);
+            return;
+        }
+        self.live_stream_view.update(cx, |v, cx| v.clear(cx));
+        self.ensure_live_chart_cache();
         let is_dark = cx.theme().mode.is_dark();
         let lang = self.lang;
         let plot_h = pages::run_dashboard::LIVE_PLOT_HEIGHT;
@@ -1199,7 +1408,7 @@ impl CaliperApp {
                 let dense = cache.dense_ys.as_ref().unwrap();
                 let id = format!("dash-live-plot-{}", model.workload_id);
                 let key = PlotSlotKey::multi_line(
-                    &id, cache.rev, plot_h, lang, is_dark, true, true, true, true,
+                    &id, cache.rev, plot_h, lang, is_dark, true, true, true, false,
                 );
                 let slot = PlotSlot::MultiLine {
                     id: SharedString::from(id),
@@ -1212,7 +1421,7 @@ impl CaliperApp {
                     smooth: true,
                     fill_area: true,
                     exact_y_domain: true,
-                    live_tail_dot: true,
+                    live_tail_dot: false,
                 };
                 (key, slot)
             }
@@ -1559,6 +1768,14 @@ impl CaliperApp {
         cx.notify();
     }
 
+    pub fn set_stress_target(&mut self, target: StressTarget, cx: &mut Context<Self>) {
+        if !self.is_running {
+            self.stress_target = target;
+            self.run_mode_error = None;
+            cx.notify();
+        }
+    }
+
     pub fn set_stress_minutes(
         &mut self,
         minutes: u64,
@@ -1577,6 +1794,20 @@ impl CaliperApp {
             self.prefer_available_thermal_component();
         }
         cx.notify();
+    }
+
+    pub fn set_compare_metric(&mut self, metric: CompareMetric, cx: &mut Context<Self>) {
+        if self.compare_metric != metric {
+            self.compare_metric = metric;
+            cx.notify();
+        }
+    }
+
+    pub fn set_trend_kind(&mut self, kind: TrendKind, cx: &mut Context<Self>) {
+        if self.trend_kind != kind {
+            self.trend_kind = kind;
+            cx.notify();
+        }
     }
 
     pub fn set_thermal_dimension(&mut self, dimension: TelemetryDimension, cx: &mut Context<Self>) {
@@ -2241,7 +2472,10 @@ impl CaliperApp {
                     };
                     app.selected_preset_id = app.custom_presets.first().map(|p| p.id.clone());
                     app.run_mode = step.run_mode;
+                    app.stress_target = step.stress_target;
                     app.compare_chart_mode = step.mode;
+                    app.compare_metric = step.compare_metric;
+                    app.trend_kind = step.trend_kind;
                     app.selected_curve_workload = step.curve_workload.map(str::to_string);
                     app.scatter_x_axis = step.x_axis;
                     app.diff_only_changed = step.diff_only_changed;
@@ -2315,13 +2549,28 @@ impl CaliperApp {
                 self.dashboard_open = true;
                 self.is_running = !finished;
                 self.run_completed = finished;
-                self.run_strategy = RunStrategy::stress_minutes(30);
+                self.run_strategy = RunStrategy::stress_minutes(DEFAULT_STRESS_MINUTES);
+                self.active_stress_target = Some(StressTarget::CpuGpu);
+                self.stress_status = Some(StressProgress {
+                    target: StressTarget::CpuGpu,
+                    elapsed_ms: if finished { 600_000 } else { 254_000 },
+                    duration_ms: 600_000,
+                    cpu_gflops: Some(1548.6),
+                    gpu_gflops: Some(28_710.0),
+                    cpu_checks: 462_000,
+                    cpu_errors: 0,
+                    gpu_checks: 1_720,
+                    gpu_errors: 0,
+                    cpu_threads: 16,
+                    gpu_unavailable: false,
+                });
                 self.run_title = "BIOS 1402 | EXPO 6000 + CO -15".into();
-                self.run_total = 7;
-                self.run_step = if finished { 7 } else { 3 };
-                self.run_pass = 2;
-                self.run_elapsed_ms = if finished { 1_800_000 } else { 754_000 };
-                self.run_current_workload = (!finished).then(|| "cpu.fp64_gemm_mt.v2".to_string());
+                self.run_total = 1;
+                self.run_step = 1;
+                self.run_pass = 0;
+                self.run_elapsed_ms = if finished { 600_000 } else { 254_000 };
+                self.run_current_workload =
+                    (!finished).then(|| StressTarget::CpuGpu.progress_workload_id().to_string());
                 self.run_telemetry_active = true;
                 self.last_completed_batch = if finished { batch.cloned() } else { None };
             }
@@ -2615,16 +2864,6 @@ impl CaliperApp {
         if self.is_running {
             return;
         }
-        let Some(preset) = self
-            .selected_preset_id
-            .as_ref()
-            .and_then(|pid| self.custom_presets.iter().find(|p| p.id == *pid))
-            .cloned()
-        else {
-            self.run_notices = vec![Notice::warning("Select or create a preset first.", vec![])];
-            cx.notify();
-            return;
-        };
         let strategy = match self.resolve_run_strategy(cx) {
             Ok(s) => s,
             Err(key) => {
@@ -2637,38 +2876,80 @@ impl CaliperApp {
         let raw_label = self.label_input.read(cx).value().to_string();
         let raw_tags = self.tags_input.read(cx).value().to_string();
         let notes = self.notes_input.read(cx).value().trim().to_string();
-
-        let title = preset.name.clone();
-        let fallback_label = match strategy {
-            RunStrategy::Quick => tf(self.lang, "{0} (Quick)", &[&title]),
-            RunStrategy::Stress { duration_secs } => tf(
-                self.lang,
-                "{0} (Stress {1} min)",
-                &[&title, &duration_secs.div_ceil(60)],
-            ),
-            _ => title.clone(),
-        };
-        let label = resolve_batch_label(&raw_label, &fallback_label, false);
         let tags = parse_tags(&raw_tags);
-        let run_config = RunConfig {
-            iterations: preset.default_iterations.clamp(1, 20),
-            quick: false,
-            cooldown_ms: preset.cooldown_ms,
-            threads_override: None,
-            soak_duration_secs: preset.soak_duration_secs,
-            storage_dir: self.config.storage_dir.as_ref().map(PathBuf::from),
-            gpu_adapter_filter: self.config.gpu_adapter_filter.clone(),
-        };
 
+        let (target, fallback_label, run_config, run_total, initial_wl, stress_target) =
+            if self.run_mode == RunModeChoice::Stress {
+                let duration_secs = strategy
+                    .stress_duration_secs()
+                    .unwrap_or(DEFAULT_STRESS_MINUTES * 60);
+                let st = self.stress_target;
+                let fallback = describe_stress_run(self.lang, st, duration_secs);
+                let cfg = RunConfig {
+                    storage_dir: self.config.storage_dir.as_ref().map(PathBuf::from),
+                    gpu_adapter_filter: self.config.gpu_adapter_filter.clone(),
+                    ..RunConfig::default()
+                };
+                (
+                    RunTarget::Stress {
+                        target: st,
+                        duration_secs,
+                    },
+                    fallback,
+                    cfg,
+                    1_usize,
+                    Some(st.progress_workload_id().to_string()),
+                    Some(st),
+                )
+            } else {
+                let Some(preset) = self
+                    .selected_preset_id
+                    .as_ref()
+                    .and_then(|pid| self.custom_presets.iter().find(|p| p.id == *pid))
+                    .cloned()
+                else {
+                    self.run_notices =
+                        vec![Notice::warning("Select or create a preset first.", vec![])];
+                    cx.notify();
+                    return;
+                };
+                let title = preset.name.clone();
+                let fallback = match strategy {
+                    RunStrategy::Quick => tf(self.lang, "{0} (Quick)", &[&title]),
+                    _ => title,
+                };
+                let cfg = RunConfig {
+                    iterations: preset.default_iterations.clamp(1, 20),
+                    quick: false,
+                    cooldown_ms: preset.cooldown_ms,
+                    threads_override: None,
+                    soak_duration_secs: preset.soak_duration_secs,
+                    storage_dir: self.config.storage_dir.as_ref().map(PathBuf::from),
+                    gpu_adapter_filter: self.config.gpu_adapter_filter.clone(),
+                };
+                let total = preset.workloads.len();
+                (
+                    RunTarget::CustomPreset(preset),
+                    fallback,
+                    cfg,
+                    total,
+                    None,
+                    None,
+                )
+            };
+
+        let label = resolve_batch_label(&raw_label, &fallback_label, false);
         let cancel = Arc::new(AtomicBool::new(false));
         self.is_running = true;
         self.run_completed = false;
-        self.run_step = 0;
-        self.run_total = preset.workloads.len();
+        self.run_step = usize::from(stress_target.is_some());
+        self.run_total = run_total;
         self.run_pass = 0;
         self.run_elapsed_ms = 0;
-        self.run_current_workload = None;
+        self.run_current_workload = initial_wl;
         self.run_strategy = strategy;
+        self.active_stress_target = stress_target;
+        self.stress_status = None;
         self.run_title = label.clone();
         self.run_telemetry_active = self.run_enable_telemetry;
         self.run_mode_error = None;
@@ -2676,6 +2957,7 @@ impl CaliperApp {
         self.stop_requested = false;
         self.live_buffer.clear();
         self.live_buffer_rev = self.live_buffer_rev.wrapping_add(1).max(1);
+        self.live_stream_view.update(cx, |v, cx| v.clear(cx));
         self.last_completed_batch = None;
         self.run_started_at = Some(Instant::now());
         self.run_cancel = Some(Arc::clone(&cancel));
@@ -2686,7 +2968,7 @@ impl CaliperApp {
         cx.notify();
 
         let request = RunRequest {
-            target: RunTarget::CustomPreset(preset),
+            target,
             label,
             tags,
             notes,
@@ -2720,6 +3002,7 @@ impl CaliperApp {
                         app.is_running = false;
                         app.active_run_task = None;
                         app._run_ticker = None;
+                        app.live_stream_view.update(cx, |v, cx| v.clear(cx));
                         cx.notify();
                     });
                     break;
@@ -2729,10 +3012,18 @@ impl CaliperApp {
                     .iter()
                     .any(|e| matches!(e, RunEvent::Completed { .. } | RunEvent::Failed(_)));
                 let updated = this.update(cx, |app, cx| {
+                    let had_stream = !app.live_buffer.is_empty() && app.live_dimension_has_data();
                     for event in events {
                         app.handle_run_event(event);
                     }
-                    cx.notify();
+                    let has_stream = !app.live_buffer.is_empty() && app.live_dimension_has_data();
+                    // Push incremental 500 ms ticks only to isolated leaf views so the outer
+                    // shell never re-renders while the live stream glides at vsync rate.
+                    if finished || had_stream != has_stream {
+                        cx.notify();
+                    } else if app.active_tab == ActiveTab::Run && app.dashboard_open {
+                        app.sync_live_views(cx);
+                    }
                 });
 
                 if finished || updated.is_err() {
@@ -2812,7 +3103,7 @@ impl CaliperApp {
         let mode = if is_stress {
             CompareChartMode::Thermals
         } else {
-            CompareChartMode::GroupedBar
+            CompareChartMode::CompactTable
         };
         self.set_compare_chart_mode(mode, cx);
         self.set_active_tab(ActiveTab::Compare, cx);
@@ -2849,6 +3140,10 @@ impl CaliperApp {
                 self.live_buffer.push(t_ms, *sample);
                 self.live_buffer_rev = self.live_buffer_rev.wrapping_add(1).max(1);
             }
+            RunEvent::StressStatus(status) => {
+                self.run_elapsed_ms = status.elapsed_ms;
+                self.stress_status = Some(*status);
+            }
             RunEvent::Completed {
                 output,
                 stopped_early,
@@ -2880,13 +3175,26 @@ impl CaliperApp {
         self.run_current_workload = None;
         self.refresh_run_elapsed();
 
-        // A stopped standard / rounds run is incomplete and would skew comparisons; a stopped
-        // stress loop keeps every completed pass (it covered all tests at least once).
-        let keep = !stopped_early || (self.run_strategy.is_stress() && covered_all);
+        let is_dedicated_stress = output
+            .batch
+            .run_profile
+            .as_ref()
+            .is_some_and(|p| p.is_dedicated_stress());
+        // Dedicated stress tests keep everything recorded even when stopped early; benchmark runs
+        // require full coverage so incomplete passes never skew multi-batch comparisons.
+        let keep = if is_dedicated_stress {
+            !output.batch.results.is_empty()
+        } else {
+            !stopped_early || (self.run_strategy.is_stress() && covered_all)
+        };
         if !keep {
             self.run_completed = false;
             self.run_notices.push(Notice::warning(
-                "Run stopped. Nothing was saved because not every test finished.",
+                if is_dedicated_stress {
+                    "Stress test produced no data. Nothing was saved."
+                } else {
+                    "Run stopped. Nothing was saved because not every test finished."
+                },
                 vec![],
             ));
             return;
@@ -2895,9 +3203,33 @@ impl CaliperApp {
         self.run_step = self.run_total;
         if stopped_early {
             self.run_notices.push(Notice::info(
-                "Stress test stopped early. The completed passes were saved.",
+                if is_dedicated_stress {
+                    "Stress test stopped early. The recorded data was saved."
+                } else {
+                    "Stress test stopped early. The completed passes were saved."
+                },
                 vec![],
             ));
+        }
+        if is_dedicated_stress {
+            let total_errors: u64 = output
+                .batch
+                .results
+                .iter()
+                .filter_map(|r| r.extra_metrics.get("error_count"))
+                .map(|v| (*v).max(0.0).round() as u64)
+                .sum();
+            if total_errors > 0 {
+                self.run_notices.push(Notice::error(
+                    "Stress test found {0} computation errors. The system is not stable at these settings.",
+                    vec![total_errors.to_string()],
+                ));
+            } else {
+                self.run_notices.push(Notice::success(
+                    "Stress test passed with zero computation errors.",
+                    vec![],
+                ));
+            }
         }
 
         match BatchStore::open(&self.data_dir) {
@@ -3075,7 +3407,6 @@ impl Render for CaliperApp {
                 self.sync_compare_plot_view(cx);
             }
             ActiveTab::Run if self.dashboard_open => {
-                self.ensure_live_chart_cache();
                 self.sync_live_views(cx);
             }
             _ => {}
@@ -3278,7 +3609,7 @@ fn build_smoke_walkthrough_steps() -> Vec<SmokeStep> {
                 tab: ActiveTab::Run,
                 lang,
                 theme,
-                mode: CompareChartMode::GroupedBar,
+                mode: CompareChartMode::CompactTable,
                 curve_workload: None,
                 x_axis: ScatterXAxis::AvgPowerW,
                 drawer: None,
@@ -3290,17 +3621,27 @@ fn build_smoke_walkthrough_steps() -> Vec<SmokeStep> {
                 template_step: false,
                 thermal_dimension: TelemetryDimension::Temperature,
                 thermal_component: SensorComponent::Cpu,
+                compare_metric: CompareMetric::Result,
+                trend_kind: TrendKind::Scores,
                 run_mode: RunModeChoice::Standard,
+                stress_target: StressTarget::Cpu,
             };
             let compare = |mode: CompareChartMode| SmokeStep {
                 tab: ActiveTab::Compare,
                 mode,
                 ..base.clone()
             };
-            // Run setup: preset list with every run mode, then the empty (template) state.
+            // Run setup: preset list with every run mode + dedicated stress targets, then empty.
             for run_mode in RunModeChoice::ALL {
                 steps.push(SmokeStep {
                     run_mode,
+                    ..base.clone()
+                });
+            }
+            for target in [StressTarget::Gpu, StressTarget::CpuGpu] {
+                steps.push(SmokeStep {
+                    run_mode: RunModeChoice::Stress,
+                    stress_target: target,
                     ..base.clone()
                 });
             }
@@ -3330,16 +3671,28 @@ fn build_smoke_walkthrough_steps() -> Vec<SmokeStep> {
                 dashboard: SmokeDashboard::Finished,
                 ..base.clone()
             });
-            steps.push(compare(CompareChartMode::GroupedBar));
-            // Compare page with Export Report drawer open
+            // Compact values table across metrics + baseline switching + Export drawer.
+            steps.push(compare(CompareChartMode::CompactTable));
+            steps.push(SmokeStep {
+                compare_metric: CompareMetric::Score,
+                ..compare(CompareChartMode::CompactTable)
+            });
+            steps.push(SmokeStep {
+                compare_metric: CompareMetric::PeakTemp,
+                baseline: Some("sample-03"),
+                ..compare(CompareChartMode::CompactTable)
+            });
             steps.push(SmokeStep {
                 drawer: Some(RightDrawer::ReportExport),
-                ..compare(CompareChartMode::GroupedBar)
+                ..compare(CompareChartMode::CompactTable)
             });
-            steps.push(SmokeStep {
-                baseline: Some("sample-03"),
-                ..compare(CompareChartMode::GroupedBar)
-            });
+            // Multi-batch trend line view across score delta, temperature, and power.
+            for kind in TrendKind::ALL {
+                steps.push(SmokeStep {
+                    trend_kind: kind,
+                    ..compare(CompareChartMode::Trend)
+                });
+            }
             // Thermal comparison + four-dimension timelines for every component.
             for dim in TelemetryDimension::ALL {
                 for component in SensorComponent::ALL {
@@ -3445,15 +3798,16 @@ fn smoke_demo_batches(samples: &[BenchmarkBatch]) -> Vec<BenchmarkBatch> {
         (ScenarioId::DeepLearning, None, "Local LLM", None),
         (
             ScenarioId::Custom,
-            Some("AIO 360 Thermal Stress"),
-            "30 min Cooler Check",
+            None,
+            "10 min Dual Cooler Check",
             Some(caliper_core::RunProfile {
                 mode: "stress".into(),
                 iterations: 1,
-                passes: 6,
-                target_duration_secs: Some(1800),
-                elapsed_secs: 1804,
+                passes: 1,
+                target_duration_secs: Some(600),
+                elapsed_secs: 602,
                 stopped_early: false,
+                stress_target: Some(StressTarget::CpuGpu),
             }),
         ),
     ];
@@ -3485,11 +3839,11 @@ pub fn apply_theme_preference(pref: ThemePreference, window: &mut Window, cx: &m
 mod tests {
     // Explicit imports: a glob of `super::*` would pull GPUI's `test` macro over `#[test]`.
     use super::{
-        ActiveTab, CompareChartMode, FOOTER_NAV_ITEM, Lang, Notice, PRIMARY_NAV_ITEMS,
-        ReportFormat, ReportOptions, RightDrawer, RunModeChoice, SensorComponent, SmokeDashboard,
-        SmokePresets, SmokeStep, TelemetryDimension, ThemePreference,
-        build_smoke_walkthrough_steps, smoke_demo_batches, smoke_demo_presets,
-        spawn_report_export_thread,
+        ActiveTab, CompareChartMode, CompareMetric, FOOTER_NAV_ITEM, Lang, Notice,
+        PRIMARY_NAV_ITEMS, ReportFormat, ReportOptions, RightDrawer, RunModeChoice,
+        SensorComponent, SmokeDashboard, SmokePresets, SmokeStep, StressTarget, TelemetryDimension,
+        ThemePreference, TrendKind, build_smoke_walkthrough_steps, smoke_demo_batches,
+        smoke_demo_presets, spawn_report_export_thread,
     };
 
     #[test]
@@ -3526,7 +3880,8 @@ mod tests {
                     assert!(subset.iter().any(|s| s.tab == tab), "{tab:?} missing");
                 }
                 for mode in [
-                    CompareChartMode::GroupedBar,
+                    CompareChartMode::CompactTable,
+                    CompareChartMode::Trend,
                     CompareChartMode::Thermals,
                     CompareChartMode::MultiLine,
                     CompareChartMode::Radar,
@@ -3538,6 +3893,24 @@ mod tests {
                             .any(|s| s.tab == ActiveTab::Compare && s.mode == mode)
                     );
                 }
+                for kind in TrendKind::ALL {
+                    assert!(
+                        subset
+                            .iter()
+                            .any(|s| s.mode == CompareChartMode::Trend && s.trend_kind == kind)
+                    );
+                }
+                for target in StressTarget::ALL {
+                    assert!(subset.iter().any(|s| {
+                        s.tab == ActiveTab::Run
+                            && s.run_mode == RunModeChoice::Stress
+                            && s.stress_target == target
+                    }));
+                }
+                assert!(subset.iter().any(|s| {
+                    s.mode == CompareChartMode::CompactTable
+                        && s.compare_metric == CompareMetric::PeakTemp
+                }));
                 for dim in TelemetryDimension::ALL {
                     for component in SensorComponent::ALL {
                         assert!(

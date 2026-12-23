@@ -3,7 +3,7 @@ use crate::charts::views::{PlotSlotView, cached_box_style};
 use crate::ui::{Lang, caption, card, ellipsize, hex_hsla, swatch, t};
 use caliper_view_logic::{
     MultiBatchLineChartModel, align_line_hover_slice_dense, direction_hint, format_axis_tick,
-    monotone_cubic_segments, padded_linear_domain, unit_label, workload_name,
+    monotone_cubic_segments, padded_linear_domain, tr, unit_label, workload_name,
 };
 use gpui_kit::component::plot::label::{TEXT_SIZE, measure_text_width};
 use gpui_kit::component::plot::scale::{Scale, ScaleLinear};
@@ -52,6 +52,7 @@ impl MultiSeriesLinePlot {
         exact_y_domain: bool,
         live_tail_dot: bool,
     ) -> Self {
+        let clamp_zero = !(model.workload_id.starts_with("trend.") && model.unit_symbol == "%");
         let y_domain = if exact_y_domain
             && model.y_min.is_finite()
             && model.y_max.is_finite()
@@ -59,7 +60,7 @@ impl MultiSeriesLinePlot {
         {
             (model.y_min, model.y_max)
         } else {
-            padded_linear_domain(model.y_min, model.y_max, 0.12, true)
+            padded_linear_domain(model.y_min, model.y_max, 0.14, clamp_zero)
         };
         let (lo, hi) = y_domain;
         let steps = (Y_TICK_COUNT - 1) as f64;
@@ -256,6 +257,20 @@ impl Plot for MultiSeriesLinePlot {
             .y(grid_ys)
             .stroke(chart_grid.opacity(0.45))
             .paint(&grid_bounds, window);
+
+        // Highlight the 0% baseline reference line on signed delta trend charts.
+        if self.y_domain.0 < 0.0
+            && self.y_domain.1 > 0.0
+            && let Some(y0) = y_scale.tick(&0.0)
+        {
+            window.paint_quad(fill(
+                Bounds::new(
+                    bounds.origin + point(px(left), px(y0 - 0.5)),
+                    size(px(plot_w), px(1.0)),
+                ),
+                muted_fg.opacity(0.45),
+            ));
+        }
 
         // X and Y axes with O(1) index mapping (zero ScalePoint / Vec<String> clones).
         let x_len = self.model.x_labels.len();
@@ -603,7 +618,11 @@ pub fn render_multi_line_card(
                         .text_sm()
                         .font_medium()
                         .text_color(theme.foreground)
-                        .child(workload_name(lang, &model.workload_id, &model.title).to_string()),
+                        .child(if model.workload_id.starts_with("trend.") {
+                            tr(lang, &model.title).to_string()
+                        } else {
+                            workload_name(lang, &model.workload_id, &model.title).to_string()
+                        }),
                 )
                 .child(caption(unit.clone(), cx)),
         )
