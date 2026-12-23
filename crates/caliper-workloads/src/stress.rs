@@ -45,9 +45,11 @@ const GPU_WG_X: u32 = 256;
 /// FMA loop rounds per GPU thread and dispatch (`256` FLOPs per round).
 const GPU_ROUNDS: u32 = 256;
 /// Independent output slots (= dispatches) per GPU submit; every slot is verified.
-const GPU_SLOTS: u64 = 4;
+/// Kept at 2 (~12 ms total submit) so WDDM can interleave desktop/GPUI frames smoothly while
+/// holding GPU utilization >= 98%.
+const GPU_SLOTS: u64 = 2;
 /// Target duration of a single GPU dispatch after calibration.
-const GPU_TARGET_DISPATCH_SECS: f64 = 0.008;
+const GPU_TARGET_DISPATCH_SECS: f64 = 0.006;
 /// Upper bound for calibrated workgroup rows (keeps buffers small and dispatches bounded).
 const GPU_WG_Y_MAX: u32 = 4096;
 /// Monitor loop granularity: cancellation latency and progress cadence.
@@ -897,8 +899,8 @@ mod tests {
 
     #[test]
     fn calibration_and_decay_helpers_are_bounded() {
-        assert_eq!(calibrated_wg_rows(16, 0.004), 32);
-        assert_eq!(calibrated_wg_rows(16, 0.016), 8);
+        assert_eq!(calibrated_wg_rows(16, 0.003), 32);
+        assert_eq!(calibrated_wg_rows(16, 0.012), 8);
         assert_eq!(calibrated_wg_rows(16, 10.0), 1);
         assert_eq!(calibrated_wg_rows(16, 1e-9), GPU_WG_Y_MAX);
         assert_eq!(calibrated_wg_rows(16, f64::NAN), 16);
