@@ -18,7 +18,10 @@ pub mod stress;
 pub use strategy::{
     PlanProgress, PlanTarget, StrategyRunOutput, resolve_run_config, run_with_strategy,
 };
-pub use stress::{STRESS_GEMM_N, StressProgress, StressRunConfig, run_sustained_stress};
+pub use stress::{
+    STRESS_GEMM_N, StressProgress, StressRunConfig, calibrate_cpu_batch_reps,
+    resolve_stress_cpu_isa, run_sustained_stress,
+};
 
 use caliper_core::{
     BASELINE_VERSION, BenchmarkBatch, CustomPreset, HardwareFingerprint, MetricUnit,

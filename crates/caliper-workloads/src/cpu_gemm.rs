@@ -310,6 +310,181 @@ fn kernel_tile_shape(isa: SimdIsa) -> (usize, usize) {
     }
 }
 
+/// Reusable per-thread GEMM packing buffer (WP-507) so sustained stress loops never hit the
+/// Windows process heap lock on every iteration.
+pub(crate) struct GemmScratch {
+    b_packed: Vec<f64>,
+}
+
+impl GemmScratch {
+    pub(crate) fn for_isa(isa: SimdIsa) -> Self {
+        let (_, nr) = kernel_tile_shape(isa.resolve_supported());
+        Self {
+            b_packed: vec![0.0_f64; KC * NC.div_ceil(nr) * nr],
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ptr(&self) -> *const f64 {
+        self.b_packed.as_ptr()
+    }
+}
+
+/// Immutable, pre-packed copy of `B` across all `(jc, pc)` macro-tiles (WP-507), shared read-only
+/// by CPU Maximum burn workers to eliminate per-rep packing traffic and saturate FMA pipelines.
+pub(crate) struct PrepackedMatrixB {
+    n: usize,
+    isa: SimdIsa,
+    mr: usize,
+    nr: usize,
+    /// Flat packed storage indexed by `(jc_idx * kc_blocks + pc_idx)` via `tile_offsets`.
+    data: Vec<f64>,
+    tile_offsets: Vec<(usize, usize)>,
+    kc_blocks: usize,
+}
+
+impl PrepackedMatrixB {
+    pub(crate) fn pack(b: &[f64], n: usize, requested_isa: SimdIsa) -> Self {
+        assert_eq!(b.len(), n * n, "matrix B length must equal n*n");
+        let isa = requested_isa.resolve_supported();
+        let (mr, nr) = kernel_tile_shape(isa);
+        let nc_blocks = n.div_ceil(NC);
+        let kc_blocks = n.div_ceil(KC);
+        let mut data = Vec::with_capacity(n.div_ceil(nr) * nr * n);
+        let mut tile_offsets = Vec::with_capacity(nc_blocks * kc_blocks);
+
+        for jc in (0..n).step_by(NC) {
+            let nc = (n - jc).min(NC);
+            let panels = nc.div_ceil(nr);
+            for pc in (0..n).step_by(KC) {
+                let kc = (n - pc).min(KC);
+                let len = panels * kc * nr;
+                let start = data.len();
+                data.resize(start + len, 0.0);
+                pack_b_panels(b, &mut data[start..start + len], n, pc, kc, jc, nc, nr);
+                tile_offsets.push((start, len));
+            }
+        }
+
+        Self {
+            n,
+            isa,
+            mr,
+            nr,
+            data,
+            tile_offsets,
+            kc_blocks,
+        }
+    }
+}
+
+/// Single-thread accumulated GEMM (`C = repeats * (A * B)`) reusing `scratch` with zero heap
+/// allocations. Used by the WP-507 Standard CPU burn loop.
+pub(crate) fn gemm_single_thread_accumulated_with_scratch(
+    a: &[f64],
+    b: &[f64],
+    c: &mut [f64],
+    n: usize,
+    repeats: usize,
+    requested_isa: SimdIsa,
+    scratch: &mut GemmScratch,
+) {
+    assert_eq!(a.len(), n * n, "matrix A length must equal n*n");
+    assert_eq!(b.len(), n * n, "matrix B length must equal n*n");
+    assert_eq!(c.len(), n * n, "matrix C length must equal n*n");
+    if n == 0 || repeats == 0 {
+        return;
+    }
+
+    let isa = requested_isa.resolve_supported();
+    let (mr, nr) = kernel_tile_shape(isa);
+    let required = KC * NC.div_ceil(nr) * nr;
+    debug_assert!(scratch.b_packed.len() >= required);
+    let b_packed = &mut scratch.b_packed[..required];
+
+    for rep in 0..repeats {
+        let a_ref = black_box(a);
+        let b_ref = black_box(b);
+        for jc in (0..n).step_by(NC) {
+            let nc = (n - jc).min(NC);
+            for pc in (0..n).step_by(KC) {
+                let kc = (n - pc).min(KC);
+                let first_k = rep == 0 && pc == 0;
+                pack_b_panels(b_ref, b_packed, n, pc, kc, jc, nc, nr);
+
+                for ic in (0..n).step_by(MC) {
+                    let mc = (n - ic).min(MC);
+                    let tile = TileContext {
+                        n,
+                        row_start: ic,
+                        c_row_offset: ic,
+                        mc,
+                        pc,
+                        kc,
+                        jc,
+                        nc,
+                        mr,
+                        nr,
+                        first_k,
+                    };
+                    compute_macro_tile(a_ref, b_packed, c, &tile, isa);
+                }
+            }
+        }
+        black_box(c[0]);
+    }
+}
+
+/// Single-thread accumulated GEMM (`C = repeats * (A * B)`) against a pre-packed read-only `B`
+/// matrix with zero heap allocations and zero inner-loop packing traffic. Used by WP-507 Maximum
+/// CPU burn workers to saturate full SIMD FMA pipelines and package PPT.
+pub(crate) fn gemm_single_thread_prepacked_accumulated(
+    a: &[f64],
+    b_prepacked: &PrepackedMatrixB,
+    c: &mut [f64],
+    repeats: usize,
+) {
+    let n = b_prepacked.n;
+    assert_eq!(a.len(), n * n, "matrix A length must equal n*n");
+    assert_eq!(c.len(), n * n, "matrix C length must equal n*n");
+    if n == 0 || repeats == 0 {
+        return;
+    }
+
+    let (mr, nr, isa) = (b_prepacked.mr, b_prepacked.nr, b_prepacked.isa);
+    for rep in 0..repeats {
+        let a_ref = black_box(a);
+        for (jc_idx, jc) in (0..n).step_by(NC).enumerate() {
+            let nc = (n - jc).min(NC);
+            for (pc_idx, pc) in (0..n).step_by(KC).enumerate() {
+                let kc = (n - pc).min(KC);
+                let first_k = rep == 0 && pc == 0;
+                let (off, len) = b_prepacked.tile_offsets[jc_idx * b_prepacked.kc_blocks + pc_idx];
+                let b_packed = black_box(&b_prepacked.data[off..off + len]);
+
+                for ic in (0..n).step_by(MC) {
+                    let mc = (n - ic).min(MC);
+                    let tile = TileContext {
+                        n,
+                        row_start: ic,
+                        c_row_offset: ic,
+                        mc,
+                        pc,
+                        kc,
+                        jc,
+                        nc,
+                        mr,
+                        nr,
+                        first_k,
+                    };
+                    compute_macro_tile(a_ref, b_packed, c, &tile, isa);
+                }
+            }
+        }
+        black_box(c[0]);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn gemm_row_band_repeated(
     a: &[f64],
@@ -742,5 +917,57 @@ mod tests {
         let mut nan_c = c;
         nan_c[3 * n + 5] = f64::NAN;
         assert!(!verify_gemm_result(&problem, &nan_c).passed);
+    }
+
+    #[test]
+    fn scratch_and_prepacked_accumulated_gemm_are_bit_identical_and_zero_reallocation() {
+        let n = 128;
+        let problem = GemmProblem::deterministic(n);
+        for isa in supported_isas() {
+            let mut scratch = GemmScratch::for_isa(isa);
+            let initial_ptr = scratch.ptr();
+            let prepacked = PrepackedMatrixB::pack(&problem.b, n, isa);
+
+            for &reps in &[1usize, 4, 16] {
+                let mut c_scratch = vec![0.0_f64; n * n];
+                let mut c_prepacked = vec![0.0_f64; n * n];
+                gemm_single_thread_accumulated_with_scratch(
+                    &problem.a,
+                    &problem.b,
+                    &mut c_scratch,
+                    n,
+                    reps,
+                    isa,
+                    &mut scratch,
+                );
+                gemm_single_thread_prepacked_accumulated(
+                    &problem.a,
+                    &prepacked,
+                    &mut c_prepacked,
+                    reps,
+                );
+                assert_eq!(
+                    scratch.ptr(),
+                    initial_ptr,
+                    "scratch buffer must never reallocate in the hot path"
+                );
+                assert_eq!(
+                    c_scratch.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    c_prepacked.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "scratch vs prepacked must be bit-identical for {} reps={reps}",
+                    isa.as_str()
+                );
+
+                let inv = 1.0 / (reps as f64);
+                let scaled: Vec<f64> = c_prepacked.iter().map(|&v| v * inv).collect();
+                let check = verify_gemm_result(&problem, &scaled);
+                assert!(
+                    check.passed,
+                    "accumulated GEMM ({}, reps={reps}) failed Freivalds check: rel_err={:e}",
+                    isa.as_str(),
+                    check.residual_rel_err
+                );
+            }
+        }
     }
 }

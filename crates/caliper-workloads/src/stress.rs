@@ -1,35 +1,45 @@
-//! Dedicated sustained CPU / GPU stress engine (WP-506).
+//! Dedicated sustained CPU / GPU stress engine (WP-506 / WP-507).
 //!
 //! Unlike the WP-504 preset stress loop (which cycles through many different benchmark kernels),
 //! this engine keeps the selected hardware under **one continuous, maximal load** for the whole
 //! duration, which is what thermal-solution, power-limit, and undervolt/overclock stability
 //! validation needs.
 //!
-//! * **CPU burn**: every logical processor runs its own L2/L3-resident FP64 DGEMM (shared `A`/`B`,
-//!   private `C`) on the verified SIMD micro-kernel. Every repetition is compared **bit-for-bit**
-//!   against a golden result that was computed twice (and verified by the Freivalds residual check)
-//!   before the burn starts, so a single flipped mantissa bit from an unstable core is caught.
-//! * **GPU burn**: the WGSL FP32 FMA kernel, auto-calibrated to ~8 ms per dispatch (well below the
+//! * **CPU burn** (WP-507 zero-allocation hot path, cache-line isolated worker counters):
+//!   - **Standard (`stress.cpu_burn_std.v2`)**: caps ISA at `AVX2+FMA` (256-bit) with a reusable
+//!     per-thread `GemmScratch` buffer (zero heap allocs in loop) — realistic heavy all-core load
+//!     for cooler/paste A/B without immediately slamming thermal walls.
+//!   - **Maximum (`stress.cpu_burn_max.v2`)**: enables the widest available ISA (e.g. `AVX-512`
+//!     512-bit FMA) against a shared read-only `PrepackedMatrixB` to eliminate inner-loop packing
+//!     and push FMA pipelines and package PPT to their hardware ceiling.
+//!   - Each worker accumulates a power-of-2 batch (`1..=32`, calibrated to ~12 ms) of
+//!     `C += A * B` so no earlier pass is silently overwritten, then compares the full `C` matrix
+//!     **bit-for-bit** against the verified golden result.
+//! * **GPU burn**: the WGSL FP32 FMA kernel, auto-calibrated to ~6 ms per dispatch (well below the
 //!   Windows TDR limit and short enough for the desktop compositor to interleave frames). Every
 //!   dispatch writes its own buffer slot and every slot is read back and compared bit-for-bit
 //!   against the golden per-workgroup sums.
 //!
-//! CPU burn threads run at `THREAD_PRIORITY_BELOW_NORMAL`: the load stays at 100% when nothing
+//! CPU burn threads run at `THREAD_PRIORITY_BELOW_NORMAL`: the load stays at ~100% when nothing
 //! else needs the CPU, while the UI thread, telemetry sampler, and GPU feeder are never starved.
 //! No existing benchmark kernel or score formula is modified.
 
-use crate::cpu_gemm::{GemmProblem, gemm_parallel_repeated, verify_gemm_result};
+use crate::cpu_gemm::{
+    GemmProblem, GemmScratch, PrepackedMatrixB, gemm_single_thread_accumulated_with_scratch,
+    gemm_single_thread_prepacked_accumulated, verify_gemm_result,
+};
 use crate::gpu::{FP32_ALPHA, FP32_BETA, create_simple_compute_pipeline, verify_fp32_outputs};
 use crate::gpu_context::{GpuContext, get_or_init_gpu_context};
 use crate::gpu_shaders::{FP32_COMPUTE_WGSL, Fp32Params, expected_fp32_workgroup_sum};
-use crate::simd::detect_best_isa;
+use crate::simd::{SimdIsa, detect_best_isa};
 use crate::strategy::StrategyRunOutput;
 use crate::{BatchRunOutput, build_batch, collect_result_warnings, utc_now_rfc3339};
 use caliper_core::{
-    HardwareFingerprint, RunProfile, STRESS_CPU_WORKLOAD_ID, STRESS_GPU_WORKLOAD_ID,
-    STRESS_WINDOW_SECS, ScenarioId, ScoreDirection, SeriesPoint, StressTarget, Subsystem,
-    TelemetryProvider, VerificationStatus, WorkloadResult, compute_sample_stats, normalized_score,
-    stress_reference, weighted_geometric_mean,
+    HardwareFingerprint, RunProfile, STRESS_CPU_MAX_WORKLOAD_ID, STRESS_CPU_STANDARD_WORKLOAD_ID,
+    STRESS_GPU_WORKLOAD_ID, STRESS_WINDOW_SECS, ScenarioId, ScoreDirection, SeriesPoint,
+    StressIntensity, StressTarget, Subsystem, TelemetryProvider, VerificationStatus,
+    WorkloadResult, compute_sample_stats, normalized_score, stress_reference,
+    weighted_geometric_mean,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
@@ -58,11 +68,41 @@ const MONITOR_TICK: Duration = Duration::from_millis(100);
 const PROGRESS_EVERY: Duration = Duration::from_millis(500);
 /// Rolling span used for the instantaneous throughput readout.
 const RATE_SPAN: Duration = Duration::from_millis(1500);
+/// Target duration of one accumulated CPU GEMM batch before bit-exact check (~12 ms).
+const CPU_TARGET_BATCH_SECS: f64 = 0.012;
+/// Maximum power-of-2 GEMM repetitions accumulated per CPU verification batch.
+const CPU_MAX_BATCH_REPS: usize = 32;
+
+/// Selects the SIMD ISA used by CPU burn workers for a given intensity tier.
+pub fn resolve_stress_cpu_isa(intensity: StressIntensity) -> SimdIsa {
+    match intensity {
+        StressIntensity::Standard => SimdIsa::Avx2Fma.resolve_supported(),
+        StressIntensity::Maximum => detect_best_isa(),
+    }
+}
+
+/// Calibrates a power-of-2 batch repetition count (`1..=32`) targeting [`CPU_TARGET_BATCH_SECS`]
+/// per bit-exact verification cycle.
+pub fn calibrate_cpu_batch_reps(single_rep_secs: f64) -> usize {
+    if !single_rep_secs.is_finite() || single_rep_secs <= 0.0 {
+        return 1;
+    }
+    let target = (CPU_TARGET_BATCH_SECS / single_rep_secs)
+        .round()
+        .clamp(1.0, CPU_MAX_BATCH_REPS as f64) as usize;
+    let mut reps = 1_usize;
+    while reps * 2 <= target && reps < CPU_MAX_BATCH_REPS {
+        reps *= 2;
+    }
+    reps
+}
 
 /// What a sustained stress run should load and for how long.
 #[derive(Debug, Clone)]
 pub struct StressRunConfig {
     pub target: StressTarget,
+    /// CPU stress intensity tier (ignored for GPU-only runs).
+    pub intensity: StressIntensity,
     pub duration: Duration,
     /// Width of one persisted throughput window (defaults to [`STRESS_WINDOW_SECS`]).
     pub window: Duration,
@@ -75,11 +115,17 @@ impl StressRunConfig {
     pub fn new(target: StressTarget, duration: Duration) -> Self {
         Self {
             target,
+            intensity: StressIntensity::Standard,
             duration,
             window: Duration::from_secs(STRESS_WINDOW_SECS),
             threads_override: None,
             gpu_adapter_filter: None,
         }
+    }
+
+    pub fn with_intensity(mut self, intensity: StressIntensity) -> Self {
+        self.intensity = intensity;
+        self
     }
 }
 
@@ -87,6 +133,7 @@ impl StressRunConfig {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StressProgress {
     pub target: StressTarget,
+    pub intensity: Option<StressIntensity>,
     pub elapsed_ms: u64,
     pub duration_ms: u64,
     /// Instantaneous CPU throughput (GFLOP/s) over the last ~1.5 s.
@@ -108,17 +155,29 @@ impl StressProgress {
     }
 }
 
-/// Lock-free counters shared between burn workers and the monitor.
+/// 64-byte cache-line wrapper preventing false sharing across cores and CCDs.
+#[repr(align(64))]
 #[derive(Default)]
+struct CachePadded<T>(T);
+
+/// Per-worker cache-line-isolated CPU burn counters (written solely by its owning thread).
+#[repr(align(64))]
+#[derive(Default)]
+struct CpuWorkerCounters {
+    flops: AtomicU64,
+    checks: AtomicU64,
+    errors: AtomicU64,
+}
+
+/// Lock-free counters shared between burn workers and the monitor, padded to avoid false sharing.
 struct Shared {
-    stop: AtomicBool,
-    cpu_flops: AtomicU64,
-    cpu_checks: AtomicU64,
-    cpu_errors: AtomicU64,
-    gpu_flops: AtomicU64,
-    gpu_checks: AtomicU64,
-    gpu_errors: AtomicU64,
-    gpu_finished: AtomicBool,
+    stop: CachePadded<AtomicBool>,
+    cpu_workers: Vec<CpuWorkerCounters>,
+    cpu_golden_errors: CachePadded<AtomicU64>,
+    gpu_flops: CachePadded<AtomicU64>,
+    gpu_checks: CachePadded<AtomicU64>,
+    gpu_errors: CachePadded<AtomicU64>,
+    gpu_finished: CachePadded<AtomicBool>,
     cpu_first_error: Mutex<Option<String>>,
     gpu_first_error: Mutex<Option<String>>,
     gpu_unavailable: Mutex<Option<String>>,
@@ -126,6 +185,45 @@ struct Shared {
 }
 
 impl Shared {
+    fn new(cpu_worker_count: usize) -> Self {
+        let mut cpu_workers = Vec::with_capacity(cpu_worker_count);
+        for _ in 0..cpu_worker_count {
+            cpu_workers.push(CpuWorkerCounters::default());
+        }
+        Self {
+            stop: CachePadded(AtomicBool::new(false)),
+            cpu_workers,
+            cpu_golden_errors: CachePadded(AtomicU64::new(0)),
+            gpu_flops: CachePadded(AtomicU64::new(0)),
+            gpu_checks: CachePadded(AtomicU64::new(0)),
+            gpu_errors: CachePadded(AtomicU64::new(0)),
+            gpu_finished: CachePadded(AtomicBool::new(false)),
+            cpu_first_error: Mutex::new(None),
+            gpu_first_error: Mutex::new(None),
+            gpu_unavailable: Mutex::new(None),
+            gpu_attributes: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn total_cpu_flops(&self) -> u64 {
+        self.cpu_workers.iter().fold(0_u64, |acc, c| {
+            acc.saturating_add(c.flops.load(Ordering::Relaxed))
+        })
+    }
+
+    fn total_cpu_checks(&self) -> u64 {
+        self.cpu_workers.iter().fold(0_u64, |acc, c| {
+            acc.saturating_add(c.checks.load(Ordering::Relaxed))
+        })
+    }
+
+    fn total_cpu_errors(&self) -> u64 {
+        self.cpu_workers.iter().fold(
+            self.cpu_golden_errors.0.load(Ordering::Relaxed),
+            |acc, c| acc.saturating_add(c.errors.load(Ordering::Relaxed)),
+        )
+    }
+
     fn record_error(slot: &Mutex<Option<String>>, detail: String) {
         if let Ok(mut guard) = slot.lock()
             && guard.is_none()
@@ -163,24 +261,26 @@ pub fn run_sustained_stress(
     telemetry: Option<&dyn TelemetryProvider>,
 ) -> StrategyRunOutput {
     let target = config.target;
+    let intensity = config.intensity;
     let duration = config.duration.max(Duration::from_secs(1));
     let window = config.window.max(Duration::from_millis(100));
     let threads = config
         .threads_override
         .unwrap_or_else(|| thread::available_parallelism().map_or(4, |n| n.get()))
         .max(1);
-    let isa = detect_best_isa();
+    let isa = resolve_stress_cpu_isa(intensity);
     let mut warnings = Vec::new();
     if let Some(provider) = telemetry {
         warnings.extend(provider.preflight_check());
     }
 
-    let shared = Shared::default();
-    let problem = target
+    let shared = Shared::new(if target.includes_cpu() { threads } else { 0 });
+    let prepared_cpu = target
         .includes_cpu()
-        .then(|| prepare_cpu_golden(&shared, isa));
+        .then(|| prepare_cpu_burn(&shared, isa, intensity));
 
-    let active_window = telemetry.and_then(|p| p.start_window(target.progress_workload_id()));
+    let active_window = telemetry
+        .and_then(|p| p.start_window(target.progress_workload_id_with_intensity(intensity)));
     let started_at_utc = utc_now_rfc3339();
     let started = Instant::now();
     let mut stopped_early = false;
@@ -188,10 +288,10 @@ pub fn run_sustained_stress(
     let mut gpu_windows: Vec<(f64, f64)> = Vec::new();
 
     thread::scope(|scope| {
-        if let Some((problem, golden)) = problem.as_ref() {
+        if let Some(prep) = prepared_cpu.as_ref() {
             for worker in 0..threads {
                 let shared = &shared;
-                scope.spawn(move || cpu_burn_worker(worker, problem, golden, isa, shared));
+                scope.spawn(move || cpu_burn_worker(worker, prep, shared));
             }
         }
         if target.includes_gpu() {
@@ -222,11 +322,11 @@ pub fn run_sustained_stress(
             let cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
             let elapsed = now.duration_since(started);
             let gpu_only_dead =
-                target == StressTarget::Gpu && shared.gpu_finished.load(Ordering::Relaxed);
+                target == StressTarget::Gpu && shared.gpu_finished.0.load(Ordering::Relaxed);
             if now.duration_since(last_progress) >= PROGRESS_EVERY || cancelled {
                 last_progress = now;
                 on_progress(&progress_snapshot(
-                    &shared, target, threads, &history, elapsed, duration,
+                    &shared, target, intensity, threads, &history, elapsed, duration,
                 ));
             }
             if cancelled {
@@ -237,7 +337,7 @@ pub fn run_sustained_stress(
                 break;
             }
         }
-        shared.stop.store(true, Ordering::Relaxed);
+        shared.stop.0.store(true, Ordering::Relaxed);
         // Keep each trailing partial window when it covers at least 1 s of real load.
         let end = snapshot(&shared, Instant::now());
         cpu_win.finish(end.at, end.cpu_flops, started, &mut cpu_windows);
@@ -256,21 +356,23 @@ pub fn run_sustained_stress(
         ended_at_utc: &ended_at_utc,
         telemetry: capture.summary.as_ref(),
     };
-    if target.includes_cpu() {
+    if let Some(ref prep) = prepared_cpu {
         let mut attributes = BTreeMap::new();
         attributes.insert("simd_isa".into(), isa.as_str().into());
         attributes.insert("threads".into(), threads.to_string());
         attributes.insert("stress_target".into(), target.as_str().into());
+        attributes.insert("stress_intensity".into(), intensity.as_str().into());
         attributes.insert("gemm_n".into(), STRESS_GEMM_N.to_string());
+        attributes.insert("gemm_batch_reps".into(), prep.batch_reps.to_string());
         let outcome = KernelOutcome {
             windows: &cpu_windows,
-            total_flops: shared.cpu_flops.load(Ordering::Relaxed),
-            checks: shared.cpu_checks.load(Ordering::Relaxed),
-            errors: shared.cpu_errors.load(Ordering::Relaxed),
+            total_flops: shared.total_cpu_flops(),
+            checks: shared.total_cpu_checks(),
+            errors: shared.total_cpu_errors(),
             first_error: Shared::take(&shared.cpu_first_error),
             attributes,
         };
-        if let Some(res) = build_stress_result(STRESS_CPU_WORKLOAD_ID, &outcome, &span) {
+        if let Some(res) = build_stress_result(intensity.cpu_workload_id(), &outcome, &span) {
             results.push(res);
         }
     }
@@ -288,9 +390,9 @@ pub fn run_sustained_stress(
             attributes.insert("stress_target".into(), target.as_str().into());
             let outcome = KernelOutcome {
                 windows: &gpu_windows,
-                total_flops: shared.gpu_flops.load(Ordering::Relaxed),
-                checks: shared.gpu_checks.load(Ordering::Relaxed),
-                errors: shared.gpu_errors.load(Ordering::Relaxed),
+                total_flops: shared.gpu_flops.0.load(Ordering::Relaxed),
+                checks: shared.gpu_checks.0.load(Ordering::Relaxed),
+                errors: shared.gpu_errors.0.load(Ordering::Relaxed),
                 first_error: Shared::take(&shared.gpu_first_error),
                 attributes,
             };
@@ -328,6 +430,7 @@ pub fn run_sustained_stress(
         elapsed_secs: elapsed.as_secs(),
         stopped_early,
         stress_target: Some(target),
+        stress_intensity: target.includes_cpu().then_some(intensity),
     });
 
     StrategyRunOutput {
@@ -344,8 +447,8 @@ pub fn run_sustained_stress(
 fn snapshot(shared: &Shared, at: Instant) -> Snapshot {
     Snapshot {
         at,
-        cpu_flops: shared.cpu_flops.load(Ordering::Relaxed),
-        gpu_flops: shared.gpu_flops.load(Ordering::Relaxed),
+        cpu_flops: shared.total_cpu_flops(),
+        gpu_flops: shared.gpu_flops.0.load(Ordering::Relaxed),
     }
 }
 
@@ -414,6 +517,7 @@ fn rate_gflops(history: &VecDeque<Snapshot>, pick: impl Fn(&Snapshot) -> u64) ->
 fn progress_snapshot(
     shared: &Shared,
     target: StressTarget,
+    intensity: StressIntensity,
     threads: usize,
     history: &VecDeque<Snapshot>,
     elapsed: Duration,
@@ -426,6 +530,7 @@ fn progress_snapshot(
         .unwrap_or(false);
     StressProgress {
         target,
+        intensity: target.includes_cpu().then_some(intensity),
         elapsed_ms: elapsed.as_millis() as u64,
         duration_ms: duration.as_millis() as u64,
         cpu_gflops: target
@@ -435,10 +540,10 @@ fn progress_snapshot(
         gpu_gflops: (target.includes_gpu() && !gpu_unavailable)
             .then(|| rate_gflops(history, |s| s.gpu_flops))
             .flatten(),
-        cpu_checks: shared.cpu_checks.load(Ordering::Relaxed),
-        cpu_errors: shared.cpu_errors.load(Ordering::Relaxed),
-        gpu_checks: shared.gpu_checks.load(Ordering::Relaxed),
-        gpu_errors: shared.gpu_errors.load(Ordering::Relaxed),
+        cpu_checks: shared.total_cpu_checks(),
+        cpu_errors: shared.total_cpu_errors(),
+        gpu_checks: shared.gpu_checks.0.load(Ordering::Relaxed),
+        gpu_errors: shared.gpu_errors.0.load(Ordering::Relaxed),
         cpu_threads: if target.includes_cpu() { threads } else { 0 },
         gpu_unavailable,
     }
@@ -446,18 +551,91 @@ fn progress_snapshot(
 
 // ── CPU burn ────────────────────────────────────────────────────────────────
 
-/// Builds the shared DGEMM problem and a golden `C` that two independent computations agree on.
-fn prepare_cpu_golden(shared: &Shared, isa: crate::simd::SimdIsa) -> (GemmProblem, Vec<f64>) {
+struct PreparedCpuBurn {
+    problem: GemmProblem,
+    prepacked_b: Option<PrepackedMatrixB>,
+    golden: Vec<f64>,
+    isa: SimdIsa,
+    batch_reps: usize,
+}
+
+fn run_cpu_burn_batch(prep: &PreparedCpuBurn, c: &mut [f64], scratch: Option<&mut GemmScratch>) {
+    match (&prep.prepacked_b, scratch) {
+        (Some(prepacked), _) => {
+            gemm_single_thread_prepacked_accumulated(
+                std::hint::black_box(&prep.problem.a),
+                prepacked,
+                c,
+                prep.batch_reps,
+            );
+        }
+        (None, Some(buf)) => {
+            gemm_single_thread_accumulated_with_scratch(
+                std::hint::black_box(&prep.problem.a),
+                std::hint::black_box(&prep.problem.b),
+                c,
+                prep.problem.n,
+                prep.batch_reps,
+                prep.isa,
+                buf,
+            );
+        }
+        (None, None) => {
+            let mut fallback = GemmScratch::for_isa(prep.isa);
+            gemm_single_thread_accumulated_with_scratch(
+                std::hint::black_box(&prep.problem.a),
+                std::hint::black_box(&prep.problem.b),
+                c,
+                prep.problem.n,
+                prep.batch_reps,
+                prep.isa,
+                &mut fallback,
+            );
+        }
+    }
+}
+
+/// Builds the shared DGEMM problem, calibrates power-of-2 batch repetitions, and computes a
+/// golden accumulated `C = batch_reps * (A * B)` verified twice and checked via Freivalds.
+fn prepare_cpu_burn(shared: &Shared, isa: SimdIsa, intensity: StressIntensity) -> PreparedCpuBurn {
     let n = STRESS_GEMM_N;
     let problem = GemmProblem::deterministic(n);
+    let prepacked_b =
+        (intensity == StressIntensity::Maximum).then(|| PrepackedMatrixB::pack(&problem.b, n, isa));
+    let mut scratch = prepacked_b.is_none().then(|| GemmScratch::for_isa(isa));
+    let mut probe_c = vec![0.0_f64; n * n];
+
+    let run_one = |c: &mut [f64], scratch: &mut Option<GemmScratch>| {
+        if let Some(ref prepacked) = prepacked_b {
+            gemm_single_thread_prepacked_accumulated(&problem.a, prepacked, c, 1);
+        } else if let Some(buf) = scratch.as_mut() {
+            gemm_single_thread_accumulated_with_scratch(&problem.a, &problem.b, c, n, 1, isa, buf);
+        }
+    };
+    run_one(&mut probe_c, &mut scratch);
+    let t0 = Instant::now();
+    run_one(&mut probe_c, &mut scratch);
+    let batch_reps = calibrate_cpu_batch_reps(t0.elapsed().as_secs_f64());
+
+    let mut prep = PreparedCpuBurn {
+        problem,
+        prepacked_b,
+        golden: vec![0.0_f64; n * n],
+        isa,
+        batch_reps,
+    };
+
     let mut golden = vec![0.0_f64; n * n];
-    gemm_parallel_repeated(&problem.a, &problem.b, &mut golden, n, 1, 1, isa);
     let mut second = vec![0.0_f64; n * n];
-    gemm_parallel_repeated(&problem.a, &problem.b, &mut second, n, 1, 1, isa);
-    let check = verify_gemm_result(&problem, &golden);
+    run_cpu_burn_batch(&prep, &mut golden, scratch.as_mut());
+    run_cpu_burn_batch(&prep, &mut second, scratch.as_mut());
+
+    let inv = 1.0 / (batch_reps as f64);
+    let scaled: Vec<f64> = golden.iter().map(|&v| v * inv).collect();
+    let check = verify_gemm_result(&prep.problem, &scaled);
     let mismatches = count_bit_mismatches(&golden, &second);
     if !check.passed || mismatches > 0 {
-        shared.cpu_errors.fetch_add(1, Ordering::Relaxed);
+        shared.cpu_golden_errors.0.fetch_add(1, Ordering::Relaxed);
         Shared::record_error(
             &shared.cpu_first_error,
             format!(
@@ -466,36 +644,36 @@ fn prepare_cpu_golden(shared: &Shared, isa: crate::simd::SimdIsa) -> (GemmProble
             ),
         );
     }
-    (problem, golden)
+    prep.golden = golden;
+    prep
 }
 
-fn cpu_burn_worker(
-    worker: usize,
-    problem: &GemmProblem,
-    golden: &[f64],
-    isa: crate::simd::SimdIsa,
-    shared: &Shared,
-) {
+fn cpu_burn_worker(worker: usize, prep: &PreparedCpuBurn, shared: &Shared) {
     lower_current_thread_priority();
-    let n = problem.n;
-    let flops_per_rep = 2 * (n as u64).pow(3);
+    let n = prep.problem.n;
+    let flops_per_batch = 2 * (n as u64).pow(3) * (prep.batch_reps as u64);
+    // Pre-allocate all per-thread buffers once before the burn loop (zero hot-path allocations).
     let mut c = vec![0.0_f64; n * n];
+    let mut scratch = prep
+        .prepacked_b
+        .is_none()
+        .then(|| GemmScratch::for_isa(prep.isa));
+    let counters = &shared.cpu_workers[worker];
+    let mut local_flops = 0_u64;
+    let mut local_checks = 0_u64;
+    let mut local_errors = 0_u64;
     let started = Instant::now();
-    while !shared.stop.load(Ordering::Relaxed) {
-        gemm_parallel_repeated(
-            std::hint::black_box(&problem.a),
-            std::hint::black_box(&problem.b),
-            &mut c,
-            n,
-            1,
-            1,
-            isa,
-        );
-        let mismatches = count_bit_mismatches(std::hint::black_box(&c), golden);
-        shared.cpu_flops.fetch_add(flops_per_rep, Ordering::Relaxed);
-        shared.cpu_checks.fetch_add(1, Ordering::Relaxed);
+
+    while !shared.stop.0.load(Ordering::Relaxed) {
+        run_cpu_burn_batch(prep, &mut c, scratch.as_mut());
+        let mismatches = count_bit_mismatches(std::hint::black_box(&c), &prep.golden);
+        local_flops = local_flops.saturating_add(flops_per_batch);
+        local_checks = local_checks.saturating_add(1);
+        counters.flops.store(local_flops, Ordering::Relaxed);
+        counters.checks.store(local_checks, Ordering::Relaxed);
         if mismatches > 0 {
-            shared.cpu_errors.fetch_add(1, Ordering::Relaxed);
+            local_errors = local_errors.saturating_add(1);
+            counters.errors.store(local_errors, Ordering::Relaxed);
             Shared::record_error(
                 &shared.cpu_first_error,
                 format!(
@@ -544,7 +722,7 @@ fn gpu_burn_worker(shared: &Shared, filter: Option<&str>) {
             if let Ok(mut g) = shared.gpu_unavailable.lock() {
                 *g = Some(reason);
             }
-            shared.gpu_finished.store(true, Ordering::Relaxed);
+            shared.gpu_finished.0.store(true, Ordering::Relaxed);
             return;
         }
     };
@@ -553,10 +731,10 @@ fn gpu_burn_worker(shared: &Shared, filter: Option<&str>) {
     }
     if let Err(err) = gpu_burn_loop(&ctx, shared) {
         // Device loss / TDR mid-burn is the strongest instability signal there is.
-        shared.gpu_errors.fetch_add(1, Ordering::Relaxed);
+        shared.gpu_errors.0.fetch_add(1, Ordering::Relaxed);
         Shared::record_error(&shared.gpu_first_error, format!("GPU runtime error: {err}"));
     }
-    shared.gpu_finished.store(true, Ordering::Relaxed);
+    shared.gpu_finished.0.store(true, Ordering::Relaxed);
 }
 
 /// Workgroup rows whose single dispatch lasts roughly [`GPU_TARGET_DISPATCH_SECS`].
@@ -668,7 +846,7 @@ fn gpu_burn_loop(ctx: &GpuContext, shared: &Shared) -> Result<(), String> {
     let flops_per_dispatch = num_wgs * 256 * 256 * u64::from(GPU_ROUNDS);
     let mut golden: Option<[u32; 8]> = None;
     let started = Instant::now();
-    while !shared.stop.load(Ordering::Relaxed) {
+    while !shared.stop.0.load(Ordering::Relaxed) {
         let mut encoder = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -690,6 +868,7 @@ fn gpu_burn_loop(ctx: &GpuContext, shared: &Shared) -> Result<(), String> {
         let bytes = ctx.map_buffer_read_bytes(&staging, total_bytes)?;
         shared
             .gpu_flops
+            .0
             .fetch_add(flops_per_dispatch * GPU_SLOTS, Ordering::Relaxed);
 
         for slot in 0..GPU_SLOTS as usize {
@@ -697,9 +876,9 @@ fn gpu_burn_loop(ctx: &GpuContext, shared: &Shared) -> Result<(), String> {
             let words = bytes_to_words(&bytes[start..start + slot_bytes as usize]);
             let gold = *golden.get_or_insert_with(|| derive_gpu_golden(&words, shared));
             let mismatches = count_gpu_mismatches(&words, &gold);
-            shared.gpu_checks.fetch_add(1, Ordering::Relaxed);
+            shared.gpu_checks.0.fetch_add(1, Ordering::Relaxed);
             if mismatches > 0 {
-                shared.gpu_errors.fetch_add(1, Ordering::Relaxed);
+                shared.gpu_errors.0.fetch_add(1, Ordering::Relaxed);
                 Shared::record_error(
                     &shared.gpu_first_error,
                     format!(
@@ -729,7 +908,7 @@ fn derive_gpu_golden(words: &[u32], shared: &Shared) -> [u32; 8] {
     if ok && words.len() >= 8 {
         std::array::from_fn(|m| words[m])
     } else {
-        shared.gpu_errors.fetch_add(1, Ordering::Relaxed);
+        shared.gpu_errors.0.fetch_add(1, Ordering::Relaxed);
         Shared::record_error(
             &shared.gpu_first_error,
             format!("golden readback failed analytic check (max rel err {rel_err:.2e})"),
@@ -836,8 +1015,10 @@ fn build_stress_result(
         extra_metrics.insert("thermal_throttle_index_pct".into(), decay);
     }
 
-    let display_name = match reference.subsystem {
-        Subsystem::Gpu => "GPU Sustained Stress (FP32 FMA)",
+    let display_name = match workload_id {
+        STRESS_CPU_STANDARD_WORKLOAD_ID => "CPU Sustained Stress (Standard)",
+        STRESS_CPU_MAX_WORKLOAD_ID => "CPU Sustained Stress (Maximum)",
+        STRESS_GPU_WORKLOAD_ID => "GPU Sustained Stress (FP32 FMA)",
         _ => "CPU Sustained Stress (FP64 DGEMM)",
     };
     Some(WorkloadResult {
@@ -967,7 +1148,7 @@ mod tests {
         let batch = &out.output.batch;
         assert_eq!(batch.results.len(), 1);
         let res = &batch.results[0];
-        assert_eq!(res.workload_id, STRESS_CPU_WORKLOAD_ID);
+        assert_eq!(res.workload_id, STRESS_CPU_STANDARD_WORKLOAD_ID);
         assert!(res.samples.len() >= 3, "250 ms windows over 1.3 s");
         assert_eq!(res.series_points.len(), res.samples.len());
         assert!(res.summary.primary() > 0.0);
@@ -978,18 +1159,61 @@ mod tests {
         assert!(res.extra_metrics["verified_checks"] >= 1.0);
         assert_eq!(res.extra_metrics["error_count"], 0.0);
         assert_eq!(res.attributes["threads"], "2");
+        assert_eq!(res.attributes["stress_intensity"], "standard");
         let profile = batch.run_profile.as_ref().expect("profile");
         assert!(profile.is_dedicated_stress());
         assert_eq!(profile.stress_target, Some(StressTarget::Cpu));
+        assert_eq!(profile.stress_intensity, Some(StressIntensity::Standard));
         assert_eq!(profile.target_duration_secs, Some(1));
         assert!(batch.composite_score.unwrap_or(0.0) > 0.0);
 
         assert!(!progress.is_empty());
         let last = progress.last().unwrap();
         assert_eq!(last.cpu_threads, 2);
+        assert_eq!(last.intensity, Some(StressIntensity::Standard));
         assert!(last.cpu_gflops.unwrap_or(0.0) > 0.0);
         assert_eq!(last.gpu_gflops, None);
         assert_eq!(last.total_errors(), 0);
+    }
+
+    #[test]
+    fn maximum_intensity_uses_distinct_workload_id_and_padded_counters() {
+        assert_eq!(std::mem::align_of::<CpuWorkerCounters>(), 64);
+        assert_eq!(std::mem::align_of::<CachePadded<AtomicBool>>(), 64);
+        assert_eq!(calibrate_cpu_batch_reps(0.0003), 32);
+        assert_eq!(calibrate_cpu_batch_reps(0.0007), 16);
+        assert_eq!(calibrate_cpu_batch_reps(0.003), 4);
+        assert_eq!(calibrate_cpu_batch_reps(0.05), 1);
+        assert_eq!(calibrate_cpu_batch_reps(f64::NAN), 1);
+
+        let cfg = short_config(StressTarget::Cpu, 1200).with_intensity(StressIntensity::Maximum);
+        let out = run_sustained_stress(
+            &cfg,
+            "cpu max burn",
+            vec![],
+            "",
+            HardwareFingerprint::default(),
+            None,
+            |_| {},
+            None,
+        );
+        let batch = &out.output.batch;
+        assert_eq!(batch.results.len(), 1);
+        let res = &batch.results[0];
+        assert_eq!(res.workload_id, STRESS_CPU_MAX_WORKLOAD_ID);
+        assert_eq!(res.attributes["stress_intensity"], "maximum");
+        assert!(
+            res.attributes["gemm_batch_reps"]
+                .parse::<usize>()
+                .unwrap()
+                .is_power_of_two()
+        );
+        assert!(matches!(
+            res.verification,
+            VerificationStatus::Passed { .. }
+        ));
+        let profile = batch.run_profile.as_ref().expect("profile");
+        assert_eq!(profile.stress_intensity, Some(StressIntensity::Maximum));
     }
 
     #[test]
