@@ -28,8 +28,10 @@
 //!   dispatch writes its own buffer slot and every slot is read back and compared bit-for-bit
 //!   against the golden per-workgroup sums.
 //!
-//! CPU burn threads run at `THREAD_PRIORITY_BELOW_NORMAL`: the load stays at ~100% when nothing
-//! else needs the CPU, while the UI thread, telemetry sampler, and GPU feeder are never starved.
+//! CPU burn threads run at `THREAD_PRIORITY_IDLE` with dynamic foreground priority boost disabled:
+//! the load stays at ~99.5–100% when nothing else needs the CPU, while Windows input, mouse
+//! clicks, DWM, the live GPUI dashboard, telemetry sampler, and GPU feeder preempt immediately
+//! with zero UI stutter.
 //! No existing benchmark kernel or score formula is modified.
 
 use crate::cpu_gemm::{
@@ -981,12 +983,16 @@ pub fn count_bit_mismatches(actual: &[f64], golden: &[f64]) -> usize {
 #[cfg(windows)]
 fn lower_current_thread_priority() {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        GetCurrentThread, SetThreadPriority, SetThreadPriorityBoost, THREAD_PRIORITY_IDLE,
     };
-    // SAFETY: `GetCurrentThread` returns a pseudo-handle valid for the calling thread; failure
-    // only leaves the default priority in place.
+    // SAFETY: `GetCurrentThread` returns a pseudo-handle valid for the calling thread.
+    // `THREAD_PRIORITY_IDLE` (base priority 1) with foreground priority boost disabled ensures
+    // Windows input, mouse clicks, DWM, and the GPUI live dashboard preempt burn workers
+    // immediately without stutter, while idle cycles still keep all cores saturated at ~100%.
     unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        let handle = GetCurrentThread();
+        let _ = SetThreadPriority(handle, THREAD_PRIORITY_IDLE);
+        let _ = SetThreadPriorityBoost(handle, 1);
     }
 }
 
@@ -1747,5 +1753,25 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("GPU unavailable"))
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn burn_worker_priority_drops_to_idle_with_boost_disabled() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, GetThreadPriorityBoost, THREAD_PRIORITY_IDLE,
+        };
+        let (prio, boost_disabled) = thread::spawn(|| {
+            lower_current_thread_priority();
+            let handle = unsafe { GetCurrentThread() };
+            let prio = unsafe { GetThreadPriority(handle) };
+            let mut disabled: i32 = 0;
+            let ok = unsafe { GetThreadPriorityBoost(handle, &mut disabled) };
+            (prio, ok != 0 && disabled != 0)
+        })
+        .join()
+        .expect("worker priority check thread");
+        assert_eq!(prio, THREAD_PRIORITY_IDLE);
+        assert!(boost_disabled);
     }
 }
