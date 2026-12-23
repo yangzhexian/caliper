@@ -15,10 +15,12 @@ use crate::chart_helpers::format_axis_tick;
 use crate::dashboard::DEFAULT_LIVE_INTERVAL_MS;
 use crate::telemetry_timeline::format_clock_secs;
 
-/// Visible rolling window of the live chart (2 minutes).
-pub const LIVE_STREAM_SPAN_MS: f64 = 120_000.0;
+/// Visible rolling window of the live chart (60 s, matching Argus's 60-sample horizon).
+pub const LIVE_STREAM_SPAN_MS: f64 = 60_000.0;
 /// Display lag behind the newest sample: two sampling intervals plus 250 ms slack.
 pub const LIVE_STREAM_LAG_MS: f64 = 2.0 * DEFAULT_LIVE_INTERVAL_MS as f64 + 250.0;
+/// Maximum timestamp gap bridged continuously before breaking into separate curve runs.
+pub const LIVE_STREAM_GAP_MS: f64 = 5.0 * DEFAULT_LIVE_INTERVAL_MS as f64;
 /// Duration of the Y-domain transition.
 pub const LIVE_DOMAIN_EASE_MS: f64 = 420.0;
 
@@ -45,6 +47,43 @@ pub fn stream_window_slice(points: &[(f64, f64)], end_ms: f64, span_ms: f64) -> 
     let lo = points.partition_point(|p| p.0 < start).saturating_sub(2);
     let hi = (points.partition_point(|p| p.0 <= end_ms) + 2).min(points.len());
     if lo >= hi { &[] } else { &points[lo..hi] }
+}
+
+/// Splits a time-sorted slice into contiguous runs whenever consecutive timestamps are further
+/// apart than `max_gap_ms` (so real sensor disconnects break the curve while 1-tick drops bridge).
+pub fn split_stream_runs(points: &[(f64, f64)], max_gap_ms: f64) -> Vec<&[(f64, f64)]> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let mut runs = Vec::new();
+    let mut start = 0_usize;
+    for i in 1..points.len() {
+        if points[i].0 - points[i - 1].0 > max_gap_ms {
+            runs.push(&points[start..i]);
+            start = i;
+        }
+    }
+    runs.push(&points[start..]);
+    runs
+}
+
+/// Applies a zero-overshoot 1-pass binomial filter (`[0.25, 0.5, 0.25]`) inside each contiguous
+/// run to remove single-sample sensor chatter without disturbing finalized lagged history.
+pub fn smooth_stream_points(points: &[(f64, f64)], max_gap_ms: f64) -> Vec<(f64, f64)> {
+    let mut out = Vec::with_capacity(points.len());
+    for run in split_stream_runs(points, max_gap_ms) {
+        if run.len() <= 2 {
+            out.extend_from_slice(run);
+            continue;
+        }
+        out.push(run[0]);
+        for i in 1..(run.len() - 1) {
+            let y = 0.25 * run[i - 1].1 + 0.5 * run[i].1 + 0.25 * run[i + 1].1;
+            out.push((run[i].0, y));
+        }
+        out.push(*run.last().unwrap());
+    }
+    out
 }
 
 /// Linearly interpolated value at `t_ms` (clamped to the first/last point).
@@ -241,14 +280,41 @@ mod tests {
 
     #[test]
     fn relative_time_and_value_ticks_are_fixed_and_readable() {
-        let ticks = stream_time_ticks(LIVE_STREAM_SPAN_MS, 4);
+        let ticks = stream_time_ticks(LIVE_STREAM_SPAN_MS, 6);
         let labels: Vec<&str> = ticks.iter().map(|(_, l)| l.as_str()).collect();
-        assert_eq!(labels, vec!["-2:00", "-1:30", "-1:00", "-0:30", "0:00"]);
+        assert_eq!(
+            labels,
+            vec!["-1:00", "-0:50", "-0:40", "-0:30", "-0:20", "-0:10", "0:00"]
+        );
         assert_eq!(ticks[0].0, 0.0);
-        assert_eq!(ticks[4].0, 1.0);
+        assert_eq!(ticks[6].0, 1.0);
         let values = stream_value_ticks((20.0, 100.0), 4);
         assert_eq!(values.len(), 5);
         assert_eq!(values[0], (100.0, "100".to_string()));
         assert_eq!(values[4], (20.0, "20".to_string()));
+    }
+
+    #[test]
+    fn split_and_smooth_respect_disconnect_gaps_without_overshoot() {
+        let pts = vec![
+            (0.0, 50.0),
+            (500.0, 70.0),
+            (1000.0, 50.0),
+            (6000.0, 80.0),
+            (6500.0, 84.0),
+        ];
+        let runs = split_stream_runs(&pts, LIVE_STREAM_GAP_MS);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].len(), 3);
+        assert_eq!(runs[1].len(), 2);
+
+        let sm = smooth_stream_points(&pts, LIVE_STREAM_GAP_MS);
+        assert_eq!(sm.len(), pts.len());
+        assert_eq!(sm[0], (0.0, 50.0));
+        assert!((sm[1].1 - 60.0).abs() < 1e-9);
+        assert_eq!(sm[2], (1000.0, 50.0));
+        // Second run endpoints stay untouched across the disconnect gap.
+        assert_eq!(sm[3], (6000.0, 80.0));
+        assert_eq!(sm[4], (6500.0, 84.0));
     }
 }

@@ -20,8 +20,8 @@ pub use batches::{
 };
 pub use compare_views::{
     BatchTelemetryOverview, CompactCell, CompactComparisonModel, CompactRow, CompareMetric,
-    DeltaTone, TrendKind, build_compact_comparison, build_comparison_trend_chart, format_delta_pct,
-    summarize_batch_overview,
+    DeltaTone, TrendKind, build_compact_comparison, build_comparison_trend_chart,
+    format_compact_number, format_delta_pct, summarize_batch_overview,
 };
 pub use dashboard::{
     DEFAULT_LIVE_INTERVAL_MS, DashboardProgress, DashboardState, LIVE_BUFFER_CAPACITY,
@@ -31,9 +31,10 @@ pub use dashboard::{
     parse_rounds_input, parse_stress_minutes_input, stabilized_dimension_domain, stress_test_title,
 };
 pub use live_stream::{
-    LIVE_DOMAIN_EASE_MS, LIVE_STREAM_LAG_MS, LIVE_STREAM_SPAN_MS, StreamDomainAnimator,
-    ease_out_cubic, eased_domain, stream_display_end, stream_is_moving, stream_time_ticks,
-    stream_value_at, stream_value_ticks, stream_window_slice,
+    LIVE_DOMAIN_EASE_MS, LIVE_STREAM_GAP_MS, LIVE_STREAM_LAG_MS, LIVE_STREAM_SPAN_MS,
+    StreamDomainAnimator, ease_out_cubic, eased_domain, smooth_stream_points, split_stream_runs,
+    stream_display_end, stream_is_moving, stream_time_ticks, stream_value_at, stream_value_ticks,
+    stream_window_slice,
 };
 pub use thermal::{
     THERMAL_NOISE_C, ThermalCell, ThermalComparisonModel, ThermalComponentRow, ThermalSource,

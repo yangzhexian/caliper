@@ -9,9 +9,7 @@
 //! * a **trend chart**: batches on the X axis, one line per score / thermal / power series, so
 //!   small step-to-step changes read at a glance.
 
-use crate::i18n::{
-    Lang, format_points_number, localize_display_value, tr, unit_label, workload_name,
-};
+use crate::i18n::{Lang, format_points_number, tr, unit_label, workload_name};
 use crate::telemetry_timeline::SensorComponent;
 use crate::thermal::THERMAL_NOISE_C;
 use crate::{
@@ -129,6 +127,23 @@ pub fn format_delta_pct(d: f64) -> String {
     }
 }
 
+/// Unit-less table number with precision adapted to magnitude (`28714`, `1548.7`, `71.25`).
+pub fn format_compact_number(v: f64) -> String {
+    if !v.is_finite() {
+        return "—".to_string();
+    }
+    let a = v.abs();
+    if a >= 10_000.0 {
+        format!("{v:.0}")
+    } else if a >= 100.0 {
+        format!("{v:.1}")
+    } else if a >= 1.0 {
+        format!("{v:.2}")
+    } else {
+        format!("{v:.3}")
+    }
+}
+
 fn format_delta_c(d: f64) -> String {
     format!("{d:+.1} °C")
 }
@@ -196,7 +211,6 @@ fn delta_cell(
 }
 
 fn workload_cell(
-    lang: Lang,
     metric: CompareMetric,
     row: &GroupedBarRow,
     bar_idx: usize,
@@ -208,7 +222,7 @@ fn workload_cell(
     match metric {
         CompareMetric::Result | CompareMetric::Score => {
             let value_text = if metric == CompareMetric::Result {
-                localize_display_value(lang, &bar.display_value)
+                format_compact_number(bar.raw_value)
             } else {
                 format_points_number(bar.normalized_score)
             };
@@ -239,7 +253,7 @@ fn workload_cell(
         }
         CompareMetric::PeakTemp => {
             let t = bar.peak_temp_c.filter(|v| v.is_finite())?;
-            let value_text = format!("{t:.1} °C");
+            let value_text = format!("{t:.1}");
             if is_base {
                 return Some(base_cell(value_text, Some(bar_idx)));
             }
@@ -257,7 +271,7 @@ fn workload_cell(
         }
         CompareMetric::AvgPower => {
             let w = bar.avg_power_w.filter(|v| v.is_finite())?;
-            let value_text = format!("{w:.1} W");
+            let value_text = format!("{w:.1}");
             if is_base {
                 return Some(base_cell(value_text, Some(bar_idx)));
             }
@@ -365,7 +379,7 @@ pub fn build_compact_comparison(
             .iter()
             .map(|bid| {
                 let bar_idx = row.bars.iter().position(|b| &b.batch_id == bid)?;
-                workload_cell(lang, metric, row, bar_idx, base)
+                workload_cell(metric, row, bar_idx, base)
             })
             .collect();
         if cells.iter().all(Option::is_none) {
@@ -482,10 +496,7 @@ fn overview_row(
         .enumerate()
         .map(|(idx, v)| {
             let v = (*v)?;
-            let value_text = match kind {
-                OverviewKind::Temp => format!("{v:.1} °C"),
-                OverviewKind::Power => format!("{v:.1} W"),
-            };
+            let value_text = format!("{v:.1}");
             if Some(idx) == baseline_index {
                 return Some(base_cell(value_text, None));
             }
@@ -873,6 +884,11 @@ mod tests {
         assert_eq!(format_delta_pct(-12.0), "-12.0%");
         assert_eq!(format_delta_pct(f64::NAN), "—");
         assert_eq!(format_delta_c(-1.26), "-1.3 °C");
+        assert_eq!(format_compact_number(28713.77), "28714");
+        assert_eq!(format_compact_number(1548.68), "1548.7");
+        assert_eq!(format_compact_number(71.254), "71.25");
+        assert_eq!(format_compact_number(0.04321), "0.043");
+        assert_eq!(format_compact_number(f64::INFINITY), "—");
     }
 
     #[test]
@@ -935,7 +951,7 @@ mod tests {
         for row in &temp.rows {
             assert_eq!(row.unit, "°C");
             for cell in row.cells.iter().flatten() {
-                assert!(cell.value_text.ends_with("°C"));
+                assert!(cell.value_text.parse::<f64>().is_ok());
                 if let Some(d) = cell.delta_text.as_deref() {
                     let v: f64 = d.trim_end_matches(" °C").parse().unwrap();
                     match cell.tone {

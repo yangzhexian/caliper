@@ -1105,6 +1105,16 @@ static ZH_ENTRIES: &[(&str, &str)] = &[
         "Each point is one batch, in selection order.",
         "每个点代表一个批次，按选择顺序排列。",
     ),
+    (
+        "No data for this metric in the selected batches.",
+        "所选批次暂无该指标数据。",
+    ),
+    (
+        "No trend data in the selected batches.",
+        "所选批次暂无可对比的趋势数据。",
+    ),
+    ("CPU {0} GFLOP/s", "CPU {0} GFLOP/s"),
+    ("GPU {0} TFLOP/s", "GPU {0} TFLOP/s"),
 ];
 
 #[cfg(test)]

@@ -615,8 +615,24 @@ pub fn align_line_hover_slice_dense(
         else {
             continue;
         };
-        let (delta_text, delta_tone) = if baseline_idx == Some(idx) {
-            (Some(tr(lang, "Base").to_string()), TooltipTone::Info)
+        let is_signed_pct_trend = baseline_idx.is_none()
+            && model.workload_id == "trend.scores"
+            && model.unit_symbol == "%";
+        let (value_text, delta_text, delta_tone) = if is_signed_pct_trend {
+            let tone = if y_val > 0.5 {
+                TooltipTone::Positive
+            } else if y_val < -0.5 {
+                TooltipTone::Negative
+            } else {
+                TooltipTone::Neutral
+            };
+            (crate::format_delta_pct(y_val), None, tone)
+        } else if baseline_idx == Some(idx) {
+            (
+                format_chart_value(y_val, &model.unit_symbol),
+                Some(tr(lang, "Base").to_string()),
+                TooltipTone::Info,
+            )
         } else if let Some(by) = base_y {
             let d = relative_delta_percent(by, y_val, model.direction);
             let tone = if d > 0.5 {
@@ -626,9 +642,17 @@ pub fn align_line_hover_slice_dense(
             } else {
                 TooltipTone::Neutral
             };
-            (Some(format!("{d:+.1}%")), tone)
+            (
+                format_chart_value(y_val, &model.unit_symbol),
+                Some(format!("{d:+.1}%")),
+                tone,
+            )
         } else {
-            (None, TooltipTone::Neutral)
+            (
+                format_chart_value(y_val, &model.unit_symbol),
+                None,
+                TooltipTone::Neutral,
+            )
         };
 
         entries.push(LineHoverEntry {
@@ -636,7 +660,7 @@ pub fn align_line_hover_slice_dense(
             batch_label: series.batch_label.clone(),
             color_hex: series.color_hex,
             y_value: y_val,
-            value_text: format_chart_value(y_val, &model.unit_symbol),
+            value_text,
             delta_text,
             delta_tone,
         });
