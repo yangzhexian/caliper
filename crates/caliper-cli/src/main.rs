@@ -73,7 +73,7 @@ fn print_usage() {
          \x20 caliper-cli inspect\n\
          \x20 caliper-cli telemetry [--gpu <name>]\n\
          \x20 caliper-cli run [--scenario <id> | --preset <id_or_name> | --workload <id1,id2>] [--subsystem <list>] [--storage-dir <dir>] [--gpu <name>] --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--threads N] [--soak-secs N] [--quick] [--no-telemetry] [--data-dir <dir>]\n\
-         \x20 caliper-cli stress [--target cpu|gpu|both] [--intensity standard|max] [--minutes N | --seconds N] [--label <name>] [--tags a,b] [--notes <text>] [--gpu <name>] [--threads N] [--no-telemetry] [--data-dir <dir>]\n\
+         \x20 caliper-cli stress [--target cpu|gpu|both] [--intensity standard|max|thermal|hotspot] [--minutes N | --seconds N] [--label <name>] [--tags a,b] [--notes <text>] [--gpu <name>] [--threads N] [--no-telemetry] [--data-dir <dir>]\n\
          \x20 caliper-cli list [--data-dir <dir>]\n\
          \x20 caliper-cli compare [--baseline <id>] [--all | <id1> <id2> ...] [--data-dir <dir>]\n\
          \x20 caliper-cli export (--all | <id1> <id2> ...) [--baseline <id>] [--format md|csv|html|svg|png|bundle] [--theme dark|light] [--lang zh|en] [--out <path>] [--data-dir <dir>]\n\
@@ -1276,7 +1276,7 @@ fn parse_stress_options(args: &[String]) -> Result<StressOptions, String> {
             "--intensity" => {
                 let raw = value("--intensity")?;
                 opts.intensity = StressIntensity::parse(&raw).ok_or_else(|| {
-                    format!("invalid --intensity '{raw}' (expected standard|max)")
+                    format!("invalid --intensity '{raw}' (expected standard|max|thermal|hotspot)")
                 })?;
             }
             "--minutes" | "--seconds" => {
@@ -1452,7 +1452,12 @@ fn print_workload_result_line(res: &WorkloadResult) {
     if let Some(intensity) = res.attributes.get("stress_intensity") {
         attr_parts.push_str(&format!(", intensity={intensity}"));
     }
+    if let Some(core_group) = res.attributes.get("core_group") {
+        attr_parts.push_str(&format!(", group={core_group}"));
+    }
     if let Some(batch_reps) = res.attributes.get("gemm_batch_reps") {
+        attr_parts.push_str(&format!(", batch={batch_reps}"));
+    } else if let Some(batch_reps) = res.attributes.get("rotation_batch_reps") {
         attr_parts.push_str(&format!(", batch={batch_reps}"));
     }
     if let Some(io_mode) = res.attributes.get("io_mode") {
@@ -2868,6 +2873,21 @@ mod tests {
 
         let secs = parse_stress_options(&to_args(&["--target", "gpu", "--seconds", "5"])).unwrap();
         assert_eq!((secs.target, secs.duration_secs), (StressTarget::Gpu, 5));
+
+        let thermal =
+            parse_stress_options(&to_args(&["--intensity", "thermal", "--seconds", "20"])).unwrap();
+        assert_eq!(thermal.intensity, StressIntensity::Thermal);
+        let hotspot = parse_stress_options(&to_args(&[
+            "--intensity",
+            "hotspot",
+            "--threads",
+            "6",
+            "--seconds",
+            "20",
+        ]))
+        .unwrap();
+        assert_eq!(hotspot.intensity, StressIntensity::Hotspot);
+        assert_eq!(hotspot.threads, Some(6));
 
         assert!(parse_stress_options(&to_args(&["--target", "ram"])).is_err());
         assert!(parse_stress_options(&to_args(&["--intensity", "extreme-plus"])).is_err());

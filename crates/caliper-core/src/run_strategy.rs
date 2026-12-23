@@ -210,17 +210,30 @@ mod tests {
         assert!(back.is_stress());
         assert!(!back.is_dedicated_stress());
 
-        let dedicated = RunProfile {
-            stress_target: Some(crate::stress::StressTarget::CpuGpu),
-            stress_intensity: Some(crate::stress::StressIntensity::Maximum),
-            ..profile.clone()
-        };
-        let json = serde_json::to_string(&dedicated).unwrap();
-        assert!(json.contains("\"stress_target\":\"cpu_gpu\""));
-        assert!(json.contains("\"stress_intensity\":\"maximum\""));
-        let back: RunProfile = serde_json::from_str(&json).unwrap();
-        assert!(back.is_dedicated_stress());
-        assert_eq!(back, dedicated);
+        for tier in crate::stress::StressIntensity::ALL {
+            let dedicated = RunProfile {
+                stress_target: Some(crate::stress::StressTarget::CpuGpu),
+                stress_intensity: Some(tier),
+                ..profile.clone()
+            };
+            let json = serde_json::to_string(&dedicated).unwrap();
+            assert!(json.contains("\"stress_target\":\"cpu_gpu\""));
+            assert!(json.contains(&format!("\"stress_intensity\":\"{}\"", tier.as_str())));
+            let back: RunProfile = serde_json::from_str(&json).unwrap();
+            assert!(back.is_dedicated_stress());
+            assert_eq!(back, dedicated);
+        }
+
+        // Legacy WP-506 stress profile without stress_intensity deserializes cleanly.
+        let legacy_v1: RunProfile =
+            serde_json::from_str(r#"{"mode":"stress","stress_target":"cpu","elapsed_secs":600}"#)
+                .unwrap();
+        assert!(legacy_v1.is_dedicated_stress());
+        assert_eq!(
+            legacy_v1.stress_target,
+            Some(crate::stress::StressTarget::Cpu)
+        );
+        assert!(legacy_v1.stress_intensity.is_none());
 
         let sparse: RunProfile = serde_json::from_str(r#"{"mode":"standard"}"#).unwrap();
         assert_eq!(sparse.passes, 0);

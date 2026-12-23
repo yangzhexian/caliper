@@ -77,7 +77,10 @@ fn render_idle_notices(app: &CaliperApp, cx: &App) -> impl IntoElement {
 
 fn stress_target_description(lang: Lang, target: StressTarget) -> &'static str {
     match target {
-        StressTarget::Cpu => t(lang, "All-core FP64 DGEMM burn on every logical processor."),
+        StressTarget::Cpu => t(
+            lang,
+            "Sustained FP64 SIMD burn with continuous self-checks.",
+        ),
         StressTarget::Gpu => t(lang, "Continuous FP32 FMA compute burn on the GPU."),
         StressTarget::CpuGpu => t(
             lang,
@@ -95,6 +98,14 @@ fn stress_intensity_description(lang: Lang, intensity: StressIntensity) -> &'sta
         StressIntensity::Maximum => t(
             lang,
             "Widest SIMD (AVX-512) FMA burn to saturate PPT limits and validate overclock stability.",
+        ),
+        StressIntensity::Thermal => t(
+            lang,
+            "All-core L1-resident SIMD rotation saturating PPT ceiling to test 95 °C full-core cooling capacity.",
+        ),
+        StressIntensity::Hotspot => t(
+            lang,
+            "Concentrated single-CCD L1 rotation at high boost voltage for 95 °C hotspot and thermal-interface testing.",
         ),
     }
 }
@@ -214,7 +225,7 @@ fn render_stress_setup_card(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> i
                 .id(("stress-intensity-card", idx))
                 .v_flex()
                 .flex_1()
-                .min_w(px(240.0))
+                .min_w(px(280.0))
                 .gap_1()
                 .px_3p5()
                 .py_2p5()

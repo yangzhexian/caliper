@@ -42,9 +42,10 @@ pub use scenarios::{ScenarioProfile, ScenarioWorkloadWeight, builtin_scenarios, 
 pub use stats::{compute_sample_stats, normalized_score, weighted_geometric_mean};
 pub use storage::{BatchStore, StorageError};
 pub use stress::{
-    DEFAULT_STRESS_MINUTES, STRESS_CPU_MAX_WORKLOAD_ID, STRESS_CPU_STANDARD_WORKLOAD_ID,
-    STRESS_CPU_WORKLOAD_ID, STRESS_DUAL_PROGRESS_ID, STRESS_GPU_WORKLOAD_ID, STRESS_MINUTE_PRESETS,
-    STRESS_WINDOW_SECS, StressIntensity, StressReference, StressTarget, is_stress_workload,
+    DEFAULT_STRESS_MINUTES, STRESS_CPU_HOTSPOT_WORKLOAD_ID, STRESS_CPU_MAX_WORKLOAD_ID,
+    STRESS_CPU_STANDARD_WORKLOAD_ID, STRESS_CPU_THERMAL_WORKLOAD_ID, STRESS_CPU_WORKLOAD_ID,
+    STRESS_DUAL_PROGRESS_ID, STRESS_GPU_WORKLOAD_ID, STRESS_MINUTE_PRESETS, STRESS_WINDOW_SECS,
+    StressIntensity, StressReference, StressTarget, is_stress_workload,
     stress_intensity_for_workload, stress_reference,
 };
 pub use telemetry::{

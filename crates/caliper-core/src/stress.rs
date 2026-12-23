@@ -21,38 +21,52 @@ pub const STRESS_CPU_WORKLOAD_ID: &str = "stress.cpu_burn.v1";
 pub const STRESS_CPU_STANDARD_WORKLOAD_ID: &str = "stress.cpu_burn_std.v2";
 /// WP-507 maximum all-core CPU stress (widest available SIMD FMA for PPT/stability validation).
 pub const STRESS_CPU_MAX_WORKLOAD_ID: &str = "stress.cpu_burn_max.v2";
+/// WP-508 all-core peak-thermal CPU stress (L1-resident SIMD rotation saturating package PPT / 95 °C).
+pub const STRESS_CPU_THERMAL_WORKLOAD_ID: &str = "stress.cpu_burn_thermal.v1";
+/// WP-508 single-CCD / concentrated-core hotspot CPU stress (high heat-flux thermal-wall soak).
+pub const STRESS_CPU_HOTSPOT_WORKLOAD_ID: &str = "stress.cpu_burn_hotspot.v1";
 /// Sustained GPU FP32 FMA compute burn with bit-exact golden readback self-check.
 pub const STRESS_GPU_WORKLOAD_ID: &str = "stress.gpu_burn.v1";
 /// Progress identifier used while CPU and GPU burn simultaneously (never persisted as a result).
 pub const STRESS_DUAL_PROGRESS_ID: &str = "stress.cpu_gpu_burn.v1";
 
-/// CPU sustained stress intensity tier (WP-507).
+/// CPU sustained stress intensity tier (WP-507 / WP-508).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum StressIntensity {
     /// Everyday heavy all-core load (AVX2+FMA cap), suited for thermal/cooler/paste comparisons.
     #[default]
     Standard,
-    /// Widest available SIMD width (AVX-512 FMA where supported) for maximum PPT and stability burn.
+    /// Widest available SIMD width (AVX-512 FMA where supported) for maximum current/stability burn.
     Maximum,
+    /// All-core L1-resident SIMD rotation sustaining package PPT ceiling and 95 °C thermal wall.
+    Thermal,
+    /// Single-CCD / half-core L1-resident SIMD rotation concentrating boost voltage and heat flux.
+    Hotspot,
 }
 
 impl StressIntensity {
-    pub const ALL: [Self; 2] = [Self::Standard, Self::Maximum];
+    pub const ALL: [Self; 4] = [Self::Standard, Self::Maximum, Self::Thermal, Self::Hotspot];
 
-    /// Stable machine identifier (`standard` / `maximum`).
+    /// Stable machine identifier (`standard` / `maximum` / `thermal` / `hotspot`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Standard => "standard",
             Self::Maximum => "maximum",
+            Self::Thermal => "thermal",
+            Self::Hotspot => "hotspot",
         }
     }
 
-    /// Parses `standard`/`std` and `max`/`maximum`/`extreme` (case-insensitive).
+    /// Parses `standard`, `maximum`, `thermal`, `hotspot` and common aliases (case-insensitive).
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "standard" | "std" | "normal" | "steady" => Some(Self::Standard),
             "max" | "maximum" | "extreme" | "full" => Some(Self::Maximum),
+            "thermal" | "peak" | "peak_thermal" | "ppt" | "high_ppt" | "heat" => {
+                Some(Self::Thermal)
+            }
+            "hotspot" | "hot" | "ccd" | "single_ccd" => Some(Self::Hotspot),
             _ => None,
         }
     }
@@ -62,6 +76,8 @@ impl StressIntensity {
         match self {
             Self::Standard => "Standard steady",
             Self::Maximum => "Maximum burn",
+            Self::Thermal => "Peak thermal",
+            Self::Hotspot => "Single-CCD hotspot",
         }
     }
 
@@ -70,6 +86,8 @@ impl StressIntensity {
         match self {
             Self::Standard => STRESS_CPU_STANDARD_WORKLOAD_ID,
             Self::Maximum => STRESS_CPU_MAX_WORKLOAD_ID,
+            Self::Thermal => STRESS_CPU_THERMAL_WORKLOAD_ID,
+            Self::Hotspot => STRESS_CPU_HOTSPOT_WORKLOAD_ID,
         }
     }
 }
@@ -79,6 +97,8 @@ pub fn stress_intensity_for_workload(workload_id: &str) -> Option<StressIntensit
     match workload_id {
         STRESS_CPU_STANDARD_WORKLOAD_ID => Some(StressIntensity::Standard),
         STRESS_CPU_MAX_WORKLOAD_ID => Some(StressIntensity::Maximum),
+        STRESS_CPU_THERMAL_WORKLOAD_ID => Some(StressIntensity::Thermal),
+        STRESS_CPU_HOTSPOT_WORKLOAD_ID => Some(StressIntensity::Hotspot),
         _ => None,
     }
 }
@@ -158,7 +178,7 @@ pub struct StressReference {
     pub reference_value: f64,
 }
 
-const STRESS_REFERENCES: [StressReference; 4] = [
+const STRESS_REFERENCES: [StressReference; 6] = [
     StressReference {
         workload_id: STRESS_CPU_WORKLOAD_ID,
         subsystem: Subsystem::Cpu,
@@ -182,6 +202,22 @@ const STRESS_REFERENCES: [StressReference; 4] = [
         direction: ScoreDirection::HigherIsBetter,
         // 8C/16T widest-ISA sustained heat-soaked DGEMM (~500 GFLOP/s; 16C AVX-512 flagship ~4-5x).
         reference_value: 500.0,
+    },
+    StressReference {
+        workload_id: STRESS_CPU_THERMAL_WORKLOAD_ID,
+        subsystem: Subsystem::Cpu,
+        unit: MetricUnit::Gflops,
+        direction: ScoreDirection::HigherIsBetter,
+        // 8C/16T AVX2+FMA sustained heat-soaked L1 orthogonal rotation (~680 GFLOP/s).
+        reference_value: 680.0,
+    },
+    StressReference {
+        workload_id: STRESS_CPU_HOTSPOT_WORKLOAD_ID,
+        subsystem: Subsystem::Cpu,
+        unit: MetricUnit::Gflops,
+        direction: ScoreDirection::HigherIsBetter,
+        // 8C/16T half-core / single-CCD sustained L1 orthogonal rotation (~350 GFLOP/s).
+        reference_value: 350.0,
     },
     StressReference {
         workload_id: STRESS_GPU_WORKLOAD_ID,
@@ -254,10 +290,33 @@ mod tests {
             StressIntensity::parse("std"),
             Some(StressIntensity::Standard)
         );
+        assert_eq!(
+            StressIntensity::parse("peak_thermal"),
+            Some(StressIntensity::Thermal)
+        );
+        assert_eq!(
+            StressIntensity::parse("PPT"),
+            Some(StressIntensity::Thermal)
+        );
+        assert_eq!(
+            StressIntensity::parse("single_ccd"),
+            Some(StressIntensity::Hotspot)
+        );
+        assert_eq!(
+            StressIntensity::parse("ccd"),
+            Some(StressIntensity::Hotspot)
+        );
         assert_eq!(StressIntensity::parse("turbo"), None);
-        assert_ne!(STRESS_CPU_STANDARD_WORKLOAD_ID, STRESS_CPU_MAX_WORKLOAD_ID);
-        assert_ne!(STRESS_CPU_STANDARD_WORKLOAD_ID, STRESS_CPU_WORKLOAD_ID);
-        assert_ne!(STRESS_CPU_MAX_WORKLOAD_ID, STRESS_CPU_WORKLOAD_ID);
+
+        let all_ids = [
+            STRESS_CPU_WORKLOAD_ID,
+            STRESS_CPU_STANDARD_WORKLOAD_ID,
+            STRESS_CPU_MAX_WORKLOAD_ID,
+            STRESS_CPU_THERMAL_WORKLOAD_ID,
+            STRESS_CPU_HOTSPOT_WORKLOAD_ID,
+        ];
+        let unique: std::collections::HashSet<&str> = all_ids.into_iter().collect();
+        assert_eq!(unique.len(), all_ids.len());
         assert_eq!(stress_intensity_for_workload(STRESS_CPU_WORKLOAD_ID), None);
         assert_eq!(
             StressTarget::Cpu.progress_workload_id_with_intensity(StressIntensity::Maximum),
@@ -266,6 +325,14 @@ mod tests {
         assert_eq!(
             StressTarget::Cpu.progress_workload_id_with_intensity(StressIntensity::Standard),
             STRESS_CPU_STANDARD_WORKLOAD_ID
+        );
+        assert_eq!(
+            StressTarget::Cpu.progress_workload_id_with_intensity(StressIntensity::Thermal),
+            STRESS_CPU_THERMAL_WORKLOAD_ID
+        );
+        assert_eq!(
+            StressTarget::Cpu.progress_workload_id_with_intensity(StressIntensity::Hotspot),
+            STRESS_CPU_HOTSPOT_WORKLOAD_ID
         );
     }
 
@@ -278,12 +345,20 @@ mod tests {
         assert_eq!(std_cpu.subsystem, Subsystem::Cpu);
         let max_cpu = stress_reference(STRESS_CPU_MAX_WORKLOAD_ID).expect("max v2 cpu ref");
         assert_eq!(max_cpu.subsystem, Subsystem::Cpu);
+        let thermal_cpu =
+            stress_reference(STRESS_CPU_THERMAL_WORKLOAD_ID).expect("thermal v1 cpu ref");
+        assert_eq!(thermal_cpu.subsystem, Subsystem::Cpu);
+        let hotspot_cpu =
+            stress_reference(STRESS_CPU_HOTSPOT_WORKLOAD_ID).expect("hotspot v1 cpu ref");
+        assert_eq!(hotspot_cpu.subsystem, Subsystem::Cpu);
         let gpu = stress_reference(STRESS_GPU_WORKLOAD_ID).expect("gpu ref");
         assert_eq!(gpu.subsystem, Subsystem::Gpu);
         assert!(stress_reference("cpu.scalar_boost.v1").is_none());
         assert!(crate::lookup_baseline(STRESS_CPU_WORKLOAD_ID).is_none());
         assert!(crate::lookup_baseline(STRESS_CPU_STANDARD_WORKLOAD_ID).is_none());
         assert!(crate::lookup_baseline(STRESS_CPU_MAX_WORKLOAD_ID).is_none());
+        assert!(crate::lookup_baseline(STRESS_CPU_THERMAL_WORKLOAD_ID).is_none());
+        assert!(crate::lookup_baseline(STRESS_CPU_HOTSPOT_WORKLOAD_ID).is_none());
         assert!(is_stress_workload(STRESS_GPU_WORKLOAD_ID));
         assert!(!is_stress_workload("gpu.fp32_compute.v1"));
         assert_eq!(DEFAULT_STRESS_MINUTES, 10);

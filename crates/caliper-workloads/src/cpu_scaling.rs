@@ -8,12 +8,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Instant;
 
-const BLOCK_PAIRS: usize = 512;
-const ROTATION_ROUNDS: usize = 2048;
+pub(crate) const BLOCK_PAIRS: usize = 512;
+pub(crate) const ROTATION_ROUNDS: usize = 2048;
 const SUB_PASSES_PER_BLOCK: usize = 4;
 /// Each complex/2D rotation step performs 4 multiplies + 2 add/sub = 6 FLOPs per pair.
 const FLOPS_PER_BLOCK: f64 = (BLOCK_PAIRS * ROTATION_ROUNDS * SUB_PASSES_PER_BLOCK * 6) as f64;
-const SCALING_RESIDUAL_LIMIT: f64 = 1e-11;
+pub(crate) const SCALING_RESIDUAL_LIMIT: f64 = 1e-11;
 const NORMAL_BLOCKS_PER_THREAD: usize = 1024;
 const QUICK_BLOCKS_PER_THREAD: usize = 2;
 
@@ -170,12 +170,12 @@ pub(crate) fn compute_scaling_metrics(
 
 #[derive(Debug, Clone)]
 pub(crate) struct RotationPlan {
-    pairs: usize,
-    rounds: usize,
-    init_x: Vec<f64>,
-    init_y: Vec<f64>,
-    cos_t: Vec<f64>,
-    sin_t: Vec<f64>,
+    pub(crate) pairs: usize,
+    pub(crate) rounds: usize,
+    pub(crate) init_x: Vec<f64>,
+    pub(crate) init_y: Vec<f64>,
+    pub(crate) cos_t: Vec<f64>,
+    pub(crate) sin_t: Vec<f64>,
     expected_x: Vec<f64>,
     expected_y: Vec<f64>,
     max_radius: f64,

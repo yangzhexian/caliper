@@ -3672,12 +3672,18 @@ fn build_smoke_walkthrough_steps() -> Vec<SmokeStep> {
                     ..base.clone()
                 });
             }
-            steps.push(SmokeStep {
-                run_mode: RunModeChoice::Stress,
-                stress_target: StressTarget::Cpu,
-                stress_intensity: StressIntensity::Maximum,
-                ..base.clone()
-            });
+            for intensity in [
+                StressIntensity::Maximum,
+                StressIntensity::Thermal,
+                StressIntensity::Hotspot,
+            ] {
+                steps.push(SmokeStep {
+                    run_mode: RunModeChoice::Stress,
+                    stress_target: StressTarget::Cpu,
+                    stress_intensity: intensity,
+                    ..base.clone()
+                });
+            }
             for target in [StressTarget::Gpu, StressTarget::CpuGpu] {
                 steps.push(SmokeStep {
                     run_mode: RunModeChoice::Stress,

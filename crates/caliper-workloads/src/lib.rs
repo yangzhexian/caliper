@@ -19,8 +19,9 @@ pub use strategy::{
     PlanProgress, PlanTarget, StrategyRunOutput, resolve_run_config, run_with_strategy,
 };
 pub use stress::{
-    STRESS_GEMM_N, StressProgress, StressRunConfig, calibrate_cpu_batch_reps,
-    resolve_stress_cpu_isa, run_sustained_stress,
+    HotspotTopologyPlan, STRESS_GEMM_N, StressProgress, StressRunConfig, calibrate_cpu_batch_reps,
+    calibrate_rotation_batch_reps, plan_hotspot_topology, resolve_stress_cpu_isa,
+    rotation_residual_failed, run_sustained_stress,
 };
 
 use caliper_core::{

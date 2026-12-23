@@ -183,6 +183,8 @@ const WORKLOAD_NAMES: &[(&str, &str)] = &[
     ("stress.cpu_burn", "CPU Stress Test"),
     ("stress.cpu_burn_std", "CPU Stress Test (Standard)"),
     ("stress.cpu_burn_max", "CPU Stress Test (Maximum)"),
+    ("stress.cpu_burn_thermal", "CPU Stress Test (Peak Thermal)"),
+    ("stress.cpu_burn_hotspot", "CPU Stress Test (Hotspot)"),
     ("stress.gpu_burn", "GPU Stress Test"),
     ("stress.cpu_gpu_burn", "CPU + GPU Stress Test"),
 ];
@@ -1117,19 +1119,38 @@ static ZH_ENTRIES: &[(&str, &str)] = &[
     ),
     ("CPU {0} GFLOP/s", "CPU {0} GFLOP/s"),
     ("GPU {0} TFLOP/s", "GPU {0} TFLOP/s"),
-    // ── Stress intensity tiers & final-1/3 steady-state thermal metrics (WP-507) ──
+    // ── Stress intensity tiers & final-1/3 steady-state thermal metrics (WP-507 / WP-508) ──
     ("CPU Stress Test (Standard)", "CPU 压力测试（标准稳态）"),
     ("CPU Stress Test (Maximum)", "CPU 压力测试（极限拷机）"),
+    (
+        "CPU Stress Test (Peak Thermal)",
+        "CPU 压力测试（全核极限温升）",
+    ),
+    ("CPU Stress Test (Hotspot)", "CPU 压力测试（单 CCD 热点）"),
     ("Standard steady", "标准稳态"),
     ("Maximum burn", "极限拷机"),
+    ("Peak thermal", "全核极限温升"),
+    ("Single-CCD hotspot", "单 CCD 热点"),
     ("CPU intensity", "CPU 压测强度"),
+    (
+        "Sustained FP64 SIMD burn with continuous self-checks.",
+        "持续 FP64 SIMD 满载拷机并实时自校验。",
+    ),
     (
         "Heavy AVX2 all-core load for cooler, thermal paste, and fan-curve comparisons.",
         "重度 AVX2 全核稳态负载，适合风冷、水冷与硅脂横向散热对比，不易开机即撞死温墙。",
     ),
     (
         "Widest SIMD (AVX-512) FMA burn to saturate PPT limits and validate overclock stability.",
-        "启用平台最宽指令集（如 AVX-512）满宽 FMA 极限拷机，压榨功耗墙并检验 PBO/超频稳定性。",
+        "启用平台最宽指令集（如 AVX-512）满宽 FMA 极限拷机，压榨电流墙并检验 PBO/超频稳定性。",
+    ),
+    (
+        "All-core L1-resident SIMD rotation saturating PPT ceiling to test 95 °C full-core cooling capacity.",
+        "全核 L1 驻留 SIMD 旋转核持续吃满 PPT 功耗上限，稳定复现 95 °C 全核散热解热上限。",
+    ),
+    (
+        "Concentrated single-CCD L1 rotation at high boost voltage for 95 °C hotspot and thermal-interface testing.",
+        "负载集中于单 CCD 物理核维持高 Boost 电压与热流密度，精准复现 95 °C 热点与硅脂/相变片接触热阻差异。",
     ),
     ("{0} stress test ({1})", "{0} 压力测试（{1}）"),
     (
@@ -1316,6 +1337,12 @@ mod tests {
             "storage.rnd4k_q32t16.v1",
             "storage.rnd4k_q1t1.v1",
             "storage.mixed_70r30w_4k.v1",
+            "stress.cpu_burn.v1",
+            "stress.cpu_burn_std.v2",
+            "stress.cpu_burn_max.v2",
+            "stress.cpu_burn_thermal.v1",
+            "stress.cpu_burn_hotspot.v1",
+            "stress.gpu_burn.v1",
         ];
         for wid in workload_ids {
             let zh = workload_name(Lang::Zh, wid, "FALLBACK");
@@ -1324,6 +1351,9 @@ mod tests {
                 has_zh_translation(workload_name(Lang::En, wid, "")),
                 "{wid}"
             );
+        }
+        for tier in caliper_core::StressIntensity::ALL {
+            assert!(has_zh_translation(tier.label()), "tier {:?}", tier);
         }
         assert_eq!(
             workload_name(Lang::Zh, "custom.user_kernel.v3", "User Kernel"),
