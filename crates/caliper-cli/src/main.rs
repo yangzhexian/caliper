@@ -1,9 +1,9 @@
 use caliper_core::{
     BASELINE_REFERENCE_PROFILE, BASELINE_VERSION, BatchStore, CustomPreset, DEFAULT_STRESS_MINUTES,
     MAX_STRESS_MINUTES, MIN_STRESS_MINUTES, MetricUnit, PresetStore, ScenarioId,
-    ScenarioWorkloadWeight, ScoreDirection, StressTarget, Subsystem, TelemetryProvider,
-    TelemetrySummary, VerificationStatus, WorkloadResult, all_baselines, builtin_scenarios,
-    compare_batches, default_data_dir, find_scenario,
+    ScenarioWorkloadWeight, ScoreDirection, StressIntensity, StressTarget, Subsystem,
+    TelemetryProvider, TelemetrySummary, VerificationStatus, WorkloadResult, all_baselines,
+    builtin_scenarios, compare_batches, default_data_dir, find_scenario,
 };
 use caliper_telemetry::{
     ARGUS_HIST_SOURCE, CorrelateOptions, DEFAULT_WINDOW_TOLERANCE_MS, HWINFO_CSV_SOURCE,
@@ -73,7 +73,7 @@ fn print_usage() {
          \x20 caliper-cli inspect\n\
          \x20 caliper-cli telemetry [--gpu <name>]\n\
          \x20 caliper-cli run [--scenario <id> | --preset <id_or_name> | --workload <id1,id2>] [--subsystem <list>] [--storage-dir <dir>] [--gpu <name>] --label <name> [--tags a,b] [--notes <text>] [--iterations N] [--threads N] [--soak-secs N] [--quick] [--no-telemetry] [--data-dir <dir>]\n\
-         \x20 caliper-cli stress [--target cpu|gpu|both] [--minutes N | --seconds N] [--label <name>] [--tags a,b] [--notes <text>] [--gpu <name>] [--threads N] [--no-telemetry] [--data-dir <dir>]\n\
+         \x20 caliper-cli stress [--target cpu|gpu|both] [--intensity standard|max] [--minutes N | --seconds N] [--label <name>] [--tags a,b] [--notes <text>] [--gpu <name>] [--threads N] [--no-telemetry] [--data-dir <dir>]\n\
          \x20 caliper-cli list [--data-dir <dir>]\n\
          \x20 caliper-cli compare [--baseline <id>] [--all | <id1> <id2> ...] [--data-dir <dir>]\n\
          \x20 caliper-cli export (--all | <id1> <id2> ...) [--baseline <id>] [--format md|csv|html|svg|png|bundle] [--theme dark|light] [--lang zh|en] [--out <path>] [--data-dir <dir>]\n\
@@ -1228,6 +1228,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 #[derive(Debug, Clone, PartialEq)]
 struct StressOptions {
     target: StressTarget,
+    intensity: StressIntensity,
     duration_secs: u64,
     label: Option<String>,
     tags: Vec<String>,
@@ -1241,6 +1242,7 @@ struct StressOptions {
 fn parse_stress_options(args: &[String]) -> Result<StressOptions, String> {
     let mut opts = StressOptions {
         target: StressTarget::Cpu,
+        intensity: StressIntensity::Standard,
         duration_secs: DEFAULT_STRESS_MINUTES * 60,
         label: None,
         tags: Vec::new(),
@@ -1270,6 +1272,12 @@ fn parse_stress_options(args: &[String]) -> Result<StressOptions, String> {
                 let raw = value("--target")?;
                 opts.target = StressTarget::parse(&raw)
                     .ok_or_else(|| format!("invalid --target '{raw}' (expected cpu|gpu|both)"))?;
+            }
+            "--intensity" => {
+                let raw = value("--intensity")?;
+                opts.intensity = StressIntensity::parse(&raw).ok_or_else(|| {
+                    format!("invalid --intensity '{raw}' (expected standard|max)")
+                })?;
             }
             "--minutes" | "--seconds" => {
                 if duration_set {
@@ -1328,10 +1336,17 @@ fn cmd_stress(args: &[String]) -> Result<(), String> {
     let opts = parse_stress_options(args)?;
     let data_dir = opts.data_dir.clone().unwrap_or_else(default_data_dir);
     let minutes_label = opts.duration_secs.div_ceil(60);
-    let label = opts
-        .label
-        .clone()
-        .unwrap_or_else(|| format!("{} Stress Test ({minutes_label} min)", opts.target.label()));
+    let label = opts.label.clone().unwrap_or_else(|| {
+        if opts.target.includes_cpu() {
+            format!(
+                "{} Stress Test ({}, {minutes_label} min)",
+                opts.target.label(),
+                opts.intensity.as_str()
+            )
+        } else {
+            format!("{} Stress Test ({minutes_label} min)", opts.target.label())
+        }
+    });
 
     println!("Collecting hardware fingerprint...");
     let hardware = collect_hardware_fingerprint();
@@ -1348,9 +1363,15 @@ fn cmd_stress(args: &[String]) -> Result<(), String> {
             opts.target,
             std::time::Duration::from_secs(opts.duration_secs),
         )
+        .with_intensity(opts.intensity)
+    };
+    let intensity_note = if opts.target.includes_cpu() {
+        format!(", intensity={}", opts.intensity.as_str())
+    } else {
+        String::new()
     };
     println!(
-        "Running {} sustained stress test for {}s (label='{}', telemetry={})... Press Ctrl+C to abort.",
+        "Running {} sustained stress test for {}s (label='{}'{intensity_note}, telemetry={})... Press Ctrl+C to abort.",
         opts.target.label(),
         opts.duration_secs,
         label,
@@ -1427,6 +1448,12 @@ fn print_workload_result_line(res: &WorkloadResult) {
     let mut attr_parts = String::new();
     if let Some(isa) = res.attributes.get("simd_isa") {
         attr_parts.push_str(&format!(", isa={isa}"));
+    }
+    if let Some(intensity) = res.attributes.get("stress_intensity") {
+        attr_parts.push_str(&format!(", intensity={intensity}"));
+    }
+    if let Some(batch_reps) = res.attributes.get("gemm_batch_reps") {
+        attr_parts.push_str(&format!(", batch={batch_reps}"));
     }
     if let Some(io_mode) = res.attributes.get("io_mode") {
         attr_parts.push_str(&format!(", io={io_mode}"));
@@ -1519,6 +1546,15 @@ fn append_cpu_telemetry_parts(tel: &TelemetrySummary, parts: &mut Vec<String>) {
     if let Some(temp) = tel.peak_cpu_temp_c.or(tel.avg_cpu_temp_c) {
         parts.push(format!("cpu_temp={temp:.1}C"));
     }
+    if let Some(st) = tel.steady_cpu_temp_c {
+        parts.push(format!("steady_temp={st:.1}C"));
+    }
+    if let Some(sp) = tel.steady_cpu_power_w {
+        parts.push(format!("steady_pwr={sp:.1}W"));
+    }
+    if let Some(sc) = tel.steady_effective_clock_mhz {
+        parts.push(format!("steady_eff_clk={sc:.0}MHz"));
+    }
     if let Some(ccd_delta) = tel.ccd_temp_delta_c {
         parts.push(format!("ccd_delta={ccd_delta:.1}C"));
     }
@@ -1531,11 +1567,20 @@ fn append_gpu_telemetry_parts(tel: &TelemetrySummary, parts: &mut Vec<String>) {
     if let Some(temp) = tel.peak_gpu_temp_c.or(tel.avg_gpu_temp_c) {
         parts.push(format!("gpu_temp={temp:.1}C"));
     }
+    if let Some(st) = tel.steady_gpu_temp_c {
+        parts.push(format!("steady_gpu_temp={st:.1}C"));
+    }
     if let Some(pwr) = tel.avg_gpu_power_w {
         parts.push(format!("gpu_pwr={pwr:.1}W"));
     }
+    if let Some(sp) = tel.steady_gpu_power_w {
+        parts.push(format!("steady_gpu_pwr={sp:.1}W"));
+    }
     if let Some(clk) = tel.avg_gpu_clock_mhz {
         parts.push(format!("gpu_clk={clk:.0}MHz"));
+    }
+    if let Some(sc) = tel.steady_gpu_clock_mhz {
+        parts.push(format!("steady_gpu_clk={sc:.0}MHz"));
     }
     if let Some(vram) = tel.peak_gpu_mem_used_mib {
         parts.push(format!("gpu_vram={vram:.0}MiB"));
@@ -2793,12 +2838,15 @@ mod tests {
         let to_args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let defaults = parse_stress_options(&[]).unwrap();
         assert_eq!(defaults.target, StressTarget::Cpu);
+        assert_eq!(defaults.intensity, StressIntensity::Standard);
         assert_eq!(defaults.duration_secs, 600);
         assert!(defaults.label.is_none());
 
         let opts = parse_stress_options(&to_args(&[
             "--target",
             "both",
+            "--intensity",
+            "max",
             "--minutes",
             "20",
             "--label",
@@ -2811,6 +2859,7 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(opts.target, StressTarget::CpuGpu);
+        assert_eq!(opts.intensity, StressIntensity::Maximum);
         assert_eq!(opts.duration_secs, 1200);
         assert_eq!(opts.label.as_deref(), Some("Dual burn"));
         assert_eq!(opts.tags, vec!["cooler:aio", "paste:ptm"]);
@@ -2821,6 +2870,8 @@ mod tests {
         assert_eq!((secs.target, secs.duration_secs), (StressTarget::Gpu, 5));
 
         assert!(parse_stress_options(&to_args(&["--target", "ram"])).is_err());
+        assert!(parse_stress_options(&to_args(&["--intensity", "extreme-plus"])).is_err());
+        assert!(parse_stress_options(&to_args(&["--intensity"])).is_err());
         assert!(parse_stress_options(&to_args(&["--minutes", "0"])).is_err());
         assert!(parse_stress_options(&to_args(&["--minutes", "481"])).is_err());
         assert!(parse_stress_options(&to_args(&["--minutes", "5", "--seconds", "5"])).is_err());
