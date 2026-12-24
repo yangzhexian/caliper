@@ -1,0 +1,168 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  commitlint:
+    name: Conventional Commits
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate Conventional Commits in range
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zeroSha = '0000000000000000000000000000000000000000'
+
+          if ($env:EVENT_NAME -eq 'pull_request') {
+              $range = "$($env:PR_BASE_SHA)..$($env:PR_HEAD_SHA)"
+          }
+          elseif ($env:EVENT_NAME -eq 'push') {
+              if ($env:PUSH_BEFORE_SHA -and $env:PUSH_BEFORE_SHA -ne $zeroSha) {
+                  & git cat-file -e "$($env:PUSH_BEFORE_SHA)^{commit}" 2>$null
+                  if ($LASTEXITCODE -eq 0) {
+                      $range = "$($env:PUSH_BEFORE_SHA)..$($env:HEAD_SHA)"
+                  }
+                  else {
+                      $range = $env:HEAD_SHA
+                  }
+              }
+              else {
+                  $range = $env:HEAD_SHA
+              }
+          }
+          else {
+              $range = 'HEAD'
+          }
+
+          Write-Host "Checking Conventional Commits for range: $range"
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\check-commit-msg.ps1 -CommitRange $range
+          if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+          }
+
+  verify-windows:
+    name: Verify Windows (fmt, clippy, test, smoke, desktop)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-all-crates: true
+
+      - name: Check Rust formatting
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check caliper-view-logic without default features
+        run: |
+          cargo check -p caliper-view-logic --no-default-features
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Clippy across workspace
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run workspace unit and integration tests
+        run: |
+          cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Audit production source for hidden shell subprocesses
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\audit-subprocess.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run headless caliper-cli end-to-end smoke test
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tmpDir = Join-Path $env:RUNNER_TEMP ("caliper-ci-smoke-" + [System.Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+
+          function Invoke-CliStep {
+              param(
+                  [string]$Label,
+                  [string[]]$CliArgs
+              )
+              Write-Host "`n--> CLI Smoke: $Label"
+              & cargo run -p caliper-cli -- @CliArgs
+              if ($LASTEXITCODE -ne 0) {
+                  throw "CLI smoke step '$Label' failed with exit code $LASTEXITCODE"
+              }
+          }
+
+          try {
+              $reportPath = Join-Path $tmpDir 'smoke-report.md'
+              Invoke-CliStep 'scenarios' @('scenarios')
+              Invoke-CliStep 'baselines' @('baselines')
+              Invoke-CliStep 'run overclock_tuning (--quick)' @(
+                  'run', '--scenario', 'overclock_tuning',
+                  '--label', 'ci-smoke', '--quick', '--data-dir', $tmpDir
+              )
+              Invoke-CliStep 'list' @('list', '--data-dir', $tmpDir)
+              Invoke-CliStep 'compare --all' @('compare', '--all', '--data-dir', $tmpDir)
+              Invoke-CliStep 'export --format markdown' @(
+                  'export', '--all', '--format', 'markdown',
+                  '--out', $reportPath, '--data-dir', $tmpDir
+              )
+
+              if (-not (Test-Path -LiteralPath $reportPath)) {
+                  throw "Expected exported Markdown report not found at $reportPath"
+              }
+              $reportSize = (Get-Item -LiteralPath $reportPath).Length
+              if ($reportSize -le 0) {
+                  throw "Exported Markdown report is empty: $reportPath"
+              }
+              Write-Host "OK: Verified CLI smoke report ($reportSize bytes)."
+          }
+          finally {
+              Remove-Item -Recurse -Force -LiteralPath $tmpDir -ErrorAction SilentlyContinue
+          }
+
+      - name: Build caliper-desktop (quick profile)
+        run: |
+          cargo build --profile quick -p caliper-desktop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
