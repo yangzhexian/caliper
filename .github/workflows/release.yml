@@ -1,0 +1,363 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional version override (defaults to Cargo.toml workspace version)'
+        required: false
+        type: string
+      prerelease:
+        description: 'Mark GitHub Release as prerelease (tag pushes auto-detect hyphenated tags)'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  release-windows:
+    name: Build, Verify & Package Windows Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-all-crates: true
+
+      - name: Resolve and validate release version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lines = Get-Content -LiteralPath 'Cargo.toml' -Encoding UTF8
+          $inWorkspacePkg = $false
+          $cargoVersion = $null
+          foreach ($line in $lines) {
+              $trimmed = $line.Trim()
+              if ($trimmed -match '^\[workspace\.package\]\s*$') {
+                  $inWorkspacePkg = $true
+                  continue
+              }
+              if ($inWorkspacePkg -and $trimmed -match '^\[') {
+                  break
+              }
+              if ($inWorkspacePkg -and $trimmed -match '^version\s*=\s*"([^"]+)"') {
+                  $cargoVersion = $Matches[1]
+                  break
+              }
+          }
+          if (-not $cargoVersion) {
+              throw 'Failed to parse [workspace.package] version from Cargo.toml'
+          }
+
+          if ($env:REF_TYPE -eq 'tag') {
+              $tagVersion = $env:REF_NAME -replace '^v', ''
+              if ($tagVersion -ne $cargoVersion) {
+                  throw "Release tag '$($env:REF_NAME)' does not match Cargo.toml version '$cargoVersion'."
+              }
+              $resolvedVersion = $tagVersion
+          }
+          elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+              $resolvedVersion = $env:INPUT_VERSION.Trim() -replace '^v', ''
+          }
+          else {
+              $resolvedVersion = $cargoVersion
+          }
+
+          $isPrerelease = 'false'
+          if ($resolvedVersion -match '-' -or $env:INPUT_PRERELEASE -eq 'true') {
+              $isPrerelease = 'true'
+          }
+
+          "RELEASE_VERSION=$resolvedVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
+          "IS_PRERELEASE=$isPrerelease" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
+          Write-Host "Resolved release version: $resolvedVersion (prerelease=$isPrerelease)"
+
+      - name: Ensure NSIS (makensis) is installed
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $found = Get-Command makensis.exe -ErrorAction SilentlyContinue
+          if (-not $found) {
+              foreach ($candidate in @(
+                  'C:\Program Files (x86)\NSIS\makensis.exe',
+                  'C:\Program Files\NSIS\makensis.exe',
+                  'C:\ProgramData\chocolatey\bin\makensis.exe'
+              )) {
+                  if (Test-Path -LiteralPath $candidate) {
+                      $dir = Split-Path -Parent $candidate
+                      $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding UTF8 -Append
+                      $env:PATH = "$dir;$env:PATH"
+                      $found = Get-Command makensis.exe -ErrorAction SilentlyContinue
+                      break
+                  }
+              }
+          }
+
+          if (-not $found) {
+              Write-Host 'NSIS not preinstalled; installing via Chocolatey...'
+              & choco install nsis -y --no-progress
+              if ($LASTEXITCODE -ne 0) {
+                  exit $LASTEXITCODE
+              }
+              foreach ($dir in @('C:\Program Files (x86)\NSIS', 'C:\Program Files\NSIS')) {
+                  if (Test-Path -LiteralPath (Join-Path $dir 'makensis.exe')) {
+                      $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding UTF8 -Append
+                      $env:PATH = "$dir;$env:PATH"
+                      break
+                  }
+              }
+          }
+
+          & makensis.exe /VERSION
+          if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+          }
+
+      - name: Run full verification gate
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify.ps1 -CheckNoDefaultFeatures -AuditSubprocess -Smoke
+          if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+          }
+
+      - name: Package portable ZIP and Windows NSIS installer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-release.ps1 -Version $env:RELEASE_VERSION -RequireInstaller
+          if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+          }
+
+      - name: Optional Authenticode code signing
+        env:
+          WINDOWS_SIGN_CERT_BASE64: ${{ secrets.WINDOWS_SIGN_CERT_BASE64 }}
+          WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
+          WINDOWS_SIGN_TIMESTAMP_URL: ${{ vars.WINDOWS_SIGN_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_BASE64)) {
+              Write-Host 'Authenticode certificate secret not configured; skipping code signing.'
+              exit 0
+          }
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_PASSWORD)) {
+              throw 'WINDOWS_SIGN_CERT_BASE64 is set but WINDOWS_SIGN_CERT_PASSWORD is empty.'
+          }
+
+          $signtool = Get-ChildItem -Path 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter 'signtool.exe' -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+              throw 'signtool.exe not found in Windows Kits.'
+          }
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP ("caliper-sign-" + [System.Guid]::NewGuid().ToString('N') + '.pfx')
+          try {
+              [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:WINDOWS_SIGN_CERT_BASE64))
+
+              function Invoke-CodeSign {
+                  param([string]$TargetPath)
+                  Write-Host "Signing $TargetPath ..."
+                  & $signtool sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_SIGN_CERT_PASSWORD /tr $env:WINDOWS_SIGN_TIMESTAMP_URL /td SHA256 $TargetPath
+                  if ($LASTEXITCODE -ne 0) {
+                      throw "signtool failed for $TargetPath (exit code $LASTEXITCODE)"
+                  }
+              }
+
+              # Sign payload binaries, rebuild packages so ZIP and installer embed signed executables, then sign installer
+              Invoke-CodeSign 'target\release\caliper-desktop.exe'
+              Invoke-CodeSign 'target\release\caliper-cli.exe'
+
+              & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-release.ps1 -Version $env:RELEASE_VERSION -SkipBuild -RequireInstaller
+              if ($LASTEXITCODE -ne 0) {
+                  exit $LASTEXITCODE
+              }
+
+              $setupPath = Join-Path 'dist' ("Caliper-$($env:RELEASE_VERSION)-windows-x86_64-setup.exe")
+              Invoke-CodeSign $setupPath
+
+              # Refresh SHA256SUMS.txt after signing the installer
+              $zipName = "Caliper-$($env:RELEASE_VERSION)-windows-x86_64-portable.zip"
+              $setupName = "Caliper-$($env:RELEASE_VERSION)-windows-x86_64-setup.exe"
+              $lines = New-Object System.Collections.ArrayList
+              foreach ($name in @($zipName, $setupName)) {
+                  $full = Join-Path 'dist' $name
+                  $hash = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.ToLowerInvariant()
+                  [void]$lines.Add("$hash  $name")
+              }
+              $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+              [System.IO.File]::WriteAllText((Join-Path 'dist' 'SHA256SUMS.txt'), (($lines -join "`n") + "`n"), $utf8NoBom)
+              Write-Host 'OK: Signed binaries, installer, and refreshed SHA256SUMS.txt.'
+          }
+          finally {
+              Remove-Item -Force -LiteralPath $pfxPath -ErrorAction SilentlyContinue
+          }
+
+      - name: Verify SHA256SUMS, PE metadata, and isolated portable ZIP smoke test
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:RELEASE_VERSION
+          $distDir = Join-Path (Get-Location) 'dist'
+          $checksumPath = Join-Path $distDir 'SHA256SUMS.txt'
+          if (-not (Test-Path -LiteralPath $checksumPath)) {
+              throw "Missing checksum manifest: $checksumPath"
+          }
+
+          $sumLines = @(Get-Content -LiteralPath $checksumPath -Encoding UTF8 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          if ($sumLines.Count -lt 2) {
+              throw "Expected at least 2 entries in SHA256SUMS.txt, got $($sumLines.Count)"
+          }
+          foreach ($entry in $sumLines) {
+              if ($entry -notmatch '^([0-9a-f]{64})\s+(.+)$') {
+                  throw "Malformed SHA256SUMS.txt line: $entry"
+              }
+              $expected = $Matches[1]
+              $fileName = $Matches[2].Trim()
+              $filePath = Join-Path $distDir $fileName
+              if (-not (Test-Path -LiteralPath $filePath)) {
+                  throw "Checksum file references missing artifact: $filePath"
+              }
+              $actual = (Get-FileHash -LiteralPath $filePath -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actual -ne $expected) {
+                  throw "SHA-256 mismatch for ${fileName}: expected $expected, got $actual"
+              }
+              Write-Host "OK: Verified SHA-256 for $fileName"
+          }
+
+          $zipPath = Join-Path $distDir ("Caliper-$ver-windows-x86_64-portable.zip")
+          $extractDir = Join-Path $env:RUNNER_TEMP ("caliper-portable-e2e-" + [System.Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+
+          try {
+              Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+
+              foreach ($req in @(
+                  'caliper-desktop.exe',
+                  'caliper-cli.exe',
+                  'README.txt',
+                  'LICENSE-MIT',
+                  'LICENSE-APACHE',
+                  'THIRD-PARTY-NOTICES.md',
+                  'licenses\PawnIO-COPYING'
+              )) {
+                  $full = Join-Path $extractDir $req
+                  if (-not (Test-Path -LiteralPath $full)) {
+                      throw "Portable ZIP missing expected file: $req"
+                  }
+              }
+
+              $desktopExe = Join-Path $extractDir 'caliper-desktop.exe'
+              $fs = [System.IO.File]::OpenRead($desktopExe)
+              try {
+                  $br = New-Object System.IO.BinaryReader($fs)
+                  $fs.Seek(0x3C, [System.IO.SeekOrigin]::Begin) | Out-Null
+                  $peOff = $br.ReadInt32()
+                  $fs.Seek($peOff + 24 + 68, [System.IO.SeekOrigin]::Begin) | Out-Null
+                  $subsys = $br.ReadUInt16()
+              }
+              finally {
+                  $fs.Dispose()
+              }
+              if ($subsys -ne 2) {
+                  throw "Expected caliper-desktop.exe PE subsystem 2 (WINDOWS_GUI), got $subsys"
+              }
+              $vinfo = (Get-Item -LiteralPath $desktopExe).VersionInfo
+              if ($vinfo.ProductName -ne 'Caliper') {
+                  throw "Unexpected ProductName: '$($vinfo.ProductName)'"
+              }
+              Write-Host "OK: Verified caliper-desktop.exe PE subsystem=2 and ProductName=$($vinfo.ProductName) v$($vinfo.ProductVersion)"
+
+              $cliExe = Join-Path $extractDir 'caliper-cli.exe'
+              & $cliExe scenarios
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+              & $cliExe run --scenario overclock_tuning --label 'release-portable-smoke' --quick
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+              & $cliExe list
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+              & $cliExe compare --all
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+              $portableBatches = Get-ChildItem -Path (Join-Path $extractDir 'data\batches') -Filter '*.json' -ErrorAction SilentlyContinue
+              if (-not $portableBatches -or $portableBatches.Count -lt 1) {
+                  throw "Expected portable data directory '$extractDir\data\batches' to contain at least 1 batch JSON."
+              }
+              Write-Host "OK: Isolated portable CLI smoke passed ($($portableBatches.Count) batch in portable data dir)."
+          }
+          finally {
+              Remove-Item -Recurse -Force -LiteralPath $extractDir -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: caliper-${{ env.RELEASE_VERSION }}-windows-x86_64
+          path: |
+            dist/Caliper-*-windows-x86_64-portable.zip
+            dist/Caliper-*-windows-x86_64-setup.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release assets
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:RELEASE_VERSION
+          $assets = @(
+              (Join-Path 'dist' ("Caliper-$ver-windows-x86_64-portable.zip")),
+              (Join-Path 'dist' ("Caliper-$ver-windows-x86_64-setup.exe")),
+              (Join-Path 'dist' 'SHA256SUMS.txt')
+          )
+
+          & gh release view $env:TAG_NAME 2>$null
+          if ($LASTEXITCODE -eq 0) {
+              Write-Host "Release $env:TAG_NAME already exists; uploading assets with --clobber..."
+              & gh release upload $env:TAG_NAME @assets --clobber
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          else {
+              $createArgs = @(
+                  'release', 'create', $env:TAG_NAME,
+                  '--title', "Caliper v$ver",
+                  '--generate-notes'
+              )
+              if ($env:IS_PRERELEASE -eq 'true') {
+                  $createArgs += '--prerelease'
+              }
+              $createArgs += $assets
+              & gh @createArgs
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
