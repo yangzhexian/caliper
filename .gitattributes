@@ -1,0 +1,13 @@
+# Enforce LF line endings across all platforms so `rustfmt.toml` (`newline_style = "Unix"`)
+# and Git hooks work consistently on Windows runners regardless of `core.autocrlf`.
+* text=auto eol=lf
+
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+*.bin binary
+*.dll binary
+*.exe binary
+*.ico binary
+*.png binary
+*.zip binary
