@@ -14,7 +14,7 @@
 | **M3** | 原生遥测与日志生态融合 | Windows PDH/PCW 逐核频率与功耗采集、NVML/DXGI GPU 传感、时钟拉伸检测、**Argus `.hist` & HWiNFO `.csv` 一键导入关联** | ✅ 已完成 |
 | **M4** | GPUI Kit 现代桌面 UI 与多批次图表 | 完整 4 页现代原生界面（Run / Compare / Batches / Settings）、交互式分组柱状图/折线图/雷达图/能效散点图、硬件差异高亮、人工体验验收与打磨 | ✅ 已完成 |
 | **M5** | 五大场景化套装与报告中心 | 公开透明参照基线与加权几何均值校准、自定义场景预设编排、Markdown/CSV/HTML/SVG/PNG 对比报告导出与桌面端集成、人工体验验收与打磨 | ✅ 已完成 |
-| **M6** | 稳定性工程与 Windows 发布 | 自动化 UI 回归探针、Benchmark 可重复性基准门禁（CV < 2%）、便携 ZIP 与 NSIS 安装包、GitHub Actions CI/Release 自动化流水线 | 🚧 进行中 |
+| **M6** | 稳定性工程与 Windows 发布 | 自动化 UI 回归探针、Benchmark 可重复性基准门禁（CV < 2%）、便携 ZIP 与 NSIS 安装包、GitHub Actions CI/Release 自动化流水线 | ✅ 已完成 |
 
 ---
 
@@ -118,6 +118,6 @@
   - 建立基于 `windows-latest` 的 GitHub Actions CI 流水线：自动校验 PR/Push 范围内的 Conventional Commits（复用 `scripts/check-commit-msg.ps1`）、Rust 格式（`cargo fmt --check`）、`caliper-view-logic --no-default-features` 检查、全工作区 `clippy -D warnings`、全量单元测试、`caliper-cli` 无头 Smoke 测试以及 `caliper-desktop` 编译验证；同步为本地 `scripts/verify.ps1` 补齐可选 CI 对齐门禁开关并保持既有参数 100% 兼容。
 - [x] **WP-602** `build: package portable ZIP and Windows NSIS installer with release profile`
   - 为 `caliper-desktop` / `caliper-cli` 补齐 Windows 应用图标（`.ico`）、PE 版本资源与高 DPI/UTF-8 清单，梳理双许可与第三方声明（含 PawnIO.Modules `LGPL-2.1-or-later` 归属）；实现 PowerShell 5.1 兼容的一键发布脚本 `scripts/package-release.ps1`、中英双语 Windows NSIS 安装脚本（`installer/windows/caliper.nsi`，支持便携版 ZIP 与标准安装版 `.exe`、`SHA256SUMS.txt` 及卸载保留用户数据选项）、GitHub Actions `release.yml` 自动打包发布流水线，并更新 `README.md` 至当前正式版特性与安装指引。
-- [ ] **WP-603** `test: add repeatable benchmark variance regression harness`
+- [x] **WP-603** `test: add repeatable benchmark variance regression harness`
   - 构建可重复执行的基准方差与桌面稳定性回归验证套件（纯 Rust 统计判定 + `scripts/bench-regression.ps1` 自动化执行器）：在 `--release` 下连跑多轮核心工作负载，自动核验全部 `VerificationStatus::Passed`、轮内 `CV < 2%`、跨批次中位漂移 `< 2%` 及可选历史基线防退化对比，联动桌面端 `--smoke-compare`、静止内存（`< 80 MB`）/ CPU（`< 0.5%`）与零残留子进程探针，输出 Markdown + Schema v1 JSON 回归报告并沉淀发布前验收清单。
 - **M6 验收标准**：GitHub Actions CI 工作流配置语法完整且本地等价门禁 100% 通过；一键产出可独立运行的便携版 ZIP、NSIS 安装脚本与 `SHA256SUMS.txt` 校验文件（在隔离目录验证便携 `<exe_dir>/data` 与只读目录回退 `%LOCALAPPDATA%\dev.caliper.bench`）；`--release` 回归套件实测核心负载全项 `Passed`、`CV < 2%` 且桌面端探针零退化。
