@@ -4,6 +4,7 @@ pub mod config;
 pub mod data_dir;
 pub mod model;
 pub mod presets;
+pub mod regression;
 pub mod run_strategy;
 pub mod scenarios;
 pub mod stats;
@@ -35,6 +36,11 @@ pub use model::{
     WorkloadResult,
 };
 pub use presets::{CustomPreset, PresetCatalog, PresetError, PresetStore};
+pub use regression::{
+    DesktopProbeSummary, RegressionIoError, RegressionReport, RegressionThresholds,
+    RegressionVerdict, WorkloadRegressionEntry, evaluate_regression, format_regression_markdown,
+    load_desktop_probe, load_regression_report, save_regression_report_atomic, save_text_atomic,
+};
 pub use run_strategy::{
     MAX_RUN_ROUNDS, MAX_STRESS_MINUTES, MIN_RUN_ROUNDS, MIN_STRESS_MINUTES, RunProfile, RunStrategy,
 };
