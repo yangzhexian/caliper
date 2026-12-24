@@ -1,9 +1,11 @@
 use caliper_core::{
     BASELINE_REFERENCE_PROFILE, BASELINE_VERSION, BatchStore, CustomPreset, DEFAULT_STRESS_MINUTES,
-    MAX_STRESS_MINUTES, MIN_STRESS_MINUTES, MetricUnit, PresetStore, ScenarioId,
-    ScenarioWorkloadWeight, ScoreDirection, StressIntensity, StressTarget, Subsystem,
-    TelemetryProvider, TelemetrySummary, VerificationStatus, WorkloadResult, all_baselines,
-    builtin_scenarios, compare_batches, default_data_dir, find_scenario,
+    MAX_STRESS_MINUTES, MIN_STRESS_MINUTES, MetricUnit, PresetStore, RegressionReport,
+    RegressionThresholds, RegressionVerdict, ScenarioId, ScenarioWorkloadWeight, ScoreDirection,
+    StressIntensity, StressTarget, Subsystem, TelemetryProvider, TelemetrySummary,
+    VerificationStatus, WorkloadResult, all_baselines, builtin_scenarios, compare_batches,
+    default_data_dir, evaluate_regression, find_scenario, format_regression_markdown,
+    load_desktop_probe, load_regression_report, save_regression_report_atomic, save_text_atomic,
 };
 use caliper_telemetry::{
     ARGUS_HIST_SOURCE, CorrelateOptions, DEFAULT_WINDOW_TOLERANCE_MS, HWINFO_CSV_SOURCE,
@@ -33,6 +35,16 @@ fn main() -> ExitCode {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_usage();
         return ExitCode::SUCCESS;
+    }
+
+    if args[0].as_str() == "verify-regression" {
+        return match cmd_verify_regression(&args[1..]) {
+            Ok(code) => code,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let result = match args[0].as_str() {
@@ -78,6 +90,7 @@ fn print_usage() {
          \x20 caliper-cli compare [--baseline <id>] [--all | <id1> <id2> ...] [--data-dir <dir>]\n\
          \x20 caliper-cli export (--all | <id1> <id2> ...) [--baseline <id>] [--format md|csv|html|svg|png|bundle] [--theme dark|light] [--lang zh|en] [--out <path>] [--data-dir <dir>]\n\
          \x20 caliper-cli import-telemetry --batch <id|latest> (--argus <auto|path> | --hwinfo <csv_path>) [--tz-offset-mins N] [--prefer-import] [--tolerance-ms N] [--data-dir <dir>]\n\
+         \x20 caliper-cli verify-regression [--data-dir <dir>] [--baseline <report.json>] [--min-batches N] [--max-cv pct] [--max-cross-cv pct] [--max-regression pct] [--desktop-probe <probe.json>] [--max-desktop-mem-mib MiB] [--max-desktop-cpu-pct pct] [--json-out <path>] [--md-out <path>]\n\
          \n\
          SCENARIOS:\n\
          \x20 gaming | video_rendering | scientific_computing | deep_learning | overclock_tuning\n\
@@ -2327,6 +2340,207 @@ fn cmd_import_telemetry(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct VerifyRegressionOptions {
+    data_dir: Option<PathBuf>,
+    baseline: Option<PathBuf>,
+    desktop_probe: Option<PathBuf>,
+    json_out: Option<PathBuf>,
+    md_out: Option<PathBuf>,
+    thresholds: RegressionThresholds,
+}
+
+fn parse_non_negative_f64(raw: &str, flag: &str) -> Result<f64, String> {
+    let val = raw
+        .parse::<f64>()
+        .map_err(|_| format!("invalid {flag} '{raw}'"))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!("{flag} must be finite and >= 0 (got '{raw}')"));
+    }
+    Ok(val)
+}
+
+fn parse_positive_f64(raw: &str, flag: &str) -> Result<f64, String> {
+    let val = raw
+        .parse::<f64>()
+        .map_err(|_| format!("invalid {flag} '{raw}'"))?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(format!("{flag} must be finite and > 0 (got '{raw}')"));
+    }
+    Ok(val)
+}
+
+fn parse_non_empty_path(raw: Option<&String>, flag: &str) -> Result<PathBuf, String> {
+    let val = raw
+        .ok_or_else(|| format!("missing value for {flag}"))?
+        .trim();
+    if val.is_empty() {
+        return Err(format!("empty value for {flag}"));
+    }
+    Ok(PathBuf::from(val))
+}
+
+fn parse_verify_regression_options(args: &[String]) -> Result<VerifyRegressionOptions, String> {
+    let mut data_dir: Option<PathBuf> = None;
+    let mut baseline: Option<PathBuf> = None;
+    let mut desktop_probe: Option<PathBuf> = None;
+    let mut json_out: Option<PathBuf> = None;
+    let mut md_out: Option<PathBuf> = None;
+    let mut thresholds = RegressionThresholds::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-dir" => {
+                i += 1;
+                data_dir = Some(parse_non_empty_path(args.get(i), "--data-dir")?);
+            }
+            "--baseline" => {
+                i += 1;
+                baseline = Some(parse_non_empty_path(args.get(i), "--baseline")?);
+            }
+            "--desktop-probe" => {
+                i += 1;
+                desktop_probe = Some(parse_non_empty_path(args.get(i), "--desktop-probe")?);
+            }
+            "--json-out" => {
+                i += 1;
+                json_out = Some(parse_non_empty_path(args.get(i), "--json-out")?);
+            }
+            "--md-out" => {
+                i += 1;
+                md_out = Some(parse_non_empty_path(args.get(i), "--md-out")?);
+            }
+            "--min-batches" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --min-batches")?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --min-batches '{raw}'"))?;
+                if parsed == 0 {
+                    return Err("--min-batches must be >= 1".into());
+                }
+                thresholds.min_batches = parsed;
+            }
+            "--max-cv" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --max-cv")?;
+                thresholds.max_within_cv_pct = parse_non_negative_f64(raw, "--max-cv")?;
+            }
+            "--max-cross-cv" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --max-cross-cv")?;
+                thresholds.max_cross_batch_cv_pct = parse_non_negative_f64(raw, "--max-cross-cv")?;
+            }
+            "--max-regression" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --max-regression")?;
+                thresholds.max_baseline_regression_pct =
+                    parse_non_negative_f64(raw, "--max-regression")?;
+            }
+            "--max-desktop-mem-mib" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("missing value for --max-desktop-mem-mib")?;
+                thresholds.max_desktop_working_set_mib =
+                    parse_positive_f64(raw, "--max-desktop-mem-mib")?;
+            }
+            "--max-desktop-cpu-pct" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("missing value for --max-desktop-cpu-pct")?;
+                thresholds.max_desktop_idle_cpu_pct =
+                    parse_non_negative_f64(raw, "--max-desktop-cpu-pct")?;
+            }
+            other => return Err(format!("unknown option '{other}' for verify-regression")),
+        }
+        i += 1;
+    }
+
+    Ok(VerifyRegressionOptions {
+        data_dir,
+        baseline,
+        desktop_probe,
+        json_out,
+        md_out,
+        thresholds,
+    })
+}
+
+fn execute_verify_regression(
+    opts: &VerifyRegressionOptions,
+) -> Result<(RegressionReport, String), String> {
+    let data_dir = opts.data_dir.clone().unwrap_or_else(default_data_dir);
+    let batches = if data_dir.join("batches").exists() {
+        let store = BatchStore::open(&data_dir).map_err(|e| e.to_string())?;
+        store.load_all().map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
+
+    let baseline = match &opts.baseline {
+        Some(path) => Some(
+            load_regression_report(path)
+                .map_err(|e| format!("failed to load baseline '{}': {e}", path.display()))?,
+        ),
+        None => None,
+    };
+
+    let desktop_probe = match &opts.desktop_probe {
+        Some(path) => Some(
+            load_desktop_probe(path)
+                .map_err(|e| format!("failed to load desktop probe '{}': {e}", path.display()))?,
+        ),
+        None => None,
+    };
+
+    let report = evaluate_regression(&batches, baseline.as_ref(), desktop_probe, &opts.thresholds);
+    let markdown = format_regression_markdown(&report);
+
+    if let Some(ref json_path) = opts.json_out {
+        save_regression_report_atomic(json_path, &report).map_err(|e| {
+            format!(
+                "failed to write regression JSON '{}': {e}",
+                json_path.display()
+            )
+        })?;
+    }
+    if let Some(ref md_path) = opts.md_out {
+        save_text_atomic(md_path, &markdown).map_err(|e| {
+            format!(
+                "failed to write regression Markdown '{}': {e}",
+                md_path.display()
+            )
+        })?;
+    }
+
+    Ok((report, markdown))
+}
+
+fn cmd_verify_regression(args: &[String]) -> Result<ExitCode, String> {
+    let opts = parse_verify_regression_options(args)?;
+    let (report, markdown) = execute_verify_regression(&opts)?;
+    print!("{markdown}");
+    if let Some(ref json_path) = opts.json_out {
+        println!("Saved JSON report    : {}", json_path.display());
+    }
+    if let Some(ref md_path) = opts.md_out {
+        println!("Saved Markdown report: {}", md_path.display());
+    }
+    if report.verdict == RegressionVerdict::Fail {
+        eprintln!(
+            "regression gate FAILED ({} failure(s), {} warning(s))",
+            report.failures.len(),
+            report.warnings.len()
+        );
+        Ok(ExitCode::FAILURE)
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2898,5 +3112,214 @@ mod tests {
         assert!(parse_stress_options(&to_args(&["--threads", "0"])).is_err());
         assert!(parse_stress_options(&to_args(&["--label"])).is_err());
         assert!(parse_stress_options(&to_args(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn parses_verify_regression_options_and_rejects_invalid_values() {
+        let to_args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        let defaults = parse_verify_regression_options(&[]).expect("defaults");
+        assert_eq!(defaults.thresholds, RegressionThresholds::default());
+        assert!(defaults.data_dir.is_none());
+        assert!(defaults.baseline.is_none());
+        assert!(defaults.desktop_probe.is_none());
+        assert!(defaults.json_out.is_none());
+        assert!(defaults.md_out.is_none());
+
+        let full = parse_verify_regression_options(&to_args(&[
+            "--data-dir",
+            "C:\\temp\\reg-data",
+            "--baseline",
+            "C:\\temp\\base.json",
+            "--min-batches",
+            "3",
+            "--max-cv",
+            "1.5",
+            "--max-cross-cv",
+            "1.8",
+            "--max-regression",
+            "4.0",
+            "--desktop-probe",
+            "C:\\temp\\probe.json",
+            "--max-desktop-mem-mib",
+            "75.0",
+            "--max-desktop-cpu-pct",
+            "0.4",
+            "--json-out",
+            "C:\\temp\\out.json",
+            "--md-out",
+            "C:\\temp\\out.md",
+        ]))
+        .expect("full options");
+        assert_eq!(full.data_dir, Some(PathBuf::from("C:\\temp\\reg-data")));
+        assert_eq!(full.baseline, Some(PathBuf::from("C:\\temp\\base.json")));
+        assert_eq!(
+            full.desktop_probe,
+            Some(PathBuf::from("C:\\temp\\probe.json"))
+        );
+        assert_eq!(full.json_out, Some(PathBuf::from("C:\\temp\\out.json")));
+        assert_eq!(full.md_out, Some(PathBuf::from("C:\\temp\\out.md")));
+        assert_eq!(full.thresholds.min_batches, 3);
+        assert!((full.thresholds.max_within_cv_pct - 1.5).abs() < 1e-12);
+        assert!((full.thresholds.max_cross_batch_cv_pct - 1.8).abs() < 1e-12);
+        assert!((full.thresholds.max_baseline_regression_pct - 4.0).abs() < 1e-12);
+        assert!((full.thresholds.max_desktop_working_set_mib - 75.0).abs() < 1e-12);
+        assert!((full.thresholds.max_desktop_idle_cpu_pct - 0.4).abs() < 1e-12);
+
+        // Reject invalid values.
+        assert!(parse_verify_regression_options(&to_args(&["--min-batches", "0"])).is_err());
+        assert!(parse_verify_regression_options(&to_args(&["--max-cv", "-0.1"])).is_err());
+        assert!(parse_verify_regression_options(&to_args(&["--max-cross-cv", "NaN"])).is_err());
+        assert!(parse_verify_regression_options(&to_args(&["--max-regression", "-1"])).is_err());
+        assert!(
+            parse_verify_regression_options(&to_args(&["--max-desktop-mem-mib", "0"])).is_err()
+        );
+        assert!(
+            parse_verify_regression_options(&to_args(&["--max-desktop-cpu-pct", "-0.2"])).is_err()
+        );
+        assert!(parse_verify_regression_options(&to_args(&["--json-out", "   "])).is_err());
+        assert!(parse_verify_regression_options(&to_args(&["--unknown"])).is_err());
+    }
+
+    #[test]
+    fn verify_regression_command_persists_reports_and_enforces_baseline_and_empty_dir() {
+        use caliper_core::{
+            BenchmarkBatch, DesktopProbeSummary, HardwareFingerprint, SCHEMA_VERSION,
+            compute_sample_stats,
+        };
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("caliper-cli-reg-{}-{nanos}", std::process::id()));
+        let empty_dir = root.join("empty");
+        let data_dir = root.join("data");
+        let json_out = root.join("reports").join("reg.json");
+        let md_out = root.join("reports").join("reg.md");
+
+        // 1. Missing/empty data-dir returns Fail (non-zero ExitCode) without creating data_dir/batches.
+        let empty_code = cmd_verify_regression(&[
+            "--data-dir".into(),
+            empty_dir.to_string_lossy().into_owned(),
+        ])
+        .expect("runs cleanly");
+        assert_eq!(empty_code, ExitCode::FAILURE);
+        assert!(!empty_dir.join("batches").exists());
+
+        // 2. Populate 2 consistent verified batches.
+        let store = BatchStore::open(&data_dir).expect("open store");
+        for (idx, val) in [(1, 1000.0), (2, 1004.0)] {
+            let batch = BenchmarkBatch {
+                schema_version: SCHEMA_VERSION,
+                id: format!("20261224-12000{idx}-reg{idx}"),
+                label: format!("run-{idx}"),
+                tags: vec![],
+                notes: String::new(),
+                scenario_id: ScenarioId::Custom,
+                created_at_utc: "2026-12-24T12:00:00Z".into(),
+                app_version: "0.1.0".into(),
+                hardware: HardwareFingerprint {
+                    cpu_model: "Test CPU".into(),
+                    physical_cores: 8,
+                    logical_processors: 16,
+                    ..Default::default()
+                },
+                results: vec![WorkloadResult {
+                    workload_id: "cpu.fp64_gemm_mt.v2".into(),
+                    display_name: "CPU FP64 GEMM".into(),
+                    subsystem: Subsystem::Cpu,
+                    unit: MetricUnit::Gflops,
+                    direction: ScoreDirection::HigherIsBetter,
+                    samples: vec![val, val + 1.0, val - 1.0],
+                    summary: compute_sample_stats(&[val, val + 1.0, val - 1.0]),
+                    normalized_score: 2200.0,
+                    duration_ms: 400,
+                    verification: VerificationStatus::Passed {
+                        checksum: "ok".into(),
+                    },
+                    started_at_utc: None,
+                    ended_at_utc: None,
+                    telemetry: None,
+                    series_points: vec![],
+                    attributes: BTreeMap::new(),
+                    extra_metrics: BTreeMap::new(),
+                }],
+                composite_score: Some(2200.0),
+                warnings: vec![],
+                baseline_version: Some(BASELINE_VERSION.into()),
+                preset_id: None,
+                preset_name: None,
+                run_profile: None,
+            };
+            store.save(&batch).expect("save batch");
+        }
+
+        let probe_path = root.join("probe.json");
+        let probe = DesktopProbeSummary {
+            smoke_compare_exit_code: 0,
+            idle_working_set_mib: 48.5,
+            idle_cpu_pct: 0.1,
+            child_process_count: 0,
+            graceful_exit_code: 0,
+            window_title: "Caliper".into(),
+        };
+        fs::create_dir_all(&root).unwrap();
+        let probe_json = format!(
+            "{{\"smoke_compare_exit_code\":{},\"idle_working_set_mib\":{},\"idle_cpu_pct\":{},\"child_process_count\":{},\"graceful_exit_code\":{},\"window_title\":\"{}\"}}",
+            probe.smoke_compare_exit_code,
+            probe.idle_working_set_mib,
+            probe.idle_cpu_pct,
+            probe.child_process_count,
+            probe.graceful_exit_code,
+            probe.window_title
+        );
+        fs::write(&probe_path, probe_json).unwrap();
+
+        // 3. Passing run writes both JSON & Markdown atomically and exits 0.
+        let pass_code = cmd_verify_regression(&[
+            "--data-dir".into(),
+            data_dir.to_string_lossy().into_owned(),
+            "--desktop-probe".into(),
+            probe_path.to_string_lossy().into_owned(),
+            "--json-out".into(),
+            json_out.to_string_lossy().into_owned(),
+            "--md-out".into(),
+            md_out.to_string_lossy().into_owned(),
+        ])
+        .expect("passing run");
+        assert_eq!(pass_code, ExitCode::SUCCESS);
+        assert!(json_out.exists());
+        assert!(md_out.exists());
+        assert!(!PathBuf::from(format!("{}.tmp", json_out.display())).exists());
+
+        // 4. Re-running with its own report as --baseline passes.
+        let base_pass = cmd_verify_regression(&[
+            "--data-dir".into(),
+            data_dir.to_string_lossy().into_owned(),
+            "--baseline".into(),
+            json_out.to_string_lossy().into_owned(),
+        ])
+        .expect("baseline self-check");
+        assert_eq!(base_pass, ExitCode::SUCCESS);
+
+        // 5. Inflated baseline triggers regression failure (ExitCode::FAILURE).
+        let mut inflated = load_regression_report(&json_out).expect("load saved");
+        inflated.workloads[0].cross_batch_median *= 1.20;
+        let inflated_path = root.join("inflated-baseline.json");
+        save_regression_report_atomic(&inflated_path, &inflated).expect("save inflated");
+
+        let reg_fail = cmd_verify_regression(&[
+            "--data-dir".into(),
+            data_dir.to_string_lossy().into_owned(),
+            "--baseline".into(),
+            inflated_path.to_string_lossy().into_owned(),
+        ])
+        .expect("regression failure");
+        assert_eq!(reg_fail, ExitCode::FAILURE);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
