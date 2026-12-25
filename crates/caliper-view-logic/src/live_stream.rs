@@ -71,17 +71,26 @@ pub fn split_stream_runs(points: &[(f64, f64)], max_gap_ms: f64) -> Vec<&[(f64, 
 /// run to remove single-sample sensor chatter without disturbing finalized lagged history.
 pub fn smooth_stream_points(points: &[(f64, f64)], max_gap_ms: f64) -> Vec<(f64, f64)> {
     let mut out = Vec::with_capacity(points.len());
-    for run in split_stream_runs(points, max_gap_ms) {
+    // Walk contiguous runs in place (no intermediate run Vec allocation) — this runs on every
+    // 500 ms live sample.
+    let mut start = 0_usize;
+    while start < points.len() {
+        let mut end = start + 1;
+        while end < points.len() && points[end].0 - points[end - 1].0 <= max_gap_ms {
+            end += 1;
+        }
+        let run = &points[start..end];
         if run.len() <= 2 {
             out.extend_from_slice(run);
-            continue;
+        } else {
+            out.push(run[0]);
+            for i in 1..(run.len() - 1) {
+                let y = 0.25 * run[i - 1].1 + 0.5 * run[i].1 + 0.25 * run[i + 1].1;
+                out.push((run[i].0, y));
+            }
+            out.push(*run.last().unwrap());
         }
-        out.push(run[0]);
-        for i in 1..(run.len() - 1) {
-            let y = 0.25 * run[i - 1].1 + 0.5 * run[i].1 + 0.25 * run[i + 1].1;
-            out.push((run[i].0, y));
-        }
-        out.push(*run.last().unwrap());
+        start = end;
     }
     out
 }

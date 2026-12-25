@@ -144,7 +144,6 @@ pub struct LiveTelemetryBuffer {
     display_ema: BTreeMap<&'static str, f64>,
     miss_streak: BTreeMap<&'static str, u8>,
     dim_domains: BTreeMap<u8, (f64, f64)>,
-    latest: Option<TelemetrySample>,
     total_seen: u64,
 }
 
@@ -165,7 +164,7 @@ impl LiveTelemetryBuffer {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.points.is_empty() && self.latest.is_none()
+        self.points.is_empty() && self.recent.is_empty()
     }
 
     /// Total samples pushed (including ones dropped by downsampling).
@@ -177,9 +176,10 @@ impl LiveTelemetryBuffer {
         &self.points
     }
 
-    /// Most recent sample (always exact, never downsampled).
+    /// Most recent sample (always exact, never downsampled). The recent ring holds every pushed
+    /// sample, so its tail is the latest sample without storing an extra clone.
     pub fn latest(&self) -> Option<&TelemetrySample> {
-        self.latest.as_ref()
+        self.recent.back().map(|p| &p.sample)
     }
 
     /// Exact peak observed for `metric` over the whole run (never altered by visual smoothing).
@@ -213,9 +213,17 @@ impl LiveTelemetryBuffer {
         sample.per_core_util_pct = Vec::new();
         sample.per_core_clock_mhz = Vec::new();
         self.total_seen += 1;
-        for metric in TelemetryTimelineMetric::ALL {
+
+        // Extract every channel once per sample; peaks, display EMA, and the stabilized
+        // dimension domains below all reuse this fixed-size table instead of re-probing fields.
+        let mut values = [None; TelemetryTimelineMetric::ALL.len()];
+        for (slot, metric) in values.iter_mut().zip(TelemetryTimelineMetric::ALL) {
+            *slot = metric.extract(&sample);
+        }
+
+        for (metric, value) in TelemetryTimelineMetric::ALL.into_iter().zip(values) {
             let key = metric.id();
-            if let Some(v) = metric.extract(&sample) {
+            if let Some(v) = value {
                 let entry = self.peaks.entry(key).or_insert(v);
                 if v > *entry {
                     *entry = v;
@@ -241,11 +249,14 @@ impl LiveTelemetryBuffer {
                 }
             }
         }
+
         for dim in TelemetryDimension::ALL {
             let mut lo = f64::INFINITY;
             let mut hi = f64::NEG_INFINITY;
-            for &metric in dim.metrics() {
-                if let Some(v) = metric.extract(&sample) {
+            for (metric, value) in TelemetryTimelineMetric::ALL.into_iter().zip(values) {
+                if metric.dimension() == dim
+                    && let Some(v) = value
+                {
                     lo = lo.min(v);
                     hi = hi.max(v);
                 }
@@ -257,11 +268,8 @@ impl LiveTelemetryBuffer {
                 self.dim_domains.insert(dk, next);
             }
         }
-        self.latest = Some(sample.clone());
-        self.recent.push_back(LivePoint {
-            t_ms,
-            sample: sample.clone(),
-        });
+
+        self.recent.push_back(LivePoint { t_ms, sample });
         while self.recent.len() > LIVE_RECENT_CAPACITY {
             self.recent.pop_front();
         }
@@ -271,7 +279,16 @@ impl LiveTelemetryBuffer {
             return;
         }
         self.skipped = 0;
-        self.points.push(LivePoint { t_ms, sample });
+        // Clone only the (small, per-core-stripped) sample that survives downsampling.
+        let downsampled = self
+            .recent
+            .back()
+            .map(|p| p.sample.clone())
+            .expect("sample was just pushed");
+        self.points.push(LivePoint {
+            t_ms,
+            sample: downsampled,
+        });
         if self.points.len() >= LIVE_BUFFER_CAPACITY {
             let mut keep = 0_usize;
             self.points.retain(|_| {

@@ -65,11 +65,74 @@ pub fn has_zh_translation(key: &str) -> bool {
 }
 
 /// Translates a template and substitutes positional `{0}`, `{1}`, ... placeholders.
+///
+/// Substitution is a single left-to-right pass over the template, so rendering is linear in the
+/// output length with one allocation regardless of the argument count (previously each argument
+/// re-scanned and reallocated the whole string).
 pub fn trf(lang: Lang, template: &str, args: &[&dyn Display]) -> String {
-    let mut out = tr(lang, template).to_string();
-    for (idx, arg) in args.iter().enumerate() {
-        out = out.replace(&format!("{{{idx}}}"), &arg.to_string());
+    substitute_placeholders(tr(lang, template), |idx, out| {
+        let Some(arg) = args.get(idx) else {
+            return false;
+        };
+        use std::fmt::Write as _;
+        let _ = write!(out, "{arg}");
+        true
+    })
+}
+
+/// Translates a template and substitutes owned string arguments (e.g. deferred [`Notice`] args)
+/// without first building a temporary slice of trait objects.
+pub fn trf_owned(lang: Lang, template: &str, args: &[String]) -> String {
+    substitute_placeholders(tr(lang, template), |idx, out| {
+        let Some(arg) = args.get(idx) else {
+            return false;
+        };
+        out.push_str(arg);
+        true
+    })
+}
+
+fn substitute_placeholders(
+    template: &str,
+    mut push_arg: impl FnMut(usize, &mut String) -> bool,
+) -> String {
+    if !template.contains('{') {
+        return template.to_string();
     }
+    let mut out = String::with_capacity(template.len() + 16);
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let placeholder = after_open.find('}').and_then(|close| {
+            let digits = &after_open[..close];
+            // Canonical indices only (`0`, `10`), matching the old exact `"{idx}"` replacement.
+            let canonical = !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && (digits == "0" || !digits.starts_with('0'));
+            canonical
+                .then(|| digits.parse::<usize>().ok())
+                .flatten()
+                .map(|idx| (idx, &after_open[close + 1..]))
+        });
+        match placeholder {
+            Some((idx, tail)) => {
+                let before = out.len();
+                if push_arg(idx, &mut out) {
+                    rest = tail;
+                } else {
+                    out.truncate(before);
+                    out.push('{');
+                    rest = after_open;
+                }
+            }
+            None => {
+                out.push('{');
+                rest = after_open;
+            }
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -1294,6 +1357,35 @@ mod tests {
             "正在运行 CPU FP64"
         );
         assert_eq!(trf(Lang::En, "Running {0}", &[&3]), "Running 3");
+    }
+
+    #[test]
+    fn template_substitution_is_single_pass_and_preserves_unknown_placeholders() {
+        // Repeated and out-of-order placeholders.
+        assert_eq!(
+            trf(Lang::En, "{1} then {0} then {1}", &[&"A", &"B"]),
+            "B then A then B"
+        );
+        // Missing argument, leading-zero index, and unmatched braces stay literal.
+        assert_eq!(trf(Lang::En, "Value {1}", &[&"A"]), "Value {1}");
+        assert_eq!(trf(Lang::En, "Value {01}", &[&"A", &"B"]), "Value {01}");
+        assert_eq!(trf(Lang::En, "Open { brace", &[&"A"]), "Open { brace");
+        assert_eq!(trf(Lang::En, "Plain text", &[]), "Plain text");
+        // Braces inside substituted arguments are not re-scanned as placeholders.
+        assert_eq!(
+            trf(Lang::En, "First {0} last {1}", &[&"{1}", &"done"]),
+            "First {1} last done"
+        );
+        // Owned-argument variant matches the borrowed one.
+        let args = vec!["CPU".to_string(), "10".to_string()];
+        assert_eq!(
+            trf_owned(Lang::En, "{0} stress test {1} min", &args),
+            "CPU stress test 10 min"
+        );
+        assert_eq!(
+            trf_owned(Lang::Zh, "{0} stress test {1} min", &args),
+            trf(Lang::Zh, "{0} stress test {1} min", &[&"CPU", &"10"])
+        );
     }
 
     #[test]

@@ -66,7 +66,7 @@ pub use export::{export_png_charts, png_dimensions, render_svg_to_png};
 pub use i18n::{
     Lang, format_points, format_points_number, hardware_field_name, hardware_value,
     has_zh_translation, language_native_name, localize_display_value, scenario_description,
-    scenario_title, subsystem_name, tr, trf, unit_label, workload_name,
+    scenario_title, subsystem_name, tr, trf, trf_owned, unit_label, workload_name,
 };
 pub use layout::{
     DRAWER_WIDTH, RadarLayout, SIDEBAR_WIDTH, TITLE_BAR_HEIGHT, compute_plot_height,
