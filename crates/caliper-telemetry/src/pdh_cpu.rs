@@ -580,8 +580,8 @@ mod imp {
         }
 
         Some(PowerInfoFallback {
-            base_mhz: (max_cnt > 0).then(|| max_sum / max_cnt as f64),
-            current_mhz: (cur_cnt > 0).then(|| cur_sum / cur_cnt as f64),
+            base_mhz: (max_cnt > 0).then_some(max_sum / max_cnt as f64),
+            current_mhz: (cur_cnt > 0).then_some(cur_sum / cur_cnt as f64),
             per_core_mhz,
         })
     }

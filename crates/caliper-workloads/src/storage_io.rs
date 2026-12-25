@@ -288,7 +288,7 @@ pub fn fill_block_4k(block: &mut [u8], seed: u64, block_idx: u64) {
 /// Fills a sector-aligned multi-block buffer with consecutive deterministic 4 KiB blocks.
 pub fn fill_buffer_blocks(buf: &mut [u8], seed: u64, start_block_idx: u64) {
     debug_assert!(buf.len().is_multiple_of(SECTOR_ALIGN));
-    for (idx, chunk) in buf.chunks_exact_mut(SECTOR_ALIGN).enumerate() {
+    for (idx, chunk) in buf.as_chunks_mut::<SECTOR_ALIGN>().0.iter_mut().enumerate() {
         fill_block_4k(chunk, seed, start_block_idx + idx as u64);
     }
 }
@@ -361,7 +361,7 @@ pub fn verify_buffer_headers(
     start_block_idx: u64,
 ) -> Result<u64, u64> {
     let mut digest = 0u64;
-    for (idx, chunk) in buf.chunks_exact(SECTOR_ALIGN).enumerate() {
+    for (idx, chunk) in buf.as_chunks::<SECTOR_ALIGN>().0.iter().enumerate() {
         let block_idx = start_block_idx + idx as u64;
         let tag = verify_block_header_4k(chunk, expected_seed, block_idx).ok_or(block_idx)?;
         digest ^= tag.rotate_left((idx as u32) & 63);
@@ -376,7 +376,7 @@ pub fn verify_buffer_full(
     start_block_idx: u64,
 ) -> Result<u64, u64> {
     let mut digest = 0u64;
-    for (idx, chunk) in buf.chunks_exact(SECTOR_ALIGN).enumerate() {
+    for (idx, chunk) in buf.as_chunks::<SECTOR_ALIGN>().0.iter().enumerate() {
         let block_idx = start_block_idx + idx as u64;
         let tag = verify_block_full_4k(chunk, expected_seed, block_idx).ok_or(block_idx)?;
         digest ^= tag.rotate_left((idx as u32) & 63);

@@ -465,7 +465,7 @@ fn mean_columns(fields: &[String], indices: &[usize]) -> Option<f64> {
             count += 1;
         }
     }
-    (count > 0).then(|| sum / count as f64)
+    (count > 0).then_some(sum / count as f64)
 }
 
 fn extract_sample_from_row(

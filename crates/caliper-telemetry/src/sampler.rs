@@ -263,7 +263,7 @@ pub fn probe_live_telemetry(
         observed_priv_source,
     );
     let summary = summarize_telemetry_samples(&samples, &source);
-    let avg_gpu_util_pct = (util_count > 0).then(|| util_sum / util_count as f64);
+    let avg_gpu_util_pct = (util_count > 0).then_some(util_sum / util_count as f64);
 
     LiveTelemetryProbe {
         samples,

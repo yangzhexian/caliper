@@ -150,7 +150,7 @@ fn format_delta_c(d: f64) -> String {
 
 fn pct_change(base: f64, value: f64) -> Option<f64> {
     (base.is_finite() && value.is_finite() && base.abs() > f64::EPSILON)
-        .then(|| (value - base) / base * 100.0)
+        .then_some((value - base) / base * 100.0)
 }
 
 fn tone_from_significance(sig: Significance) -> DeltaTone {

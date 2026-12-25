@@ -262,7 +262,7 @@ pub(crate) fn aggregate_effective_clock_mhz(readings: &[f64]) -> Option<f64> {
             count += 1;
         }
     }
-    (count > 0).then(|| sum / count as f64)
+    (count > 0).then_some(sum / count as f64)
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]

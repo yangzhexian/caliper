@@ -255,7 +255,7 @@ fn batch_temps_values(
             peak = Some(peak.map_or(p, |cur: f64| cur.max(p)));
         }
     }
-    let avg = (avg_n > 0).then(|| avg_sum / avg_n as f64);
+    let avg = (avg_n > 0).then_some(avg_sum / avg_n as f64);
     if avg.is_none() && peak.is_none() {
         (None, None, ThermalSource::Missing)
     } else {
@@ -291,7 +291,7 @@ fn mean_finite(iter: impl Iterator<Item = f64>) -> Option<f64> {
             n += 1;
         }
     }
-    (n > 0).then(|| sum / n as f64)
+    (n > 0).then_some(sum / n as f64)
 }
 
 fn steady_tail_slice_timed(samples: &[TimedTelemetrySample]) -> &[TimedTelemetrySample] {
