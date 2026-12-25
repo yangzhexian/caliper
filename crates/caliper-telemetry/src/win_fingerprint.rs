@@ -1178,18 +1178,37 @@ mod tests {
             "bios_version should be populated"
         );
         assert!(fp.memory_total_gib > 0.0, "memory_total_gib > 0");
-        assert!(
-            fp.memory_dimm_count.unwrap_or(0) >= 1,
-            "memory_dimm_count should be detected on physical Windows host"
-        );
-        assert!(
-            fp.memory_configured_mt_s.unwrap_or(0) >= 400,
-            "memory_configured_mt_s should be reasonable"
-        );
-        assert!(
-            !fp.gpu_adapters.is_empty(),
-            "gpu_adapters should be non-empty"
-        );
+        // Virtualized CI runners (e.g. GitHub Actions Azure Hyper-V VMs) often expose SMBIOS
+        // memory entries with unknown/zero MT/s and have no hardware GPU (only Microsoft Basic
+        // Render Driver, which we intentionally filter out). Keep strict presence checks on
+        // physical hosts while still validating every reported value on CI VMs.
+        let is_ci_vm =
+            std::env::var_os("CI").is_some() || std::env::var_os("GITHUB_ACTIONS").is_some();
+        if let Some(dimms) = fp.memory_dimm_count {
+            assert!(dimms >= 1, "memory_dimm_count ({dimms}) >= 1");
+        } else {
+            assert!(
+                is_ci_vm,
+                "memory_dimm_count should be detected on physical Windows host"
+            );
+        }
+        if let Some(mt_s) = fp.memory_configured_mt_s {
+            assert!(
+                mt_s >= 400,
+                "memory_configured_mt_s ({mt_s}) should be reasonable"
+            );
+        } else {
+            assert!(
+                is_ci_vm,
+                "memory_configured_mt_s should be detected on physical Windows host"
+            );
+        }
+        if !is_ci_vm {
+            assert!(
+                !fp.gpu_adapters.is_empty(),
+                "gpu_adapters should be non-empty on physical Windows host"
+            );
+        }
         assert!(
             !fp.gpu_adapters
                 .iter()
