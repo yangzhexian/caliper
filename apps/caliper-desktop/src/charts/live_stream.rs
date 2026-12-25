@@ -7,7 +7,7 @@
 //! the dashboard shell, tiles, and progress card stay untouched. When idle (run finished, stalled
 //! sensors, or dashboard closed) zero frames and zero timers are scheduled.
 
-use crate::ui::hex_hsla;
+use crate::ui::{Lang, hex_hsla};
 use caliper_view_logic::{
     LIVE_STREAM_GAP_MS, LIVE_STREAM_LAG_MS, LIVE_STREAM_SPAN_MS, StreamDomainAnimator,
     eval_monotone_cubic, format_clock_secs, monotone_cubic_segments, split_stream_runs,
@@ -47,6 +47,8 @@ pub struct LiveStreamFrame {
     pub rev: u64,
     /// Identifies the displayed dimension (domain animation resets when it changes).
     pub dimension_key: u8,
+    /// Active UI language; localized channel labels refresh immediately when it changes.
+    pub lang: Lang,
     pub unit_symbol: String,
     pub series: Vec<LiveStreamSeries>,
     pub latest_ms: f64,
@@ -74,16 +76,25 @@ pub struct LiveStreamView {
     epoch: Instant,
     hover_local_x: Option<f32>,
     last_box: Rc<Cell<Option<PlotBox>>>,
+    /// Static relative time-axis ticks (`-1:00` … `0:00`) pre-formatted once, shared with every
+    /// paint so the 60 Hz repaint path allocates no label strings for the X axis.
+    time_ticks: Arc<[(f32, SharedString)]>,
 }
 
 impl LiveStreamView {
     pub fn new() -> Self {
+        let time_ticks: Arc<[(f32, SharedString)]> =
+            stream_time_ticks(LIVE_STREAM_SPAN_MS, TIME_INTERVALS)
+                .into_iter()
+                .map(|(frac, label)| (frac, SharedString::from(label)))
+                .collect();
         Self {
             frame: None,
             domain: StreamDomainAnimator::new((0.0, 100.0)),
             epoch: Instant::now(),
             hover_local_x: None,
             last_box: Rc::new(Cell::new(None)),
+            time_ticks,
         }
     }
 
@@ -96,6 +107,7 @@ impl LiveStreamView {
         let unchanged = self.frame.as_ref().is_some_and(|f| {
             f.rev == frame.rev
                 && f.dimension_key == frame.dimension_key
+                && f.lang == frame.lang
                 && f.live == frame.live
                 && f.is_dark == frame.is_dark
         });
@@ -127,6 +139,7 @@ impl LiveStreamView {
 /// Everything the paint closure needs, captured by value.
 struct PaintState {
     series: Vec<LiveStreamSeries>,
+    time_ticks: Arc<[(f32, SharedString)]>,
     end_ms: f64,
     domain: (f64, f64),
     animate: bool,
@@ -220,6 +233,7 @@ impl Render for LiveStreamView {
 
         let state = PaintState {
             series: frame.series.clone(),
+            time_ticks: Arc::clone(&self.time_ticks),
             end_ms,
             domain,
             animate: frame.live && (moving || self.domain.is_animating(clock)),
@@ -311,8 +325,9 @@ fn paint_stream(
         right,
     }));
 
-    // Fixed 4x6 grid (rows on value ticks, columns every 10 s): never scrolls.
-    let time_ticks = stream_time_ticks(LIVE_STREAM_SPAN_MS, TIME_INTERVALS);
+    // Fixed 4x6 grid (rows on value ticks, columns every 10 s): never scrolls. Time-axis labels
+    // are pre-formatted SharedStrings cached on the view, so each frame only builds cheap handles.
+    let time_ticks = st.time_ticks.as_ref();
     let grid_bounds = Bounds {
         origin: bounds.origin + point(px(left), px(0.0)),
         size: size(px(plot_w), px(bottom)),
@@ -322,7 +337,7 @@ fn paint_stream(
         .x(time_ticks
             .iter()
             .skip(1)
-            .take(TIME_INTERVALS - 1)
+            .take(TIME_INTERVALS.saturating_sub(1))
             .map(|(f, _)| px(f * plot_w)))
         .stroke(grid_color)
         .paint(&grid_bounds, window);
@@ -333,12 +348,12 @@ fn paint_stream(
         .map(|(i, (f, label))| {
             let align = if i == 0 {
                 TextAlign::Left
-            } else if i == time_ticks.len() - 1 {
+            } else if i + 1 == time_ticks.len() {
                 TextAlign::Right
             } else {
                 TextAlign::Center
             };
-            AxisText::new(SharedString::from(label.clone()), px(f * plot_w), muted_fg).align(align)
+            AxisText::new(label.clone(), px(f * plot_w), muted_fg).align(align)
         })
         .collect();
     PlotAxis::new()

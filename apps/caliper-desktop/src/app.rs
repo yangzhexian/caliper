@@ -41,7 +41,7 @@ use caliper_view_logic::{
     page_content_width, parse_cooldown_ms, parse_rounds_input, parse_stress_minutes_input,
     parse_tags, pick_quick_compare_baseline, preparse_telemetry_stream, resolve_batch_label,
     sample_telemetry_streams, sample_tuning_batches, scenario_title, smooth_stream_points,
-    step_editable_weight, summarize_radar_leaders, template_from_builtin_scenario, tr, trf,
+    step_editable_weight, summarize_radar_leaders, template_from_builtin_scenario, tr, trf_owned,
     unique_clone_preset_name, validate_and_build_preset, weights_to_editable_points,
     write_report_bundle_atomic,
 };
@@ -172,12 +172,7 @@ impl Notice {
         Self::with(key, args, NoticeTone::Error)
     }
     pub fn render(&self, lang: Lang) -> String {
-        let refs: Vec<&dyn std::fmt::Display> = self
-            .args
-            .iter()
-            .map(|a| a as &dyn std::fmt::Display)
-            .collect();
-        trf(lang, self.key, &refs)
+        trf_owned(lang, self.key, &self.args)
     }
 }
 
@@ -342,6 +337,12 @@ pub struct CaliperApp {
     pub live_tiles_view: Entity<LiveTilesView>,
     pub live_progress_view: Entity<LiveProgressView>,
     live_buffer_rev: u64,
+    /// Inputs used to build the last pushed `LiveTilesView` state; skips rebuilding all four
+    /// dimension tiles, sparklines, and legend when only the elapsed clock changed.
+    live_tiles_sync_key: Option<(u64, Lang, bool, TelemetryDimension)>,
+    /// Inputs used to build the last pushed `LiveStreamView` frame; skips extracting and
+    /// smoothing the recent ring on re-renders that did not land a new sample.
+    live_stream_sync_key: Option<(u64, Lang, bool, TelemetryDimension)>,
     live_chart_cache: Option<LiveChartCache>,
     live_chart_rev: u64,
 
@@ -619,6 +620,8 @@ impl CaliperApp {
             live_tiles_view,
             live_progress_view,
             live_buffer_rev: 0,
+            live_tiles_sync_key: None,
+            live_stream_sync_key: None,
             live_chart_cache: None,
             live_chart_rev: 0,
             custom_presets,
@@ -741,6 +744,52 @@ impl CaliperApp {
         let (selected, _) = self.selected_compare_batches();
         let base_id = self.active_baseline_id(&selected)?;
         compare_batches(&selected, base_id)
+    }
+
+    /// Returns the selected batches, their comparison report, and the sample-data flag from the
+    /// revision cache when it is still current. Drawers render on every app notification, so this
+    /// avoids re-cloning batches and re-running `compare_batches` on each frame; falls back to a
+    /// fresh computation when no cache exists yet.
+    pub fn cached_compare_report(
+        &self,
+    ) -> Option<(Arc<[BenchmarkBatch]>, Arc<ComparisonReport>, bool)> {
+        let (_, using_sample) = self.compare_pool();
+        if let Some(cache) = self.compare_cache.as_ref()
+            && let Some(report) = cache.report.as_ref()
+            && self.compare_cache_inputs_match(&cache.key, using_sample)
+        {
+            return Some((
+                Arc::clone(&cache.selected),
+                Arc::clone(report),
+                using_sample,
+            ));
+        }
+        let (selected, using_sample) = self.selected_compare_batches();
+        let base_id = self.active_baseline_id(&selected)?;
+        let report = compare_batches(&selected, base_id)?;
+        Some((Arc::from(selected), Arc::new(report), using_sample))
+    }
+
+    /// `true` when at least one selected batch has cached telemetry stream data. Checks the cached
+    /// slices in place (no per-render telemetry cloning).
+    pub fn has_exportable_telemetry(
+        &self,
+        selected: &[BenchmarkBatch],
+        using_sample: bool,
+    ) -> bool {
+        if using_sample {
+            selected.iter().any(|b| {
+                self.sample_telemetry_cache
+                    .get(&b.id)
+                    .is_some_and(|s| !s.is_empty())
+            })
+        } else {
+            selected.iter().any(|b| {
+                self.telemetry_stream_cache
+                    .get(&b.id)
+                    .is_some_and(|entry| !entry.raw.is_empty())
+            })
+        }
     }
 
     /// Returns cached in-memory telemetry streams for `selected` batches.
@@ -866,10 +915,18 @@ impl CaliperApp {
             self.baseline_batch_id = self.selected_compare_ids.first().cloned();
         }
 
-        if !using_sample {
+        if !using_sample && self.selection_needs_telemetry() {
             let ids = self.selected_compare_ids.clone();
             self.ensure_telemetry_cached_for(&ids);
         }
+    }
+
+    /// Telemetry streams are only consumed by the Thermals compare view and report exports;
+    /// all other compare modes render from recorded results alone. Deferring the disk load avoids
+    /// blocking startup and chip toggles on parsing multi-thousand-sample stream files.
+    fn selection_needs_telemetry(&self) -> bool {
+        self.compare_chart_mode == CompareChartMode::Thermals
+            || self.active_drawer == Some(RightDrawer::ReportExport)
     }
 
     fn ensure_telemetry_cached_for(&mut self, batch_ids: &[String]) {
@@ -894,10 +951,34 @@ impl CaliperApp {
         }
     }
 
+    /// Returns `true` when the cached Compare view still matches every input without allocating
+    /// (the stored key is only built when a rebuild is actually required).
+    fn compare_cache_inputs_match(&self, key: &CompareCacheKey, using_sample: bool) -> bool {
+        key.batches_rev == self.batches_rev
+            && key.using_sample == using_sample
+            && key.selected_ids == self.selected_compare_ids
+            && key.baseline_id == self.baseline_batch_id
+            && key.mode == self.compare_chart_mode
+            && key.compare_metric == self.compare_metric
+            && key.trend_kind == self.trend_kind
+            && key.curve_workload == self.selected_curve_workload
+            && key.scatter_workload == self.selected_scatter_workload
+            && key.thermal_dimension == self.thermal_dimension
+            && key.thermal_component == self.thermal_component
+            && key.lang == self.lang
+    }
+
     /// Rebuilds the revision-keyed [`CompareViewCache`] only when inputs changed, eliminating
     /// per-frame batch cloning, `compare_batches`, and timestamp parsing during chart hovers.
     fn ensure_compare_cache(&mut self) {
         let (_, using_sample) = self.compare_pool();
+        if self
+            .compare_cache
+            .as_ref()
+            .is_some_and(|c| self.compare_cache_inputs_match(&c.key, using_sample))
+        {
+            return;
+        }
         let key = CompareCacheKey {
             batches_rev: self.batches_rev,
             using_sample,
@@ -912,9 +993,6 @@ impl CaliperApp {
             thermal_component: self.thermal_component,
             lang: self.lang,
         };
-        if self.compare_cache.as_ref().is_some_and(|c| c.key == key) {
-            return;
-        }
 
         let (selected_vec, using_sample) = self.selected_compare_batches();
         let baseline_id = self
@@ -1288,12 +1366,22 @@ impl CaliperApp {
             .update(cx, |v, cx| v.set_state(state, cx));
     }
 
-    fn sync_live_tiles_view(&self, cx: &mut Context<Self>) {
+    fn sync_live_tiles_view(&mut self, cx: &mut Context<Self>) {
         if !self.run_telemetry_active {
             return;
         }
         let lang = self.lang;
         let is_dark = cx.theme().mode.is_dark();
+        let sync_key = (
+            self.live_buffer_rev,
+            lang,
+            is_dark,
+            self.dashboard_dimension,
+        );
+        if self.live_tiles_sync_key == Some(sync_key) {
+            return;
+        }
+        self.live_tiles_sync_key = Some(sync_key);
         let has_samples = !self.live_buffer.is_empty();
         let tiles = TelemetryDimension::ALL
             .into_iter()
@@ -1345,14 +1433,20 @@ impl CaliperApp {
             .update(cx, |v, cx| v.set_state(state, cx));
     }
 
-    fn sync_live_stream_view(&self, cx: &mut Context<Self>) {
+    fn sync_live_stream_view(&mut self, cx: &mut Context<Self>) {
         let is_dark = cx.theme().mode.is_dark();
         if !self.is_running || !self.run_telemetry_active || self.live_buffer.is_empty() {
+            self.live_stream_sync_key = None;
             self.live_stream_view.update(cx, |v, cx| v.clear(cx));
             return;
         }
         let dim = self.dashboard_dimension;
         let lang = self.lang;
+        let sync_key = (self.live_buffer_rev, lang, is_dark, dim);
+        if self.live_stream_sync_key == Some(sync_key) {
+            return;
+        }
+        self.live_stream_sync_key = Some(sync_key);
         let series: Vec<LiveStreamSeries> = dim
             .metrics()
             .iter()
@@ -1383,6 +1477,7 @@ impl CaliperApp {
         let frame = LiveStreamFrame {
             rev: self.live_buffer_rev,
             dimension_key: dim_key,
+            lang,
             unit_symbol: dim.unit_symbol().to_string(),
             series,
             latest_ms: self.live_buffer.latest_t_ms().unwrap_or(0) as f64,
@@ -1458,7 +1553,7 @@ impl CaliperApp {
                 return;
             }
             self.selected_compare_ids.push(batch_id.clone());
-            if !self.compare_pool().1 {
+            if !self.compare_pool().1 && self.selection_needs_telemetry() {
                 self.ensure_telemetry_cached_for(&[batch_id]);
             }
         }
@@ -1481,7 +1576,7 @@ impl CaliperApp {
             self.selected_compare_ids.push(batch_id.clone());
         }
         self.baseline_batch_id = Some(batch_id.clone());
-        if !self.compare_pool().1 {
+        if !self.compare_pool().1 && self.selection_needs_telemetry() {
             self.ensure_telemetry_cached_for(&[batch_id]);
         }
         cx.notify();
@@ -1808,6 +1903,11 @@ impl CaliperApp {
     pub fn set_compare_chart_mode(&mut self, mode: CompareChartMode, cx: &mut Context<Self>) {
         self.compare_chart_mode = mode;
         if mode == CompareChartMode::Thermals {
+            if !self.compare_pool().1 {
+                let (selected, _) = self.selected_compare_batches();
+                let ids: Vec<String> = selected.into_iter().map(|b| b.id).collect();
+                self.ensure_telemetry_cached_for(&ids);
+            }
             self.prefer_available_thermal_component();
         }
         cx.notify();
@@ -2043,6 +2143,11 @@ impl CaliperApp {
             self.export_lang = self.lang;
             self.export_notice = None;
             self.active_drawer = Some(RightDrawer::ReportExport);
+            if !self.compare_pool().1 {
+                let (selected, _) = self.selected_compare_batches();
+                let ids: Vec<String> = selected.into_iter().map(|b| b.id).collect();
+                self.ensure_telemetry_cached_for(&ids);
+            }
         }
         cx.notify();
     }

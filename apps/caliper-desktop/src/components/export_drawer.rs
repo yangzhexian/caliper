@@ -31,11 +31,8 @@ const EXPORT_LANGS: [Lang; 2] = [Lang::Zh, Lang::En];
 
 /// Renders the fixed-width right-hand Comparison Report Export drawer (Compare page).
 pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> Option<AnyElement> {
-    let (selected, using_sample) = app.selected_compare_batches();
-    let report = app.current_report()?;
-    let has_telemetry = !app
-        .export_telemetry_streams_map(&selected, using_sample)
-        .is_empty();
+    let (selected, report, using_sample) = app.cached_compare_report()?;
+    let has_telemetry = app.has_exportable_telemetry(&selected, using_sample);
 
     let lang = app.lang;
     let baseline_info = summarize_comparison_baseline(&selected, lang);
