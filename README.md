@@ -1,60 +1,144 @@
-# Caliper
+<p align="center">
+  <img src="apps/caliper-desktop/assets/caliper.svg" alt="Caliper logo" width="128" height="128" />
+</p>
 
-**简约、现代、高性能的 Windows 全硬件基准测试、持续拷机与多批次调优对比工具**（基于 **Rust + GPUI Kit** 构建，架构与交互参考 [Ray-lea/Argus](https://github.com/Ray-lea/Argus)）。
+<h1 align="center">Caliper</h1>
 
-Caliper 专为 CPU 超频 / PBO 负压、内存 EXPO 与小参优化、显卡调压超频、散热改造（硅脂 / PTM7950 相变片 / 水冷调校）及整机升级前后 A/B/C 对比而打造，将 **CPU、内存/缓存、GPU、存储** 20 项原生基准测试、4 档持续烤机、500 ms 原生遥测与多批次可视化对比融为一体。
+<p align="center">
+  <strong>Native Windows hardware benchmarking, sustained stress testing, and multi-batch tuning comparison.</strong><br />
+  Built with Rust + GPUI Kit.
+</p>
 
----
+<p align="center">
+  <a href="https://github.com/yangzhexian/caliper/releases"><img alt="GitHub release" src="https://img.shields.io/github/v/release/yangzhexian/caliper?style=flat-square&label=release" /></a>
+  <a href="https://github.com/yangzhexian/caliper/commits/main"><img alt="Last commit" src="https://img.shields.io/github/last-commit/yangzhexian/caliper?style=flat-square" /></a>
+  <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x86__64-0078D4?style=flat-square&logo=windows11&logoColor=white" />
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-1.95%2B%20%C2%B7%20edition%202024-000000?style=flat-square&logo=rust&logoColor=white" />
+  <a href="#license"><img alt="License" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square" /></a>
+</p>
 
-## 核心功能
+> Tuning a machine one BIOS setting at a time? Caliper turns every tweak into a comparable **batch** — hardware fingerprint, raw scores, thermals, power, and stability — then shows you what actually got faster.
 
-### 1. 20 项原生全硬件基准测试（4 大子系统 + 结果防静默算错校验）
-所有算力内核均使用 `std::hint::black_box` 防止编译器死代码消除，关键计算核附带确定性校验和/解析残差检查（直接暴露 PBO CO 负压不稳定导致的静默算错），统一锚定公开透明的版本化参照基线 **`caliper-ref-2026-v1`（`1000 pts`）**：
+Caliper is built for the people who chase the last few percent: PBO curve-optimizer offsets, EXPO timings and DDR5 sub-timings, GPU undervolts, thermal-paste and PTM7950 swaps, fan curves, and before/after upgrade comparisons. It combines **20 native benchmarks across CPU, memory, GPU, and storage**, **4 sustained stress tiers**, **500 ms native telemetry**, and **multi-batch visual comparison** in a single lightweight native app.
 
-- **CPU（6 项）**：单核标量加速（`cpu.scalar_boost.v1`）、AVX2/AVX-512 运行时分发 FP64 分块 DGEMM（`cpu.fp64_gemm_mt.v2`）、64K 点复数 FP64 FFT/IFFT（`cpu.fft_fp64_mt.v1`）、`1 → LogicalMax` 线程扩展扫描（`cpu.thread_scaling.v1`）、多线程 LZ4 压缩 + 整数哈希混合（`cpu.compression_mix.v1`）、热稳态持续吞吐（`cpu.thermal_soak.v1`）。
-- **内存与缓存（3 项）**：超越 LLC 规模的持续 STREAM Triad 带宽（`mem.stream_triad.v1`）、`16 KiB → 256 MiB` Sattolo 随机环链 L1/L2/L3/DRAM 指针追逐延迟阶梯（`mem.cache_latency_ladder.v1`）、CPU 主存 8B Q4_0 LLM Decode 等效 `tok/s`（`llm.decode_q4_cpu.v1`）。
-- **GPU（6 项，`wgpu` DX12/Vulkan 跨厂商计算）**：FP32 着色算力（`gpu.fp32_compute.v1`）、共享内存分块 FP16 GEMM（`gpu.fp16_gemm.v1`）、大缓冲显存 STREAM Triad 带宽（`gpu.vram_bandwidth.v1`）、PCIe Host ↔ Device 双向传输带宽（`gpu.pcie_transfer.v1`）、1080p 多帧渲染节奏 Avg FPS / 1% Low / P99（`gpu.frame_pacing_sim.v1`）、GPU 显存 8B Q4_0 LLM Decode `tok/s`（`llm.decode_q4_gpu.v1`）。
-- **存储（5 项，Windows Direct I/O 无缓存直通）**：绕过系统页缓存（`FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH`）测试 `Seq1M Q8T1`、`Seq1M Q1T1`、`Rnd4K Q32T16`、`Rnd4K Q1T1`、`70R/30W Mixed 4K`，输出 MB/s、IOPS 与 P99 延迟（μs）并自动清理临时测试文件。
-
-### 2. 五大场景化套装与自定义测试编排
-- 内置 5 套加权几何均值场景：`gaming`（游戏性能）、`video_rendering`（视频渲染与内容创作）、`scientific_computing`（科学计算与并行仿真）、`deep_learning`（深度学习与本地 AI）、`overclock_tuning`（超频与散热调优对比）。
-- 支持桌面端与 CLI 创建、克隆、编辑、删除自定义测试套装（持久化于 `<data_dir>/presets/custom-scenarios.json`），自由配置测试项、权重、轮次与冷却间隔。
-
-### 3. 专用 CPU / GPU / 双烤持续压力测试
-- **4 档 CPU 持续压测强度**：
-  - `standard`（标准稳态）：均衡多线程浮点与内存压力；
-  - `max`（极限算力）：高密度 AVX2/AVX-512 矩阵满载；
-  - `thermal`（全核极限温升）：High-PPT L1 旋转核，复现 ~200 W / 95 °C 全核散热上限；
-  - `hotspot`（单 CCD 高热流热点）：复现单 CCD 局部热密度与硅脂/相变片接触热阻极限。
-- 支持 **CPU 单烤 / GPU 单烤 / CPU+GPU 双烤**，默认 10 分钟（可选 5 / 20 分钟或自定义时长），烤机线程运行于 `THREAD_PRIORITY_IDLE` 保证满载时 UI 丝滑无卡顿，全程逐位自校验并自动统计**后 1/3 热稳态均温、稳态功耗与稳态有效频率**。
-
-### 4. 零子进程原生硬件指纹、500 ms 实时遥测与生态导入
-- **零弹窗、零杀软误报**：全程采用进程内原生 Win32 API（SMBIOS、注册表、DXGI、SetupAPI、`powrprof`）毫秒级采集 13 项硬件环境指纹，杜绝任何隐藏 `powershell` / `cmd.exe` 子进程；默认以 `asInvoker` 零 UAC 弹窗启动，可在设置页按需启用管理员提权。
-- **实时多源遥测（500 ms 采样）**：Windows PDH/PCW 真实忙碌占比与有效频率（含时钟拉伸检测）、NVIDIA **NVML**、AMD **ADL** / DXGI；配合用户按需安装的官方微软签名 [PawnIO](https://pawnio.eu/) 驱动与内嵌签名模块，可直读 AMD Zen 1–5 SMN / Intel MSR 封装温度与功耗。
-- **日志生态打通**：支持一键导入并按时间窗口自动关联 **Argus `.hist`**（ARGH v3）与 **HWiNFO `.csv`** 传感器日志。
-
-### 5. 原生桌面 UI 与多格式对比报告中心
-- **现代 GPUI Kit 原生桌面壳**：中/英双语即时切换、深色/浅色/跟随系统主题；内置 Argus 风格 500 ms 平滑实时监控看板、多批次紧凑数值矩阵与趋势折线/温频时序/线程与缓存曲线/六维能力雷达/Perf-per-Watt 散点图对比，以及批次库与硬件变量差异高亮（Hardware Diff）抽屉。
-- **多格式对比报告导出**：支持一键导出 **Markdown**（适配 Obsidian / GitHub / 论坛）、**UTF-8 BOM CSV**（Windows Excel 无乱码）、**离线单文件 HTML**、**4 类纯矢量 SVG**、**中英双语 2× PNG** 及完整 **Bundle 报告包**。
+<p align="center">
+  <sub>Windows 10 / 11 (x86_64) · no runtime, no browser engine, no background service</sub>
+</p>
 
 ---
 
-## 获取与安装
+## Beyond a one-shot score
 
-前往 [GitHub Releases](../../releases) 下载最新 Windows (x86_64) 发行包：
+- **Built for A/B/C, not B/A.** Every run is persisted as a self-contained batch with its hardware fingerprint and telemetry stream. Select 2–6 batches, pick any baseline, and compare them side by side.
+- **Perf-per-Watt is a first-class metric.** Power, temperature, effective clock, and clock-stretching signals are recorded alongside every score, so efficiency gains and silent throttling are visible instead of hidden.
+- **Silent miscalculation is caught, not averaged away.** Compute kernels use `std::hint::black_box` plus deterministic checksums and residual validation — an unstable PBO negative offset or overclock that corrupts results shows up as a failed check instead of a suspiciously high score.
+- **Zero subprocess hardware probing.** SMBIOS, registry, DXGI, SetupAPI, and `powrprof` are read in-process — no hidden `powershell` or `cmd.exe` children, no UAC prompt at launch, no antivirus false positives.
+- **One report, every audience.** Export Markdown for forums and Obsidian, UTF-8 BOM CSV for Excel, a self-contained offline HTML report, pure-vector SVG charts, 2× PNG charts in English or Chinese, or a complete bundle.
+- **Scriptable end to end.** The same engine runs behind the desktop app and the headless `caliper-cli`, including a repeatable regression and variance gate for release validation.
 
-| 发行形式 | 文件名 | 适用场景 | 默认数据目录 |
+---
+
+## Features
+
+### Benchmarks
+
+20 active workloads across four subsystems, every one anchored to the public, versioned reference baseline **`caliper-ref-2026-v1` (`1000 pts`)**. Verify the reference numbers at any time with `caliper-cli baselines --all`.
+
+| Subsystem | Workloads |
+| :--- | :--- |
+| **CPU (6)** | Single-core scalar boost (`cpu.scalar_boost.v1`) · runtime-dispatched AVX2 / AVX-512 FP64 tiled DGEMM (`cpu.fp64_gemm_mt.v2`) · 64K-point complex FP64 FFT/IFFT (`cpu.fft_fp64_mt.v1`) · `1 → LogicalMax` thread-scaling sweep (`cpu.thread_scaling.v1`) · multi-threaded LZ4 compression + integer hash mix (`cpu.compression_mix.v1`) · thermally steady sustained throughput (`cpu.thermal_soak.v1`) |
+| **Memory & cache (3)** | LLC-exceeding STREAM Triad bandwidth (`mem.stream_triad.v1`) · `16 KiB → 256 MiB` Sattolo-ring L1/L2/L3/DRAM pointer-chase latency ladder (`mem.cache_latency_ladder.v1`) · CPU 8B Q4_0 LLM decode equivalent (`llm.decode_q4_cpu.v1`, tok/s) |
+| **GPU (6)** | Cross-vendor `wgpu` compute over DX12 / Vulkan: FP32 shader compute (`gpu.fp32_compute.v1`) · shared-memory tiled FP16 GEMM (`gpu.fp16_gemm.v1`) · large-buffer VRAM STREAM Triad bandwidth (`gpu.vram_bandwidth.v1`) · PCIe host ↔ device bidirectional transfer (`gpu.pcie_transfer.v1`) · 1080p multi-frame pacing with Avg FPS / 1% Low / P99 (`gpu.frame_pacing_sim.v1`) · GPU 8B Q4_0 LLM decode (`llm.decode_q4_gpu.v1`, tok/s) |
+| **Storage (5)** | Windows Direct I/O (`FILE_FLAG_NO_BUFFERING \| FILE_FLAG_WRITE_THROUGH`), bypassing the page cache: `Seq1M Q8T1`, `Seq1M Q1T1`, `Rnd4K Q32T16`, `Rnd4K Q1T1`, and `70R/30W Mixed 4K` — reporting MB/s, IOPS, and P99 latency (µs), and cleaning up temporary test files automatically |
+
+- All compute kernels guard against dead-code elimination and validate results; any mismatch is recorded as a per-workload verification failure.
+- Memory bandwidth arrays are sized well beyond the system LLC (≥ 4× LLC by default), and storage tests never measure the page cache.
+- Changing a kernel's scoring semantics requires bumping its `workload_id` (e.g. `.v2`), so historical batches stay comparable.
+
+### Scenarios and custom presets
+
+Five weighted-geometric-mean scenarios ship built in:
+
+| Scenario | Focus |
+| :--- | :--- |
+| `gaming` | Gaming responsiveness and frame pacing |
+| `video_rendering` | Rendering and content creation |
+| `scientific_computing` | Scientific compute and parallel simulation |
+| `deep_learning` | Local AI and inference throughput |
+| `overclock_tuning` | Overclock and cooling comparison across all subsystems |
+
+Create, clone, edit, and delete your own presets from the desktop app or the CLI. Presets are stored in `<data_dir>/presets/custom-scenarios.json` with per-workload weights, iterations, cooldown, and soak duration.
+
+### Sustained stress testing
+
+Run **CPU-only**, **GPU-only**, or **CPU + GPU dual** stress with four CPU intensity tiers:
+
+- **`standard`** — balanced multi-threaded FP and memory pressure for cooler, paste, and fan-curve comparisons.
+- **`max`** — dense AVX2 / AVX-512 matrix burn to saturate PPT limits and validate overclock stability.
+- **`thermal`** — high-PPT L1 rotation reproducing ~200 W / 95 °C all-core cooling capacity.
+- **`hotspot`** — concentrated single-CCD heat flux for 95 °C hotspot and thermal-interface testing.
+
+Runs default to 10 minutes (5, 20, or custom durations available). Burn threads run at `THREAD_PRIORITY_IDLE`, so the UI stays responsive at full load while every computation is self-checked. Caliper automatically computes **final-1/3 steady-state temperature, power, and effective clock**, plus a thermal-throttle index and CCD temperature delta.
+
+### Native hardware fingerprint and live telemetry
+
+- **Hardware fingerprint** — 13 environment fields (CPU model and topology, BIOS, memory speed and capacity, GPU, storage, power plan, and more) captured in-process in milliseconds.
+- **500 ms live telemetry** — real Windows PDH/PCW busy percentage and effective clock (including clock-stretching detection), NVIDIA **NVML**, AMD **ADL** / DXGI, plus optional MSR/SMN package temperature and power via the officially Microsoft-signed [PawnIO](https://pawnio.eu/) driver and embedded signed modules when installed by the user.
+- **Telemetry import** — one-click import and time-window correlation of **Argus `.hist`** (ARGH v3) and **HWiNFO `.csv`** sensor logs.
+- **Graceful degradation** — missing sensors or denied permissions return `None` with a warning; nothing panics.
+
+### Desktop UI and comparison workbench
+
+- Native **GPUI Kit** shell with instant English / Simplified Chinese switching and dark, light, or follow-system themes.
+- Argus-style smooth scrolling live dashboard, isolated so 60 Hz chart animation never repaints the surrounding shell.
+- Compare view with six modes: compact value matrix, trend, thermals timeline, multi-batch curves, six-axis capability radar, and Perf-per-Watt efficiency scatter.
+- Batch library with search, scenario/tag filters, inline editing, and a Hardware Diff drawer that highlights exactly which hardware fields changed between baseline and target.
+- Export to **Markdown**, **UTF-8 BOM CSV**, **offline single-file HTML**, **four SVG chart families**, **bilingual 2× PNG**, or a complete **bundle**.
+
+### Headless CLI and regression harness
+
+Everything the desktop app can run, `caliper-cli` can run headless — for scripting, fleet testing, CI, and AI-assisted iteration. `verify-regression` combines variance gates (within-run CV, cross-batch drift), a historical baseline comparison, and optional desktop memory/CPU/zero-child-process probes into a Schema v1 JSON + Markdown report.
+
+---
+
+## Platform support
+
+| Capability | Windows 10 / 11 x86_64 | Notes |
+| :--- | :---: | :--- |
+| Desktop app (GPUI Kit) | ✅ | Native window, dark/light themes, EN / 中文 |
+| CPU, memory, GPU, storage benchmarks | ✅ | GPU compute requires a DX12 or Vulkan capable adapter |
+| CPU / GPU / dual stress tests | ✅ | Four CPU intensity tiers |
+| Live telemetry | ✅ | PDH/PCW, NVML, ADL, DXGI |
+| Package temperature and power via MSR/SMN | ⚠️ | Requires optional elevated mode and the official PawnIO driver |
+| Argus `.hist` / HWiNFO `.csv` import | ✅ | Automatic time-window correlation |
+| Portable ZIP / NSIS installer | ✅ | Installer requires NSIS 3.x to build from source |
+| Linux / macOS | — | Not supported |
+
+> Feature availability depends on what the hardware and sensor backends actually report. Caliper never fabricates missing readings.
+
+---
+
+## Install
+
+> [!IMPORTANT]
+> Close other hardware monitors and benchmark tools before running benchmarks. They compete for sensors and can skew power, temperature, and frame-pacing results.
+
+Download the latest **Windows x86_64** package from [GitHub Releases](https://github.com/yangzhexian/caliper/releases):
+
+| Package | File | Use when | Default data directory |
 | :--- | :--- | :--- | :--- |
-| **便携版 ZIP** | `Caliper-<version>-windows-x86_64-portable.zip` | 免安装、解压即用、U 盘随身携带测机 | `<解压目录>\data` |
-| **标准安装版** | `Caliper-<version>-windows-x86_64-setup.exe` | 中英双语向导、每用户免提权安装（默认 `%LOCALAPPDATA%\Programs\Caliper`）、开始菜单/桌面快捷方式、可选加入用户 `PATH` | `<安装目录>\data`（若安装于只读目录则自动回落 `%LOCALAPPDATA%\dev.caliper.bench`） |
-| **校验清单** | `SHA256SUMS.txt` | 核验下载产物完整性 | — |
+| **Portable ZIP** | `Caliper-<version>-windows-x86_64-portable.zip` | No install, run from a USB stick, or keep data beside the app | `<extracted_dir>\data` |
+| **Standard installer** | `Caliper-<version>-windows-x86_64-setup.exe` | Bilingual wizard, per-user install without admin rights, Start Menu / desktop shortcuts, optional `PATH` entry | `<install_dir>\data` (falls back to `%LOCALAPPDATA%\dev.caliper.bench` if the install directory is read-only) |
+| **Checksums** | `SHA256SUMS.txt` | Verify downloaded artifacts | — |
 
-### 关键特性说明
-- **零强制提权**：安装程序与主程序清单均为每用户 / `asInvoker` 权限，双击即可运行；仅在需要读取底层 MSR 硬件传感器时可在「设置」页按需提权。
-- **卸载默认保留数据**：NSIS 卸载向导默认保留历史批次、自定义套装与配置，仅在主动勾选清除选项时移除。
-- **数据目录优先级**：`--data-dir` 参数 > `CALIPER_DATA_DIR` 环境变量 > 便携 `<exe_dir>\data`（可写时） > `%LOCALAPPDATA%\dev.caliper.bench`（只读安装目录自动回落）。
+### Good to know
 
-### 校验下载包 SHA-256（PowerShell）
+- **No forced elevation.** Both the installer and the app manifest run per-user / `asInvoker`; double-click and go. Elevation is opt-in from **Settings** only when MSR hardware sensors are needed.
+- **Uninstall keeps your data by default.** Historical batches, custom presets, and configuration are preserved unless you explicitly opt into removal in the NSIS uninstaller.
+- **Data directory precedence.** `--data-dir` argument > `CALIPER_DATA_DIR` environment variable > `<exe_dir>\data` (if writable) > `%LOCALAPPDATA%\dev.caliper.bench`.
+
+Verify a download with PowerShell:
+
 ```powershell
 Get-FileHash .\Caliper-0.1.0-windows-x86_64-portable.zip -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
@@ -62,73 +146,111 @@ Get-Content .\SHA256SUMS.txt
 
 ---
 
-## 从源码构建与发布打包
+## Build from source
 
-### 环境要求
+### Requirements
+
 - Windows 10 / 11 (x86_64)
-- Visual Studio 2022 MSVC 工具链与 Windows 10/11 SDK（提供 `rc.exe`）
-- Rust Stable（`1.95.0+`，edition 2024）
-- 可选：[NSIS 3.x](https://nsis.sourceforge.io/)（`winget install NSIS.NSIS`，用于编译 `.exe` 安装包；未安装时打包脚本自动产出便携版 ZIP）
+- Visual Studio 2022 MSVC build tools and the Windows 10/11 SDK (providing `rc.exe`)
+- Rust stable (**1.95.0+**, edition 2024)
+- Optional: [NSIS 3.x](https://nsis.sourceforge.io/) (`winget install NSIS.NSIS`) for building the `.exe` installer; without it the packaging script still produces the portable ZIP
 
-### 初始化 Git Hook 与本地门禁验证
+> Scripts are written for Windows PowerShell 5.1 as well as PowerShell 7+. Do not use `&&` in PowerShell 5.1.
+
+### First-time setup and the verification gate
+
 ```powershell
-# 初始化 Conventional Commits 本地提交校验
+# Install the local Conventional Commits commit hook
 powershell -ExecutionPolicy Bypass -File .\scripts\setup-hooks.ps1
 
-# 运行与 GitHub Actions CI 等价的全量门禁（fmt + --no-default-features + clippy -D warnings + test + 子进程审计 + CLI Smoke + Desktop 构建）
+# Run the full gate equivalent to GitHub Actions CI
+# (fmt + --no-default-features check + clippy -D warnings + test + subprocess audit + CLI smoke + desktop build)
 powershell -ExecutionPolicy Bypass -File .\scripts\verify.ps1 -CiParity
 ```
 
-### 一键构建桌面应用与发布产物
+Fast pure-Rust test loop without GPUI compile overhead:
+
 ```powershell
-# 快速构建并启动原生 GPUI Kit 桌面应用
+cargo test -p caliper-core -p caliper-workloads -p caliper-telemetry -p caliper-view-logic -p caliper-cli
+```
+
+### Run and package
+
+```powershell
+# Build and launch the native GPUI Kit desktop app (quick profile = faster incremental builds)
 cargo run --profile quick -p caliper-desktop
 
-# 一键产出 Release 便携版 ZIP、NSIS 安装包（检测到 makensis 时）与 SHA256SUMS.txt 至 dist/
+# Produce the portable ZIP, NSIS installer (when makensis is found), and SHA256SUMS.txt in dist/
 powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1
 ```
 
-### 无头 CLI 常用命令
+To exercise the full desktop comparison path automatically (used by the regression runner):
+
 ```powershell
-# 查看内置场景与公开参照基线（caliper-ref-2026-v1）
-cargo run --release -p caliper-cli -- scenarios
-cargo run --release -p caliper-cli -- baselines --all
-
-# 执行快速/完整调优基准测试并打标签
-cargo run --release -p caliper-cli -- run --scenario overclock_tuning --label "BIOS 1402 / EXPO 6000" --quick
-
-# 运行持续压力测试（CPU 4 档强度 / GPU / 双烤）
-cargo run --release -p caliper-cli -- stress --target cpu --intensity thermal --minutes 10 --label "PTM7950 10m"
-
-# 管理自定义测试套装
-cargo run --release -p caliper-cli -- presets list
-
-# 多批次对比、导出多格式报告包与导入外部传感器日志
-cargo run --release -p caliper-cli -- list
-cargo run --release -p caliper-cli -- compare --all
-cargo run --release -p caliper-cli -- export --all --format bundle --lang zh --out .\reports
-cargo run --release -p caliper-cli -- import-telemetry --batch latest --argus auto
+cargo run --profile quick -p caliper-desktop -- --smoke-compare
 ```
 
 ---
 
-## 文档导航
+## Usage (CLI)
 
-| 文档 | 内容说明 |
-| :--- | :--- |
-| [AGENTS.md](AGENTS.md) | AI 编程助手统一入口与架构红线 |
-| [基准方法论深度调研](docs/research/benchmark-methodology.md) | 行业主流跑分平台机制调研与 Caliper 测试科学性原则 |
-| [系统架构设计](docs/architecture/overview.md) | 单向 Crate 分层依赖图、执行管线与 UI 规范 |
-| [数据模型规范（Schema v1）](docs/architecture/data-schema.md) | 批次存储格式、硬件指纹与向后兼容性约束 |
-| [分阶段迭代开发计划](docs/roadmap/development-plan.md) | M0–M6 里程碑与全部 Work Package 清单 |
-| [AI 辅助开发标准工作流](docs/workflow/ai-dev-workflow.md) | 6 步迭代闭环、验证门禁与多 Agent 协作边界 |
-| [Conventional Commits 规范](docs/workflow/conventional-commits.md) | 提交格式、Scope 枚举与本地钩子校验 |
-| [第三方组件与许可声明](THIRD-PARTY-NOTICES.md) | 依赖清单、PawnIO.Modules 归属与动态加载接口说明 |
+```powershell
+# Inspect scenarios and the public reference baseline (caliper-ref-2026-v1)
+cargo run --release -p caliper-cli -- scenarios
+cargo run --release -p caliper-cli -- baselines --all
+
+# Run a quick or full tuning benchmark and tag the batch
+cargo run --release -p caliper-cli -- run --scenario overclock_tuning --label "BIOS 1402 / EXPO 6000" --quick
+
+# Sustained stress test (CPU four tiers / GPU / dual)
+cargo run --release -p caliper-cli -- stress --target cpu --intensity thermal --minutes 10 --label "PTM7950 10m"
+
+# Manage custom presets
+cargo run --release -p caliper-cli -- presets list
+cargo run --release -p caliper-cli -- presets create --name "Daily driver" --from-scenario gaming --iterations 3
+
+# Compare batches, export reports, and import external sensor logs
+cargo run --release -p caliper-cli -- list
+cargo run --release -p caliper-cli -- compare --all
+cargo run --release -p caliper-cli -- export --all --format bundle --lang en --out .\reports
+cargo run --release -p caliper-cli -- import-telemetry --batch latest --argus auto
+
+# Variance, drift, and desktop stability regression gate
+cargo run --release -p caliper-cli -- verify-regression --min-batches 3 --max-cv 2 --max-regression 2
+```
+
+Run `caliper-cli --help` for the full flag reference.
 
 ---
 
-## 开源许可与第三方归属
+## Documentation
 
-- **Caliper 主体代码**：采用 **MIT OR Apache-2.0** 双重许可（详见 [LICENSE-MIT](LICENSE-MIT) 与 [LICENSE-APACHE](LICENSE-APACHE)）。
-- **内嵌传感器模块**：内嵌来自官方上游 [namazso/PawnIO.Modules](https://github.com/namazso/PawnIO.Modules)（`v0.2.12`）的未修改官方签名模块 `AMDFamily17.bin` 与 `IntelMSR.bin`，遵循 **`LGPL-2.1-or-later`** 许可（许可全文见 [`crates/caliper-telemetry/vendor/pawnio/COPYING`](crates/caliper-telemetry/vendor/pawnio/COPYING)，发行包内位于 `licenses/PawnIO-COPYING`）。Caliper **不内嵌亦不分发** `PawnIO.sys` 内核驱动，仅通过 `DeviceIoControl` 与用户已安装的官方微软签名驱动通信。
-- 完整依赖归属与运行时动态接口说明详见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+| Document | What it covers |
+| :--- | :--- |
+| [AGENTS.md](AGENTS.md) | Single entry point for AI coding assistants and architectural guardrails |
+| [Benchmark methodology](docs/research/benchmark-methodology.md) | Survey of mainstream benchmarking platforms and Caliper's scientific principles |
+| [System architecture](docs/architecture/overview.md) | Acyclic crate layering, execution pipeline, and UI conventions |
+| [Scoring baselines](docs/architecture/scoring-baselines.md) | `caliper-ref-2026-v1` reference hardware, normalization formulas, and scenario weights |
+| [Data schema (v1)](docs/architecture/data-schema.md) | Batch storage format, hardware fingerprint, and backward-compatibility rules |
+| [Development roadmap](docs/roadmap/development-plan.md) | M0–M6 milestones and every work package |
+| [AI-assisted workflow](docs/workflow/ai-dev-workflow.md) | Six-step iteration loop, verification gates, and multi-agent boundaries |
+| [Conventional Commits](docs/workflow/conventional-commits.md) | Commit format, scope enumeration, and local hook validation |
+| [Release checklist](docs/workflow/release-checklist.md) | Pre-release validation steps |
+| [Third-party notices](THIRD-PARTY-NOTICES.md) | Dependency inventory, PawnIO.Modules attribution, and runtime interfaces |
+
+---
+
+## Acknowledgments
+
+- **[Ray-lea/Argus](https://github.com/Ray-lea/Argus)** — architecture, interaction design, and the live-chart motion model that Caliper's desktop shell follows.
+- **[Zed Industries / GPUI](https://github.com/zed-industries/zed) and GPUI Kit** — the native Rust UI foundation.
+- **[namazso/PawnIO.Modules](https://github.com/namazso/PawnIO.Modules)** — upstream of the embedded signed `AMDFamily17.bin` and `IntelMSR.bin` sensor modules.
+- The Rust ecosystem crates listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+---
+
+## License
+
+- **Caliper source code** is dual-licensed under **MIT OR Apache-2.0** (see [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE)).
+- **Embedded sensor modules** — unmodified official signed modules `AMDFamily17.bin` and `IntelMSR.bin` from [namazso/PawnIO.Modules](https://github.com/namazso/PawnIO.Modules) (`v0.2.12`) are distributed under **LGPL-2.1-or-later** (full text at [`crates/caliper-telemetry/vendor/pawnio/COPYING`](crates/caliper-telemetry/vendor/pawnio/COPYING), shipped as `licenses/PawnIO-COPYING`). Caliper does **not** embed or distribute the `PawnIO.sys` kernel driver; it only speaks to the officially Microsoft-signed driver you have installed through `DeviceIoControl`.
+- See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for the complete dependency attribution and dynamic runtime interfaces.
