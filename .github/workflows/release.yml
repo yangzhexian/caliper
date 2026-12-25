@@ -342,8 +342,17 @@ jobs:
               (Join-Path 'dist' 'SHA256SUMS.txt')
           )
 
-          & gh release view $env:TAG_NAME 2>$null
-          if ($LASTEXITCODE -eq 0) {
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          try {
+              & gh release view $env:TAG_NAME 2>$null | Out-Null
+              $releaseExists = ($LASTEXITCODE -eq 0)
+          }
+          finally {
+              $ErrorActionPreference = $prevEap
+          }
+
+          if ($releaseExists) {
               Write-Host "Release $env:TAG_NAME already exists; uploading assets with --clobber..."
               & gh release upload $env:TAG_NAME @assets --clobber
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

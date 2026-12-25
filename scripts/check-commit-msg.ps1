@@ -201,8 +201,16 @@ function Invoke-SelfTest {
     }
 
     # Verify range validation on local repository history when available.
-    $headParent = & git rev-parse --verify --quiet 'HEAD~3' 2>$null
-    if ($LASTEXITCODE -eq 0 -and $headParent) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $headParent = & git rev-parse --verify --quiet 'HEAD~3' 2>$null
+        $hasParent = ($LASTEXITCODE -eq 0 -and $headParent)
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($hasParent) {
         Write-Host "`nRunning CommitRange self-test on HEAD~3..HEAD..." -ForegroundColor Cyan
         $rangeCode = Invoke-CommitRangeCheck -Range 'HEAD~3..HEAD'
         if ($rangeCode -ne 0) {
