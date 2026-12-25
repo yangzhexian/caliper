@@ -14,7 +14,6 @@ use caliper_view_logic::{
 };
 use caliper_workloads::StressProgress;
 use gpui_kit::component::chart::RadarChart;
-use gpui_kit::component::progress::Progress;
 use gpui_kit::component::*;
 use gpui_kit::*;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -201,7 +200,7 @@ impl PlotSlotView {
 }
 
 impl Render for PlotSlotView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match &self.slot {
             PlotSlot::Empty => div().size_full().into_any_element(),
             PlotSlot::MultiLine {
@@ -250,14 +249,16 @@ impl Render for PlotSlotView {
                 width,
                 height,
             } => {
+                let theme = cx.theme();
                 let mut chart = RadarChart::new(axes.to_vec())
                     .id("capability-radar-chart")
-                    .appear(false)
+                    .appear(true)
                     .max_value(100.0_f64)
                     .outer_radius(*outer_radius)
                     .grid(true)
                     .grid_levels(4)
                     .dot()
+                    .label_color(theme.muted_foreground)
                     .label(|axis: &RadarAxis| axis.axis_label.clone())
                     .tooltip_value(|_, _, val| format!("{val:.0} / 100").into());
 
@@ -268,7 +269,7 @@ impl Render for PlotSlotView {
                             axis.batch_values.get(idx).copied().unwrap_or(0.0)
                         })
                         .stroke(color)
-                        .fill(color.opacity(0.14))
+                        .fill(color.opacity(0.18))
                         .name(label.clone());
                 }
 
@@ -354,6 +355,36 @@ impl Render for LiveProgressView {
             meta = meta.child(div().text_color(theme.muted_foreground).child(rem.clone()));
         }
 
+        let pct = progress.percent.clamp(0.0, 100.0);
+        let fill_frac = (pct / 100.0).clamp(0.0, 1.0);
+        let percent_badge = div()
+            .flex_none()
+            .px_2()
+            .py(px(1.5))
+            .rounded_full()
+            .bg(theme.primary.opacity(0.13))
+            .text_xs()
+            .font_semibold()
+            .text_color(theme.primary)
+            .child(format!("{pct:.0}%"));
+        let progress_bar = div()
+            .w_full()
+            .h(px(8.0))
+            .rounded_full()
+            .bg(theme.muted.opacity(0.7))
+            .overflow_hidden()
+            .child(
+                div()
+                    .h_full()
+                    .w(relative(fill_frac))
+                    .rounded_full()
+                    .bg(linear_gradient(
+                        90.0,
+                        linear_color_stop(theme.primary, 0.0),
+                        linear_color_stop(theme.info, 1.0),
+                    )),
+            );
+
         let mut body = card(cx)
             .gap_3()
             .child(
@@ -365,14 +396,21 @@ impl Render for LiveProgressView {
                     .gap_3()
                     .child(
                         div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(theme.foreground)
-                            .child(progress.status_text.clone()),
+                            .h_flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(progress.status_text.clone()),
+                            )
+                            .child(percent_badge),
                     )
                     .child(meta),
             )
-            .child(Progress::new("dash-progress-bar").value(progress.percent));
+            .child(progress_bar);
 
         if let Some(ref sp) = st.stress_status {
             body = body.child(render_stress_status_strip(lang, sp, cx));
@@ -609,7 +647,7 @@ impl Render for LiveTilesView {
 
                 let level_bar = div()
                     .w_full()
-                    .h(px(3.0))
+                    .h(px(4.0))
                     .rounded_full()
                     .bg(bar_track)
                     .overflow_hidden()
@@ -619,11 +657,28 @@ impl Render for LiveTilesView {
                             .h_full()
                             .w(relative(frac))
                             .rounded_full()
-                            .bg(comp_color.opacity(0.85))
+                            .bg(linear_gradient(
+                                90.0,
+                                linear_color_stop(comp_color.opacity(0.95), 0.0),
+                                linear_color_stop(comp_color.opacity(0.55), 1.0),
+                            ))
                     }));
 
                 rows = rows.child(div().v_flex().gap_1().child(header_row).child(level_bar));
             }
+
+            let mut title_row = div().h_flex().items_center().gap_1p5();
+            if active {
+                title_row =
+                    title_row.child(div().flex_none().size(px(5.0)).rounded_full().bg(primary));
+            }
+            title_row = title_row.child(
+                div()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(if active { fg } else { muted })
+                    .child(t(lang, dim.label())),
+            );
 
             let mut tile = div()
                 .id(("dash-dim-tile", idx))
@@ -636,13 +691,7 @@ impl Render for LiveTilesView {
                 .rounded_md()
                 .border_1()
                 .cursor_pointer()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_medium()
-                        .text_color(if active { fg } else { muted })
-                        .child(t(lang, dim.label())),
-                )
+                .child(title_row)
                 .child(rows)
                 .on_click(move |_, _, cx| {
                     let _ = app_weak.update(cx, |app, cx| app.set_dashboard_dimension(dim, cx));
@@ -657,12 +706,17 @@ impl Render for LiveTilesView {
             }
 
             let styled = if active {
-                tile.bg(primary.opacity(0.08))
-                    .border_color(primary.opacity(0.55))
+                tile.bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(primary.opacity(0.14), 0.0),
+                    linear_color_stop(primary.opacity(0.03), 1.0),
+                ))
+                .border_color(primary.opacity(0.6))
+                .shadow_xs()
             } else {
                 tile.bg(bg_tint)
                     .border_color(border.opacity(0.65))
-                    .hover(move |s| s.bg(hover_bg))
+                    .hover(move |s| s.bg(hover_bg).border_color(primary.opacity(0.32)))
             };
             tiles = tiles.child(styled);
         }
@@ -811,7 +865,7 @@ pub fn render_multi_sparkline(
                     fill_builder.line_to(point(px(last_x), px(bottom_y)));
                     fill_builder.close();
 
-                    let fill_opacity = if idx == 0 { 0.20 } else { 0.11 };
+                    let fill_opacity = if idx == 0 { 0.24 } else { 0.13 };
                     if let Ok(path) = fill_builder.build() {
                         let gradient = linear_gradient(
                             180.0,
@@ -823,8 +877,20 @@ pub fn render_multi_sparkline(
                     if let Ok(path) = stroke_builder.build() {
                         window.paint_path(path, stroke);
                     }
-                    // Crisp live leading-edge dot.
-                    let r = 2.0_f32;
+                    // Crisp live leading-edge dot with a soft halo.
+                    let halo_r = 4.5_f32;
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(px(last_x - halo_r), px(last_y - halo_r)),
+                            size(px(halo_r * 2.0), px(halo_r * 2.0)),
+                        ),
+                        px(halo_r),
+                        stroke.opacity(0.18),
+                        px(0.0),
+                        stroke.opacity(0.0),
+                        BorderStyle::default(),
+                    ));
+                    let r = 2.2_f32;
                     window.paint_quad(quad(
                         Bounds::new(
                             point(px(last_x - r), px(last_y - r)),

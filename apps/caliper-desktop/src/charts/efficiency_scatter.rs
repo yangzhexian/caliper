@@ -152,13 +152,53 @@ impl Plot for EfficiencyScatterPlot {
         let fg = cx.theme().foreground;
         let bg = cx.theme().background;
         let success = cx.theme().success;
+        let panel_fill = cx.theme().muted.opacity(0.20);
+
+        // Soft inset panel under the plot area.
+        let panel_pad_y = 6.0_f32;
+        window.paint_quad(quad(
+            Bounds::new(
+                bounds.origin + point(px(left), px((top - panel_pad_y).max(0.0))),
+                size(px(plot_w), px((plot_h + panel_pad_y * 2.0).max(1.0))),
+            ),
+            px(8.0),
+            panel_fill,
+            px(1.0),
+            border.opacity(0.35),
+            BorderStyle::default(),
+        ));
 
         // Top-left sweet spot quadrant shading (lower power/temp + higher score).
         let sweet_bounds = Bounds::new(
             bounds.origin + point(px(left), px(top)),
             size(px(plot_w * 0.5), px(plot_h * 0.5)),
         );
-        window.paint_quad(fill(sweet_bounds, success.opacity(0.06)));
+        window.paint_quad(quad(
+            sweet_bounds,
+            px(6.0),
+            success.opacity(0.07),
+            px(1.0),
+            success.opacity(0.16),
+            BorderStyle::default(),
+        ));
+
+        // Faint quadrant guides split the field into efficiency zones.
+        let mid_x = left + plot_w * 0.5;
+        let mid_y = top + plot_h * 0.5;
+        window.paint_quad(fill(
+            Bounds::new(
+                bounds.origin + point(px(mid_x), px(top)),
+                size(px(1.0), px(plot_h)),
+            ),
+            border.opacity(0.45),
+        ));
+        window.paint_quad(fill(
+            Bounds::new(
+                bounds.origin + point(px(left), px(mid_y)),
+                size(px(plot_w), px(1.0)),
+            ),
+            border.opacity(0.45),
+        ));
 
         // Solid low-opacity grid lines (~10 quads instead of ~1,200 dashed quads).
         let grid_xs: Vec<Pixels> = self
@@ -237,17 +277,29 @@ impl Plot for EfficiencyScatterPlot {
             let pt = &self.model.points[orig_idx];
             let color = hex_hsla(pt.color_hex);
 
-            // Soft halo + crisp circle marker.
-            let halo_size = DOT_DIAMETER + 8.0;
+            // Layered marker: outer halo, colored ring, crisp core.
+            let halo_size = DOT_DIAMETER + 10.0;
             window.paint_quad(quad(
                 Bounds::new(
                     bounds.origin + point(px(px_x - halo_size * 0.5), px(px_y - halo_size * 0.5)),
                     size(px(halo_size), px(halo_size)),
                 ),
                 px(halo_size * 0.5),
-                color.opacity(0.18),
+                color.opacity(0.16),
                 px(0.0),
                 transparent_black(),
+                BorderStyle::default(),
+            ));
+            let ring_d = DOT_DIAMETER + 4.0;
+            window.paint_quad(quad(
+                Bounds::new(
+                    bounds.origin + point(px(px_x - ring_d * 0.5), px(px_y - ring_d * 0.5)),
+                    size(px(ring_d), px(ring_d)),
+                ),
+                px(ring_d * 0.5),
+                transparent_black(),
+                px(1.5),
+                color.opacity(0.38),
                 BorderStyle::default(),
             ));
             window.paint_quad(quad(
@@ -257,7 +309,7 @@ impl Plot for EfficiencyScatterPlot {
                 ),
                 px(radius),
                 color,
-                px(1.5),
+                px(2.0),
                 bg,
                 BorderStyle::default(),
             ));
@@ -270,13 +322,22 @@ impl Plot for EfficiencyScatterPlot {
 
         let placements = place_scatter_labels(&label_inputs, (left, right, top, bottom));
         let mut labels = Vec::with_capacity(1 + placements.len());
+        let sweet_text: SharedString = t(self.lang, "Sweet spot").into();
+        let sweet_w = measure_text_width(&sweet_text, label_font, window);
+        window.paint_quad(quad(
+            Bounds::new(
+                bounds.origin + point(px(left + 4.0), px(top + 4.0)),
+                size(px(sweet_w + 14.0), px(18.0)),
+            ),
+            px(9.0),
+            success.opacity(0.12),
+            px(1.0),
+            success.opacity(0.32),
+            BorderStyle::default(),
+        ));
         labels.push(
-            Text::new(
-                t(self.lang, "Sweet spot"),
-                point(px(left + 8.0), px(top + 6.0)),
-                success,
-            )
-            .font_size(label_font),
+            Text::new(sweet_text, point(px(left + 11.0), px(top + 7.0)), success)
+                .font_size(label_font),
         );
         for (text, placed) in label_texts.into_iter().zip(placements) {
             let align = match placed.align {

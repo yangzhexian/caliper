@@ -42,6 +42,17 @@ pub fn page() -> Div {
 
 /// Page heading row: large title on the left, optional trailing controls on the right.
 pub fn page_header(title: impl Into<SharedString>, trailing: Option<AnyElement>, cx: &App) -> Div {
+    let theme = cx.theme();
+    let accent = div()
+        .flex_none()
+        .w(px(4.0))
+        .h(px(18.0))
+        .rounded_full()
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(theme.primary, 0.0),
+            linear_color_stop(theme.info, 1.0),
+        ));
     let mut row = div()
         .h_flex()
         .items_center()
@@ -49,10 +60,12 @@ pub fn page_header(title: impl Into<SharedString>, trailing: Option<AnyElement>,
         .gap_4()
         .min_h(px(32.0))
         .child(
-            Label::new(title.into())
-                .text_xl()
-                .font_semibold()
-                .text_color(cx.theme().foreground),
+            div().h_flex().items_center().gap_2p5().child(accent).child(
+                Label::new(title.into())
+                    .text_xl()
+                    .font_semibold()
+                    .text_color(theme.foreground),
+            ),
         );
     if let Some(el) = trailing {
         row = row.child(el);
@@ -74,6 +87,7 @@ pub fn card(cx: &App) -> Div {
         .bg(theme.group_box)
         .border_1()
         .border_color(theme.border.opacity(0.7))
+        .shadow_xs()
 }
 
 /// Muted caption / helper text.
@@ -139,6 +153,7 @@ pub fn segmented(
             theme.muted_foreground,
         )
     };
+    let hover_bg = background.opacity(0.55);
     let mut row = div()
         .h_flex()
         .flex_wrap()
@@ -147,7 +162,9 @@ pub fn segmented(
         .p(px(3.0))
         .gap(px(2.0))
         .rounded_md()
-        .bg(muted);
+        .bg(muted)
+        .border_1()
+        .border_color(foreground.opacity(0.06));
     for (idx, item) in items.into_iter().enumerate() {
         let handler = on_select.clone();
         let mut seg = div()
@@ -168,7 +185,7 @@ pub fn segmented(
                 .shadow_xs()
         } else {
             seg.text_color(muted_fg)
-                .hover(move |s| s.text_color(foreground))
+                .hover(move |s| s.bg(hover_bg).text_color(foreground))
         };
         row = row.child(if item.active {
             seg
@@ -203,14 +220,22 @@ pub fn chip(
         .border_1()
         .child(label.into());
     if active {
-        base.bg(theme.primary.opacity(0.14))
-            .border_color(theme.primary.opacity(0.55))
+        base.bg(theme.primary.opacity(0.15))
+            .border_color(theme.primary.opacity(0.6))
             .text_color(theme.foreground)
+            .font_medium()
+            .shadow_xs()
     } else {
         let hover_bg = theme.muted;
+        let hover_border = theme.primary.opacity(0.35);
+        let hover_fg = theme.foreground;
         base.border_color(theme.border.opacity(0.8))
             .text_color(theme.muted_foreground)
-            .hover(move |s| s.bg(hover_bg))
+            .hover(move |s| {
+                s.bg(hover_bg)
+                    .border_color(hover_border)
+                    .text_color(hover_fg)
+            })
     }
 }
 

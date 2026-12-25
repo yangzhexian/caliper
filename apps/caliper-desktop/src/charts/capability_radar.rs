@@ -53,6 +53,10 @@ pub fn render_capability_radar_card(
         .flex_none()
         .w(px(layout.chart_width))
         .h(px(layout.chart_height))
+        .rounded_lg()
+        .bg(theme.muted.opacity(0.20))
+        .border_1()
+        .border_color(theme.border.opacity(0.35))
         .overflow_hidden()
         .child(plot_view.cached(cached_box_style(
             Some(layout.chart_width),
@@ -93,17 +97,43 @@ fn render_leaders(
         .gap_2()
         .child(caption(t(lang, "Leader per axis"), cx));
 
-    for item in leaders {
+    let row_hover = theme.muted.opacity(0.42);
+    for (idx, item) in leaders.iter().enumerate() {
         let margin_text = item
             .runner_up_delta_pct
             .map(|d| format!("+{d:.1}%"))
             .unwrap_or_else(|| "—".into());
+        let has_margin = item.runner_up_delta_pct.is_some();
+        let margin_pill = div()
+            .flex_none()
+            .px_1p5()
+            .py(px(1.5))
+            .rounded(px(5.0))
+            .bg(if has_margin {
+                theme.success.opacity(0.13)
+            } else {
+                theme.muted.opacity(0.5)
+            })
+            .text_color(if has_margin {
+                theme.success
+            } else {
+                theme.muted_foreground
+            })
+            .child(margin_text);
         list = list.child(
             div()
+                .id(("radar-leader-row", idx))
                 .h_flex()
                 .items_center()
                 .gap_2()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .bg(theme.muted.opacity(0.22))
+                .border_1()
+                .border_color(theme.border.opacity(0.3))
                 .text_xs()
+                .hover(move |s| s.bg(row_hover))
                 .child(
                     div()
                         .w(px(96.0))
@@ -121,12 +151,7 @@ fn render_leaders(
                         .text_color(theme.muted_foreground)
                         .child(item.leader_label.clone()),
                 )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(theme.success)
-                        .child(margin_text),
-                ),
+                .child(margin_pill),
         );
     }
     list

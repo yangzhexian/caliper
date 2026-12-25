@@ -126,7 +126,14 @@ fn render_column_header(
         .h(px(30.0))
         .px_1p5()
         .rounded_md()
-        .bg(theme.muted.opacity(0.45))
+        .bg(linear_gradient(
+            90.0,
+            linear_color_stop(theme.muted.opacity(0.55), 0.0),
+            linear_color_stop(theme.muted.opacity(0.3), 1.0),
+        ))
+        .border_1()
+        .border_color(theme.border.opacity(0.45))
+        .shadow_xs()
         .child(
             div()
                 .flex_none()
@@ -285,10 +292,17 @@ fn render_value_cell(
     } else if cell.heat < 0.0 {
         theme.danger.opacity(0.06 + 0.14 * cell.heat.abs())
     } else if cell.tone == DeltaTone::Base {
-        theme.primary.opacity(0.045)
+        theme.primary.opacity(0.07)
     } else {
         transparent_black()
     };
+    let delta_bg = match cell.tone {
+        DeltaTone::Better => theme.success.opacity(0.14),
+        DeltaTone::Worse => theme.danger.opacity(0.14),
+        DeltaTone::Base => theme.info.opacity(0.14),
+        DeltaTone::Neutral => theme.muted.opacity(0.4),
+    };
+    let value_weight = matches!(cell.tone, DeltaTone::Better | DeltaTone::Base);
 
     let stretch_suspect = grouped_row
         .zip(cell.bar_index)
@@ -320,6 +334,7 @@ fn render_value_cell(
             div()
                 .text_xs()
                 .font_medium()
+                .when(value_weight, |d| d.font_semibold())
                 .text_color(theme.foreground)
                 .child(cell.value_text.clone()),
         );
@@ -328,6 +343,10 @@ fn render_value_cell(
         box_el = box_el.child(
             div()
                 .flex_none()
+                .px_1()
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(delta_bg)
                 .text_size(px(11.0))
                 .font_medium()
                 .text_color(delta_color)

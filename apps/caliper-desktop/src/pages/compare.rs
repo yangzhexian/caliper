@@ -8,7 +8,8 @@ use crate::charts::efficiency_scatter::render_efficiency_scatter_card;
 use crate::charts::multi_line::render_multi_line_card;
 use crate::charts::thermal_view::{ThermalViewData, render_thermal_section};
 use crate::ui::{
-    Lang, SegmentItem, caption, card, chip, ellipsize, page, page_header, segmented, swatch, t, tf,
+    Lang, SegmentItem, caption, card, chip, ellipsize, hex_hsla, page, page_header, segmented,
+    swatch, t, tf,
 };
 use caliper_core::{BenchmarkBatch, ComparisonReport};
 use caliper_view_logic::layout::CARD_PADDING_X;
@@ -245,25 +246,32 @@ fn render_batch_selector(
                 }))
         };
 
-        chips = chips.child(
-            div()
-                .h_flex()
-                .flex_none()
-                .items_center()
-                .w(px(BATCH_CHIP_WIDTH))
-                .h(px(30.0))
-                .rounded_md()
-                .border_1()
-                .border_color(if is_base {
-                    primary.opacity(0.6)
-                } else if is_selected {
-                    border
-                } else {
-                    border.opacity(0.45)
-                })
-                .child(body)
-                .child(base_slot),
-        );
+        let mut chip_el = div()
+            .h_flex()
+            .flex_none()
+            .items_center()
+            .w(px(BATCH_CHIP_WIDTH))
+            .h(px(30.0))
+            .rounded_md()
+            .border_1()
+            .child(body)
+            .child(base_slot);
+        chip_el = if is_base {
+            chip_el
+                .bg(primary.opacity(0.09))
+                .border_color(primary.opacity(0.6))
+                .shadow_xs()
+        } else if is_selected {
+            chip_el
+                .bg(primary.opacity(0.045))
+                .border_color(primary.opacity(0.35))
+        } else {
+            chip_el
+                .bg(theme.background.opacity(0.35))
+                .border_color(border.opacity(0.45))
+                .hover(move |s| s.bg(hover_bg).border_color(primary.opacity(0.35)))
+        };
+        chips = chips.child(chip_el);
     }
 
     card(cx)
@@ -294,6 +302,8 @@ fn render_composite_strip(
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
+    let primary = theme.primary;
+    let tile_hover_bg = theme.muted.opacity(0.28);
     let mut strip = div().h_flex().flex_wrap().gap_3().w_full();
     for (idx, (id, label, score, delta)) in report.composite_deltas.iter().enumerate() {
         let color_hex = BATCH_PALETTE_HEX[idx % BATCH_PALETTE_HEX.len()];
@@ -316,18 +326,40 @@ fn render_composite_strip(
             ),
             None => ("—".to_string(), theme.muted_foreground),
         };
+        let accent_bar =
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(2.5))
+                .bg(linear_gradient(
+                    90.0,
+                    linear_color_stop(hex_hsla(color_hex), 0.0),
+                    linear_color_stop(hex_hsla(color_hex).opacity(0.25), 1.0),
+                ));
         let mut tile = div()
             .id(("compare-comp-tile", idx))
+            .relative()
+            .overflow_hidden()
             .v_flex()
             .flex_1()
             .min_w(px(164.0))
             .gap_0p5()
             .px_3()
-            .py_2()
+            .pt(px(10.0))
+            .pb_2()
             .rounded_lg()
             .bg(theme.group_box)
             .border_1()
-            .border_color(theme.border.opacity(0.7))
+            .border_color(if is_base {
+                primary.opacity(0.55)
+            } else {
+                theme.border.opacity(0.7)
+            })
+            .shadow_xs()
+            .hover(move |s| s.bg(tile_hover_bg))
+            .child(accent_bar)
             .child(
                 div()
                     .h_flex()
@@ -432,6 +464,8 @@ fn render_insight_bar(
         .px_3p5()
         .rounded_md()
         .bg(theme.muted.opacity(0.45))
+        .border_1()
+        .border_color(theme.border.opacity(0.45))
         .text_xs();
 
     let (hw_color, hw_text) = if diff_fields == 0 {

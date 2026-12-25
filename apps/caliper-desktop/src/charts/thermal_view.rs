@@ -230,7 +230,11 @@ fn render_steady_state_table(
                 .px_1p5()
                 .py_1()
                 .rounded(px(4.0))
-                .bg(theme.muted.opacity(0.35))
+                .bg(linear_gradient(
+                    90.0,
+                    linear_color_stop(theme.muted.opacity(0.45), 0.0),
+                    linear_color_stop(theme.muted.opacity(0.22), 1.0),
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -394,6 +398,8 @@ fn render_thermal_cell(
                 .h(px(8.0))
                 .rounded_full()
                 .bg(theme.muted.opacity(0.55))
+                .border_1()
+                .border_color(theme.border.opacity(0.35))
                 .child(
                     div()
                         .absolute()
@@ -402,7 +408,7 @@ fn render_thermal_cell(
                         .h_full()
                         .w(relative(peak_ratio))
                         .rounded_full()
-                        .bg(color.opacity(0.30)),
+                        .bg(color.opacity(0.28)),
                 )
                 .child(
                     div()
@@ -412,7 +418,11 @@ fn render_thermal_cell(
                         .h_full()
                         .w(relative(avg_ratio))
                         .rounded_full()
-                        .bg(color),
+                        .bg(linear_gradient(
+                            90.0,
+                            linear_color_stop(color.opacity(0.72), 0.0),
+                            linear_color_stop(color, 1.0),
+                        )),
                 )
                 .child(
                     div()
@@ -434,7 +444,19 @@ fn render_thermal_cell(
                 .h(px(8.0))
                 .rounded_full()
                 .bg(theme.muted.opacity(0.55))
-                .child(div().h_full().w(relative(ratio)).rounded_full().bg(color))
+                .border_1()
+                .border_color(theme.border.opacity(0.35))
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(ratio))
+                        .rounded_full()
+                        .bg(linear_gradient(
+                            90.0,
+                            linear_color_stop(color.opacity(0.72), 0.0),
+                            linear_color_stop(color, 1.0),
+                        )),
+                )
         }
         _ => div()
             .flex_1()

@@ -173,11 +173,16 @@ fn render_stress_setup_card(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> i
                 }));
         }
         let styled = if selected {
-            tile.bg(primary.opacity(0.08))
-                .border_color(primary.opacity(0.55))
+            tile.bg(linear_gradient(
+                180.0,
+                linear_color_stop(primary.opacity(0.14), 0.0),
+                linear_color_stop(primary.opacity(0.04), 1.0),
+            ))
+            .border_color(primary.opacity(0.55))
+            .shadow_xs()
         } else {
             tile.border_color(border.opacity(0.65))
-                .hover(move |s| s.bg(hover_bg))
+                .hover(move |s| s.bg(hover_bg).border_color(primary.opacity(0.35)))
         };
         targets = targets.child(styled);
     }
@@ -313,11 +318,16 @@ fn render_stress_intensity_tile(
             }));
     }
     if selected {
-        tile.bg(primary.opacity(0.08))
-            .border_color(primary.opacity(0.55))
+        tile.bg(linear_gradient(
+            180.0,
+            linear_color_stop(primary.opacity(0.14), 0.0),
+            linear_color_stop(primary.opacity(0.04), 1.0),
+        ))
+        .border_color(primary.opacity(0.55))
+        .shadow_xs()
     } else {
         tile.border_color(border.opacity(0.65))
-            .hover(move |s| s.bg(hover_bg))
+            .hover(move |s| s.bg(hover_bg).border_color(primary.opacity(0.35)))
     }
 }
 
@@ -514,11 +524,12 @@ fn render_preset_row(
         .child(actions);
 
     if selected {
-        row.bg(primary.opacity(0.08))
-            .border_color(primary.opacity(0.45))
+        row.bg(primary.opacity(0.09))
+            .border_color(primary.opacity(0.5))
+            .shadow_xs()
     } else {
         row.border_color(transparent_black())
-            .hover(move |s| s.bg(hover_bg))
+            .hover(move |s| s.bg(hover_bg).border_color(border.opacity(0.45)))
     }
 }
 

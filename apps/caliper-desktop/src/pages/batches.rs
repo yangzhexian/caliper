@@ -311,7 +311,7 @@ fn render_list(
         ));
     }
 
-    let mut body = card(cx).gap_0().py_2();
+    let mut body = card(cx).gap_0().py(px(6.0));
     for (pos, (idx, batch)) in filtered.iter().enumerate().rev().enumerate() {
         if pos > 0 {
             body = body.child(divider(cx));
@@ -508,27 +508,35 @@ fn render_batch_row(
     let score = batch
         .composite_score
         .map_or_else(|| "—".to_string(), format_points_number);
+    let hover_bg = theme.muted.opacity(0.26);
 
-    let mut row = div().v_flex().py_3().child(
-        div()
-            .h_flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x_4()
-            .gap_y_2()
-            .child(info_col)
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(72.0))
-                    .text_right()
-                    .text_lg()
-                    .font_semibold()
-                    .text_color(fg)
-                    .child(score),
-            )
-            .child(actions),
-    );
+    let mut row = div()
+        .id(("batch-row", idx))
+        .v_flex()
+        .px_2()
+        .py_2p5()
+        .rounded_md()
+        .hover(move |s| s.bg(hover_bg))
+        .child(
+            div()
+                .h_flex()
+                .flex_wrap()
+                .items_center()
+                .gap_x_4()
+                .gap_y_2()
+                .child(info_col)
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(72.0))
+                        .text_right()
+                        .text_lg()
+                        .font_semibold()
+                        .text_color(fg)
+                        .child(score),
+                )
+                .child(actions),
+        );
     if is_editing {
         row = row.child(render_editor(app, cx));
     }

@@ -138,6 +138,7 @@ fn build_series_paths(
     geom: &SeriesPathGeometry,
     y_scale: &ScaleLinear<f64>,
     want_fill: bool,
+    stroke_width: f32,
 ) -> (Option<Path>, Option<Path>) {
     let mut runs: Vec<Vec<(f32, f32)>> = Vec::new();
     let mut current: Vec<(f32, f32)> = Vec::new();
@@ -161,7 +162,7 @@ fn build_series_paths(
         runs.push(current);
     }
 
-    let mut stroke_builder = PathBuilder::stroke(px(2.0));
+    let mut stroke_builder = PathBuilder::stroke(px(stroke_width));
     let mut has_stroke = false;
     let mut fill_builder = want_fill.then(PathBuilder::fill);
     let mut has_fill = false;
@@ -242,6 +243,21 @@ impl Plot for MultiSeriesLinePlot {
         let border = cx.theme().border;
         let muted_fg = cx.theme().muted_foreground;
         let bg = cx.theme().background;
+        let panel_fill = cx.theme().muted.opacity(0.20);
+
+        // Soft inset panel under the plot area gives curves a calm surface to read against.
+        let panel_pad_y = 6.0_f32;
+        window.paint_quad(quad(
+            Bounds::new(
+                bounds.origin + point(px(left), px((top - panel_pad_y).max(0.0))),
+                size(px(plot_w), px((bottom - top + panel_pad_y * 2.0).max(1.0))),
+            ),
+            px(8.0),
+            panel_fill,
+            px(1.0),
+            border.opacity(0.35),
+            BorderStyle::default(),
+        ));
 
         // Solid low-opacity horizontal hairlines (5 quads vs ~750 dashed quads per frame).
         let grid_ys: Vec<Pixels> = self
@@ -353,30 +369,31 @@ impl Plot for MultiSeriesLinePlot {
                 ))
                 .finish();
 
-                let (stroke_cache, fill_cache) = caches.slot_pair(s_idx);
-                let mut built_fill: Option<Option<Path>> = None;
-                let stroke_path = stroke_cache.get(key, bounds.origin, || {
-                    let (sp, fp) = build_series_paths(row, &geom, &y_scale, self.fill_area);
-                    built_fill = Some(fp);
-                    sp
+                let fill_path = self.fill_area.then(|| {
+                    let fill_key = ShapeKey::new(("fill", &key)).finish();
+                    caches.slot(s_idx * 3).get(fill_key, bounds.origin, || {
+                        build_series_paths(row, &geom, &y_scale, true, 2.0).1
+                    })
+                });
+                let stroke_path = caches.slot(s_idx * 3 + 1).get(key, bounds.origin, || {
+                    build_series_paths(row, &geom, &y_scale, false, 2.0).0
+                });
+                let glow_key = ShapeKey::new(("glow", &key)).finish();
+                let glow_path = caches.slot(s_idx * 3 + 2).get(glow_key, bounds.origin, || {
+                    build_series_paths(row, &geom, &y_scale, false, 6.0).0
                 });
 
-                if self.fill_area {
-                    let fill_path = fill_cache.get(key, bounds.origin, || {
-                        if let Some(fp) = built_fill.take() {
-                            fp
-                        } else {
-                            build_series_paths(row, &geom, &y_scale, true).1
-                        }
-                    });
-                    if let Some(fp) = fill_path {
-                        let gradient = linear_gradient(
-                            180.0,
-                            linear_color_stop(stroke.opacity(0.20), 0.0),
-                            linear_color_stop(stroke.opacity(0.01), 1.0),
-                        );
-                        window.paint_path(fp, gradient);
-                    }
+                if let Some(Some(fp)) = fill_path {
+                    let gradient = linear_gradient(
+                        180.0,
+                        linear_color_stop(stroke.opacity(0.24), 0.0),
+                        linear_color_stop(stroke.opacity(0.0), 1.0),
+                    );
+                    window.paint_path(fp, gradient);
+                }
+
+                if let Some(gp) = glow_path {
+                    window.paint_path(gp, stroke.opacity(0.16));
                 }
 
                 if let Some(sp) = stroke_path {
@@ -425,6 +442,19 @@ impl Plot for MultiSeriesLinePlot {
                             && let Some(py_local) = y_scale.tick(yv)
                         {
                             let px_local = self.x_at(idx, left, plot_w);
+                            let halo_r = r + 2.5;
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    bounds.origin
+                                        + point(px(px_local - halo_r), px(py_local - halo_r)),
+                                    size(px(halo_r * 2.0), px(halo_r * 2.0)),
+                                ),
+                                px(halo_r),
+                                stroke.opacity(0.14),
+                                px(0.0),
+                                stroke.opacity(0.0),
+                                BorderStyle::default(),
+                            ));
                             window.paint_quad(quad(
                                 Bounds::new(
                                     bounds.origin + point(px(px_local - r), px(py_local - r)),
@@ -432,7 +462,7 @@ impl Plot for MultiSeriesLinePlot {
                                 ),
                                 px(r),
                                 stroke,
-                                px(1.0),
+                                px(1.4),
                                 bg,
                                 BorderStyle::default(),
                             ));

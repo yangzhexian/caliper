@@ -3470,7 +3470,12 @@ impl CaliperApp {
                     .flex_none()
                     .size(px(18.0))
                     .rounded(px(5.0))
-                    .bg(primary)
+                    .bg(linear_gradient(
+                        135.0,
+                        linear_color_stop(primary, 0.0),
+                        linear_color_stop(theme.info, 1.0),
+                    ))
+                    .shadow_xs()
                     .h_flex()
                     .items_center()
                     .justify_center()
@@ -3512,6 +3517,7 @@ impl CaliperApp {
         let active = self.active_tab == tab;
         let mut item = div()
             .id(id)
+            .relative()
             .h_flex()
             .items_center()
             .gap_2p5()
@@ -3523,18 +3529,26 @@ impl CaliperApp {
             .child(Icon::new(icon).small())
             .child(tab.title(lang));
         item = if active {
-            item.bg(accent).text_color(accent_fg).font_medium().child(
-                div()
-                    .ml_auto()
-                    .flex_none()
-                    .w(px(3.0))
-                    .h(px(14.0))
-                    .rounded_full()
-                    .bg(primary),
-            )
+            let accent_bar = div()
+                .absolute()
+                .left(px(0.0))
+                .top(px(8.0))
+                .w(px(3.0))
+                .h(px(18.0))
+                .rounded_full()
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(primary, 0.0),
+                    linear_color_stop(theme.info, 1.0),
+                ));
+            item.bg(accent)
+                .text_color(accent_fg)
+                .font_medium()
+                .shadow_xs()
+                .child(accent_bar)
         } else {
             item.text_color(fg.opacity(0.72))
-                .hover(move |s| s.bg(accent.opacity(0.55)).text_color(fg))
+                .hover(move |s| s.bg(accent.opacity(0.55)).text_color(fg).shadow_xs())
         };
         item.on_click(cx.listener(move |this, _, _, cx| {
             this.set_active_tab(tab, cx);
@@ -3543,7 +3557,7 @@ impl CaliperApp {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (bg, border) = (theme.sidebar, theme.sidebar_border);
+        let (bg, border, primary) = (theme.sidebar, theme.sidebar_border, theme.primary);
 
         let mut primary_nav = div().v_flex().gap_0p5();
         for (id, icon, tab) in PRIMARY_NAV_ITEMS {
@@ -3558,7 +3572,20 @@ impl CaliperApp {
             .border_color(border.opacity(0.6))
             .child(self.render_nav_item(settings_id, settings_icon, settings_tab, cx));
 
+        let ambient = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .w_full()
+            .h(px(220.0))
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(primary.opacity(0.10), 0.0),
+                linear_color_stop(primary.opacity(0.0), 1.0),
+            ));
+
         div()
+            .relative()
             .v_flex()
             .flex_none()
             .w(px(caliper_view_logic::SIDEBAR_WIDTH))
@@ -3569,6 +3596,7 @@ impl CaliperApp {
             .bg(bg)
             .border_r_1()
             .border_color(border)
+            .child(ambient)
             .child(primary_nav)
             .child(footer_nav)
     }
@@ -3603,13 +3631,38 @@ impl Render for CaliperApp {
         let title_bar = self.render_title_bar(cx).into_any_element();
         let sidebar = self.render_sidebar(cx).into_any_element();
         let drawer = match self.active_drawer {
-            Some(RightDrawer::HardwareDiff) => components::hardware_diff_drawer::render(self, cx),
-            Some(RightDrawer::PresetEditor) => {
-                Some(components::preset_editor_drawer::render(self, cx))
-            }
-            Some(RightDrawer::ReportExport) => components::export_drawer::render(self, cx),
+            Some(RightDrawer::HardwareDiff) => components::hardware_diff_drawer::render(self, cx)
+                .map(|el| animate_drawer("drawer-hw-diff", el)),
+            Some(RightDrawer::PresetEditor) => Some(animate_drawer(
+                "drawer-preset-editor",
+                components::preset_editor_drawer::render(self, cx),
+            )),
+            Some(RightDrawer::ReportExport) => components::export_drawer::render(self, cx)
+                .map(|el| animate_drawer("drawer-report-export", el)),
             None => None,
         };
+
+        let tab_tag: u8 = match self.active_tab {
+            ActiveTab::Run => 0,
+            ActiveTab::Compare => 1,
+            ActiveTab::Batches => 2,
+            ActiveTab::Settings => 3,
+        };
+        let page_transition =
+            Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint());
+        let scroll_pane = div()
+            .id("main-scroll-pane")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_x_hidden()
+            .overflow_y_scrollbar()
+            .child(content)
+            .with_animation(
+                ("main-scroll-pane-fade", tab_tag as usize),
+                page_transition,
+                |el, delta| el.opacity(delta),
+            );
 
         let theme = cx.theme();
         let mut body = div()
@@ -3618,16 +3671,7 @@ impl Render for CaliperApp {
             .min_h_0()
             .w_full()
             .child(sidebar)
-            .child(
-                div()
-                    .id("main-scroll-pane")
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_x_hidden()
-                    .overflow_y_scrollbar()
-                    .child(content),
-            );
+            .child(scroll_pane);
         if let Some(drawer) = drawer {
             body = body.child(drawer);
         }
@@ -3640,6 +3684,20 @@ impl Render for CaliperApp {
             .child(title_bar)
             .child(body)
     }
+}
+
+/// Wraps a right-hand drawer element in a subtle fade-in when it opens or switches kind.
+fn animate_drawer(id: &'static str, el: AnyElement) -> AnyElement {
+    div()
+        .flex_none()
+        .h_full()
+        .child(el)
+        .with_animation(
+            id,
+            Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
+            |el, delta| el.opacity(delta),
+        )
+        .into_any_element()
 }
 
 fn run_argus_import_job(

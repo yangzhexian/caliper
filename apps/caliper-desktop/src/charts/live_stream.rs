@@ -145,6 +145,7 @@ struct PaintState {
     animate: bool,
     show_head: bool,
     hover_local_x: Option<f32>,
+    pulse_secs: f32,
 }
 
 impl Render for LiveStreamView {
@@ -207,9 +208,10 @@ impl Render for LiveStreamView {
                 .px_2p5()
                 .py_1()
                 .rounded_md()
-                .bg(theme.popover.opacity(0.92))
+                .bg(theme.popover.opacity(0.94))
                 .border_1()
                 .border_color(theme.border.opacity(0.8))
+                .shadow_sm()
                 .text_xs()
                 .child(div().text_color(theme.muted_foreground).child(time_txt));
             for (label, color_hex, v) in entries {
@@ -239,6 +241,7 @@ impl Render for LiveStreamView {
             animate: frame.live && (moving || self.domain.is_animating(clock)),
             show_head: frame.live,
             hover_local_x,
+            pulse_secs: (clock / 1000.0) as f32,
         };
         let box_cell = Rc::clone(&self.last_box);
         let box_for_move = Rc::clone(&self.last_box);
@@ -406,7 +409,7 @@ fn paint_stream(
                 continue;
             }
             let color = hex_hsla(s.color_hex);
-            let fill_alpha = if idx == 0 { 0.28 } else { 0.14 };
+            let fill_alpha = if idx == 0 { 0.30 } else { 0.16 };
             let mut latest_head: Option<(f32, f32)> = None;
 
             for run in split_stream_runs(slice, LIVE_STREAM_GAP_MS) {
@@ -498,11 +501,19 @@ fn paint_stream(
         }
     });
 
-    // Optional hover crosshair + riding dots.
+    // Optional hover crosshair + highlight band + riding dots.
     if let Some(hx) = hover_abs_x
         && hx >= left_abs
         && hx <= right_abs
     {
+        let band_w = 18.0_f32;
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(hx - band_w), px(oy + top)),
+                size(px(band_w * 2.0), px(plot_h)),
+            ),
+            muted_fg.opacity(0.06),
+        ));
         window.paint_quad(fill(
             Bounds::new(point(px(hx - 0.5), px(oy + top)), size(px(1.0), px(plot_h))),
             muted_fg.opacity(0.45),
@@ -535,20 +546,26 @@ fn paint_stream(
         }
     }
 
+    // Breathing halo phase so the live leading edge feels alive without distracting motion.
+    let pulse = if st.show_head {
+        ((st.pulse_secs * 2.6).sin() * 0.5 + 0.5).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     for (hx, hy, color) in heads {
-        let halo = 6.0_f32;
+        let halo = 6.0_f32 + 2.6 * pulse;
         window.paint_quad(quad(
             Bounds::new(
                 point(px(hx - halo), px(hy - halo)),
                 size(px(halo * 2.0), px(halo * 2.0)),
             ),
             px(halo),
-            color.opacity(0.22),
+            color.opacity(0.14 + 0.14 * pulse),
             px(0.0),
             color.opacity(0.0),
             BorderStyle::default(),
         ));
-        let r = 3.0_f32;
+        let r = 3.0_f32 + 0.4 * pulse;
         window.paint_quad(quad(
             Bounds::new(
                 point(px(hx - r), px(hy - r)),

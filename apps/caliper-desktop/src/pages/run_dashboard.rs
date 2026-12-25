@@ -91,6 +91,7 @@ fn render_header_actions(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl
 
 fn render_live_sensors_card(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> impl IntoElement {
     let lang = app.lang;
+    let theme = cx.theme();
 
     if !app.run_telemetry_active {
         return card(cx)
@@ -144,9 +145,21 @@ fn render_live_sensors_card(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> i
             .into_any_element()
     };
 
+    let mut header = div().h_flex().items_center().gap_2();
+    if app.is_running {
+        header = header.child(
+            div()
+                .flex_none()
+                .size(px(7.0))
+                .rounded_full()
+                .bg(theme.success),
+        );
+    }
+    header = header.child(caption(t(lang, "Live sensors"), cx));
+
     card(cx)
         .gap_3()
-        .child(caption(t(lang, "Live sensors"), cx))
+        .child(header)
         // Isolated 500 ms KPI tiles + sparklines + chart header/legend view.
         .child(app.live_tiles_view.clone())
         .child(chart_section)
@@ -195,7 +208,21 @@ fn render_result_card(
                 .v_flex()
                 .flex_none()
                 .items_end()
-                .child(div().text_3xl().font_semibold().text_color(fg).child(score))
+                .gap_0p5()
+                .child(
+                    div()
+                        .px_3()
+                        .py(px(4.0))
+                        .rounded_md()
+                        .bg(linear_gradient(
+                            180.0,
+                            linear_color_stop(theme.primary.opacity(0.15), 0.0),
+                            linear_color_stop(theme.primary.opacity(0.03), 1.0),
+                        ))
+                        .border_1()
+                        .border_color(theme.primary.opacity(0.25))
+                        .child(div().text_3xl().font_semibold().text_color(fg).child(score)),
+                )
                 .child(caption(t(lang, "Composite score"), cx)),
         );
 
@@ -331,6 +358,8 @@ fn render_steady_state_summary(lang: Lang, batch: &BenchmarkBatch, cx: &App) -> 
                 .py_2()
                 .rounded_md()
                 .bg(theme.muted.opacity(0.38))
+                .border_1()
+                .border_color(theme.border.opacity(0.35))
                 .child(
                     div()
                         .text_xs()

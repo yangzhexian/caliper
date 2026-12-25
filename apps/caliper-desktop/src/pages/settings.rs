@@ -51,6 +51,7 @@ fn setting_row(
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
+    let hover_bg = theme.muted.opacity(0.32);
     let mut text = div()
         .v_flex()
         .flex_1()
@@ -66,6 +67,10 @@ fn setting_row(
         .justify_between()
         .gap_6()
         .min_h(px(36.0))
+        .px_2()
+        .mx(px(-8.0))
+        .rounded_md()
+        .hover(move |s| s.bg(hover_bg))
         .child(text)
         .child(div().flex_none().child(control))
 }

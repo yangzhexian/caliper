@@ -61,6 +61,9 @@ pub fn render(app: &CaliperApp, cx: &mut Context<CaliperApp>) -> Option<AnyEleme
             .bg(theme.sidebar)
             .border_l_1()
             .border_color(theme.sidebar_border)
+            .shadow(vec![
+                BoxShadow::new(px(-8.0), px(0.0), hsla(0.0, 0.0, 0.0, 0.12)).blur_radius(px(18.0)),
+            ])
             .child(header)
             .child(body)
             .child(footer)
